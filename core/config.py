@@ -70,6 +70,7 @@ class STTCfg(_Section):
     # None = auto-detect (multilingual models only). "en" forced for *.en models.
     language: str | None = None
     initial_prompt: str | None = None
+    cpu_threads: int = Field(8, ge=1, le=32)   # 8 threads ~0.5 s vs ~0.8 s with 4 on an i7-1360P
 
 
 class TTSCfg(_Section):

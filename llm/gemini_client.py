@@ -59,6 +59,7 @@ class GeminiClient:
         self._lock = threading.Lock()
         self._dead: set[str] = set()
         self._cooldown_until: dict[str, float] = {}
+        self._latency: dict[str, float] = {}   # EWMA seconds to first output, per model
         self.last_model_used: str | None = None
 
     # ── plumbing ──────────────────────────────
@@ -91,7 +92,13 @@ class GeminiClient:
         now = time.time()
         live = [m for m in chain if m not in self._dead and self._cooldown_until.get(m, 0) <= now]
         # If everything is cooling down, still try the non-dead ones rather than give up.
-        return live or [m for m in chain if m not in self._dead]
+        live = live or [m for m in chain if m not in self._dead]
+        # Fastest first, measured; config order breaks ties / applies before we have data.
+        return sorted(live, key=lambda m: self._latency.get(m, 1.0 + 0.2 * chain.index(m)))
+
+    def _record_latency(self, model: str, seconds: float) -> None:
+        prev = self._latency.get(model)
+        self._latency[model] = seconds if prev is None else 0.6 * prev + 0.4 * seconds
 
     def _note_failure(self, model: str, err: Exception) -> None:
         msg = str(err)
@@ -131,9 +138,11 @@ class GeminiClient:
         errors = []
         for model in self._candidates(chain or self.models):
             try:
+                t0 = time.monotonic()
                 resp = client.models.generate_content(
                     model=model, contents=contents, config=self._gen_config(model, system, **config_extra)
                 )
+                self._record_latency(model, time.monotonic() - t0)
                 self.last_model_used = model
                 return resp
             except Exception as e:  # noqa: BLE001 - SDK raises many types
@@ -169,6 +178,7 @@ class GeminiClient:
         errors = []
         for model in self._candidates(self.models):
             yielded = False
+            t0 = time.monotonic()
             try:
                 stream = client.models.generate_content_stream(
                     model=model, contents=contents, config=self._gen_config(model, system)
@@ -177,6 +187,8 @@ class GeminiClient:
                 for chunk in stream:
                     piece = getattr(chunk, "text", None) or ""
                     for sentence in splitter.feed(piece):
+                        if not yielded:
+                            self._record_latency(model, time.monotonic() - t0)
                         yielded = True
                         yield sentence
                 for sentence in splitter.flush():
@@ -215,6 +227,26 @@ class GeminiClient:
         """Grounded Google Search answer (for live facts)."""
         resp = self.generate(query, system=self.system_prompt, tools=[{"google_search": {}}])
         return (resp.text or "").strip()
+
+    def probe(self) -> dict[str, float | str]:
+        """Ping every model in the chain in parallel (startup warm-up). Seeds the latency
+        ranking and drops dead models before the first real request."""
+        from concurrent.futures import ThreadPoolExecutor
+        client = self._get_client()
+
+        def one(model: str):
+            t0 = time.monotonic()
+            try:
+                client.models.generate_content(model=model, contents="Reply with: ok",
+                                               config=self._gen_config(model, None))
+                self._record_latency(model, time.monotonic() - t0)
+                return model, round(time.monotonic() - t0, 2)
+            except Exception as e:
+                self._note_failure(model, e)
+                return model, str(e)[:60]
+        models = list(dict.fromkeys(self.models + self.vision_models))
+        with ThreadPoolExecutor(max_workers=len(models)) as pool:
+            return dict(pool.map(one, models))
 
     def reset_history(self) -> None:  # history is owned by the session now
         pass

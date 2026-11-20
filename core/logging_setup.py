@@ -50,9 +50,11 @@ def setup_logging(level: int = logging.INFO) -> None:
     root.addHandler(console)
 
     timings = logging.getLogger("jarvis.timings")
+    timings.setLevel(logging.INFO)
     timings.addHandler(_handler("timings.log", "%(asctime)s %(message)s"))
 
     tools = logging.getLogger("jarvis.tools")
+    tools.setLevel(logging.INFO)
     tools.addHandler(_handler("tools.jsonl", "%(message)s"))
     tools.propagate = False
 

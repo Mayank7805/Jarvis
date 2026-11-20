@@ -94,7 +94,8 @@ class Assistant:
         try:
             self.stt = STT(model_size=c.stt.model, device=c.stt.device, compute_type=c.stt.compute_type,
                            beam_size=c.stt.beam_size, no_speech_threshold=c.stt.no_speech_threshold,
-                           language=c.stt.language, initial_prompt=c.stt.initial_prompt)
+                           language=c.stt.language, initial_prompt=c.stt.initial_prompt,
+                           cpu_threads=c.stt.cpu_threads)
             self.detector = WakeWordDetector(model_name=c.wake_word.model_name, threshold=c.wake_word.threshold,
                                              chunk_size=c.wake_word.chunk_size, sample_rate=c.audio.sample_rate,
                                              clap_threshold=c.activation.clap_spike_threshold,
@@ -113,7 +114,7 @@ class Assistant:
         t = time.perf_counter()
         for name, fn in (("stt", lambda: self.stt and self.stt.transcribe(np.zeros(16000, np.float32))),
                          ("tts", lambda: self.tts and self.tts.warm_up()),
-                         ("gemini", lambda: services.gemini.available and services.gemini.chat("Reply with: ok", history=[]))):
+                         ("gemini", lambda: services.gemini.available and log.info("Gemini probe: %s", services.gemini.probe()))):
             try:
                 fn()
             except Exception as e:

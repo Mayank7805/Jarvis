@@ -64,12 +64,13 @@ class TTS:
         """Synthesize sentences in a producer thread while playing the previous one.
         Returns the full spoken text."""
         spoken: list[str] = []
-        q: queue.Queue = queue.Queue(maxsize=3)
+        q: queue.Queue = queue.Queue()
         self._stop.clear()
         state = {"lang": lang}
 
         def producer() -> None:
             loop = asyncio.new_event_loop()
+            first_sentence = True
             try:
                 for raw in sentences:
                     if self._stop.is_set():
@@ -80,7 +81,18 @@ class TTS:
                     spoken.append(text)
                     if state["lang"] is None:
                         state["lang"] = detect_language(text)
-                    q.put(("text", text, self._synthesize(loop, text, state["lang"])))
+                    # The first sentence starts playing after ~1 s of audio has streamed in,
+                    # instead of after the whole sentence is synthesized (saves 0.3-0.8 s).
+                    emitted = []
+
+                    def emit(path, t=text, emitted=emitted):
+                        # 2nd+ pieces of one sentence are "part"s, chained gaplessly by the player
+                        q.put(("part" if emitted else "text", t, path))
+                        emitted.append(path)
+                    parts = self._synthesize_parts(loop, text, state["lang"], early_split=first_sentence, emit=emit)
+                    if parts == 0:
+                        q.put(("text", text, None))  # offline -> SAPI
+                    first_sentence = False
             except Exception as e:
                 log.error("TTS producer failed: %s", e)
             finally:
@@ -105,8 +117,7 @@ class TTS:
                         on_first_audio()
                     first = False
                     if path:
-                        self._play_file(path)
-                        self._cleanup(path)
+                        self._play_chain(path, q)
                     else:
                         self._sapi_speak(text)
             finally:
@@ -127,24 +138,69 @@ class TTS:
     # ── internals ─────────────────────────────
 
     def _synthesize(self, loop, text: str, lang: str) -> str | None:
-        """Return an mp3 path from edge-tts, or None to signal 'use SAPI'."""
+        """Whole sentence to one mp3 path, or None to signal 'use SAPI'."""
+        paths: list[str] = []
+        self._synthesize_parts(loop, text, lang, early_split=False, emit=paths.append)
+        return paths[0] if paths else None
+
+    BYTES_PER_SECOND = 6000   # edge-tts default: 24 kHz, 48 kbit/s mono mp3
+    EARLY_SPLIT_BYTES = 6000  # start playing after ~1 s of audio has arrived
+
+    def _synthesize_parts(self, loop, text: str, lang: str, early_split: bool, emit) -> int:
+        """Stream edge-tts audio. Emits mp3 file paths as they are ready (2 parts when
+        early_split, split on an MP3 frame boundary). Returns the number of parts emitted."""
         if time.monotonic() < self._edge_ok_until:
-            return None
-        fd, path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
-        os.close(fd)
+            return 0
+        import edge_tts
+        voice = self.voices.get(lang, self.voices["en"])
+        emitted = 0
+        buf = bytearray()
+
+        def flush(data: bytes) -> None:
+            nonlocal emitted
+            fd, path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            emit(path)
+            emitted += 1
+
+        async def run() -> None:
+            nonlocal buf
+            comm = edge_tts.Communicate(text, voice=voice, rate=self.rate, volume=self.volume,
+                                        boundary="WordBoundary")
+            split_done = not early_split
+            words: list[tuple[float, float]] = []  # (start_s, end_s) from edge-tts word timings
+            async for chunk in comm.stream():
+                if chunk.get("type") == "WordBoundary":
+                    start = chunk["offset"] / 1e7
+                    words.append((start, start + chunk["duration"] / 1e7))
+                    continue
+                if chunk.get("type") != "audio":
+                    continue
+                buf += chunk["data"]
+                if not split_done and len(buf) >= self.EARLY_SPLIT_BYTES:
+                    # cut in the silence between two words so the hand-over is inaudible
+                    gaps = [(b[0] - a[1], (a[1] + b[0]) / 2 * self.BYTES_PER_SECOND) for a, b in zip(words, words[1:])]
+                    gaps = [(w, pos) for w, pos in gaps if 2500 <= pos <= len(buf) - 600]
+                    pauses = [pos for w, pos in gaps if w >= 0.06]   # a real pause (comma etc.)
+                    target = int(pauses[-1] if pauses else gaps[-1][1] if gaps else self.EARLY_SPLIT_BYTES - 1500)
+                    cut = _frame_boundary(buf, target)
+                    if cut:
+                        flush(bytes(buf[:cut]))
+                        buf = buf[cut:]
+                        split_done = True
+            if buf:
+                flush(bytes(buf))
+
         try:
-            import edge_tts
-            voice = self.voices.get(lang, self.voices["en"])
-            comm = edge_tts.Communicate(text, voice=voice, rate=self.rate, volume=self.volume)
-            loop.run_until_complete(asyncio.wait_for(comm.save(path), timeout=8))
-            if os.path.getsize(path) == 0:
-                raise RuntimeError("empty audio")
-            return path
+            loop.run_until_complete(asyncio.wait_for(run(), timeout=10))
         except Exception as e:
-            log.warning("edge-tts failed (%s) — using offline SAPI voice", e)
-            self._edge_ok_until = time.monotonic() + 60
-            self._cleanup(path)
-            return None
+            if emitted == 0:
+                log.warning("edge-tts failed (%s) — using offline SAPI voice", e)
+                self._edge_ok_until = time.monotonic() + 60
+            else:
+                log.warning("edge-tts stream interrupted: %s", e)
+        return emitted
 
     def _ensure_mixer(self) -> bool:
         if self._mixer_ready:
@@ -158,6 +214,38 @@ class TTS:
         except Exception as e:
             log.error("Audio output init failed: %s", e)
         return self._mixer_ready
+
+    def _play_chain(self, path: str, q: queue.Queue) -> None:
+        """Play `path`; if the next queued item is another audio part, hand it to SDL's
+        music queue so the two parts play back-to-back without a Python-side gap."""
+        if not self._ensure_mixer():
+            self._cleanup(path)
+            return
+        import pygame
+        files = [path]
+        try:
+            pygame.mixer.music.load(path)
+            pygame.mixer.music.play()
+            chained = False
+            while pygame.mixer.music.get_busy() and not self._stop.is_set():
+                if not chained:
+                    with q.mutex:
+                        nxt = q.queue[0] if q.queue else None
+                    if nxt is not None and nxt[0] == "part" and nxt[2]:
+                        q.get_nowait()
+                        pygame.mixer.music.queue(nxt[2])
+                        files.append(nxt[2])
+                        chained = True
+                time.sleep(0.01)
+            if self._stop.is_set():
+                pygame.mixer.music.stop()
+            pygame.mixer.music.unload()
+        except Exception as e:
+            log.warning("Playback error: %s", e)
+            self._mixer_ready = False
+        finally:
+            for f in files:
+                self._cleanup(f)
 
     def _play_file(self, path: str) -> None:
         if not self._ensure_mixer():
@@ -203,3 +291,29 @@ class TTS:
                 os.remove(path)
             except OSError:
                 pass
+
+
+def _frame_boundary(data: bytearray, start: int) -> int | None:
+    """Index of an MPEG audio frame header at/after `start` that is followed by another
+    header one frame later (so a cut there leaves both halves decodable)."""
+    for i in range(max(0, start), len(data) - 4):
+        if data[i] == 0xFF and (data[i + 1] & 0xE0) == 0xE0:
+            size = _frame_size(data[i:i + 4])
+            if size and i + size + 1 < len(data) and data[i + size] == 0xFF and (data[i + size + 1] & 0xE0) == 0xE0:
+                return i
+    return None
+
+
+def _frame_size(h: bytes) -> int | None:
+    version_bits = (h[1] >> 3) & 0x3   # 3 = MPEG1, 2 = MPEG2, 0 = MPEG2.5
+    layer_bits = (h[1] >> 1) & 0x3     # 1 = Layer III
+    br_idx, sr_idx, pad = (h[2] >> 4) & 0xF, (h[2] >> 2) & 0x3, (h[2] >> 1) & 0x1
+    if layer_bits != 1 or br_idx in (0, 15) or sr_idx == 3 or version_bits == 1:
+        return None
+    if version_bits == 3:
+        bitrate = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][br_idx] * 1000
+        sr = [44100, 48000, 32000][sr_idx]
+        return 144 * bitrate // sr + pad
+    bitrate = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160][br_idx] * 1000
+    sr = [22050, 24000, 16000][sr_idx] // (1 if version_bits == 2 else 2)
+    return 72 * bitrate // sr + pad
