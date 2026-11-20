@@ -1,0 +1,47 @@
+# Jarvis backend — Python 3.13, Windows 11, CPU only.
+# Install:  venv\Scripts\python -m pip install -r requirements.txt
+
+# ── server / config ───────────────────────────────
+fastapi==0.136.3            # REST + WebSocket API for the HUD
+uvicorn==0.48.0             # runs the API in a background thread
+pydantic==2.13.4            # config validation (comes with FastAPI)
+python-dotenv==1.2.2        # secrets from .env
+PyYAML==6.0.3               # config/jarvis.yaml
+requests==2.34.2            # NewsAPI / OpenWeather / Yahoo Finance
+psutil==7.2.2               # system stats, alerts, /health
+
+# ── voice ─────────────────────────────────────────
+numpy==2.4.6
+sounddevice==0.5.5          # microphone capture
+faster-whisper==1.2.1       # speech-to-text (CTranslate2, int8 on CPU)
+openwakeword==0.6.0         # "hey jarvis" wake word
+onnxruntime==1.26.0         # runs openWakeWord and the MiniLM embedding model
+edge-tts==7.3.1             # neural TTS voices (online)
+pygame==2.6.1               # plays TTS audio
+pywin32==311                # offline TTS fallback (Windows SAPI) + COM
+
+# ── brain ─────────────────────────────────────────
+google-genai==2.6.0         # Gemini (chat, planner, vision)
+ollama==0.6.2               # offline LLM fallback client
+chromadb==1.5.9             # long-term memory, routines, file index
+tokenizers==0.22.2          # MiniLM tokenizer (chromadb dependency, used directly in core/embeddings.py)
+jsonschema==4.26.0          # validates tool-call arguments in the agent registry (chromadb dependency, pinned)
+
+# ── desktop control / skills ──────────────────────
+PyAutoGUI==0.9.54           # typing and keyboard shortcuts
+PyGetWindow==0.0.9          # find/focus windows to verify actions
+pyperclip==1.11.0           # clipboard; Unicode-safe typing via paste
+pycaw==20251023             # system volume (Windows Core Audio)
+comtypes==1.4.16            # COM for pycaw
+screen_brightness_control==0.27.1
+mss==10.2.0                 # fast screenshots
+pillow==12.2.0              # image encode for Gemini Vision
+yt-dlp==2026.10.26          # find YouTube audio streams for music
+python-vlc==3.0.21203       # stream music via installed VLC; independent of TTS, supports ducking
+pypdf==7.1.1                # PDF text for semantic file search (small, pure Python)
+google-auth==2.53.0         # Google Calendar REST calls
+google-auth-oauthlib==1.5.0 # one-time browser consent for Google Calendar
+
+# ── dev ───────────────────────────────────────────
+pytest==9.2.0
+httpx==0.28.1               # FastAPI TestClient
