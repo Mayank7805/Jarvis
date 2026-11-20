@@ -1,237 +1,239 @@
 """
-llm/gemini_client.py — Cloud LLM Client via Google Gemini
+llm/gemini_client.py — Google Gemini client with a model fallback chain.
 
-Provides a conversational interface to Gemini 2.5 Flash for queries that
-benefit from internet access or grounded search (weather, news, prices, etc.).
-Loads the API key from the .env file via python-dotenv.
+* Models come from config (llm.gemini_models / llm.vision_models).
+* Every request has a hard timeout (llm.request_timeout_s).
+* 404 "model not found" => model is marked dead for this process and skipped.
+* 429 / 5xx / timeout     => model is put on a short cooldown and the next one is tried.
+* If every model fails, GeminiUnavailable is raised so the router can fall back to Ollama.
 """
 
+from __future__ import annotations
+
+import json
+import logging
 import os
-from google import genai
-from google.genai import types
+import threading
+import time
+from typing import Iterator
+
+from core.text import SentenceSplitter
+
+log = logging.getLogger(__name__)
 
 
-# ──────────────────────────────────────────────
-#  Constants
-# ──────────────────────────────────────────────
-
-DEFAULT_MODEL = "gemini-2.5-flash"
-
-SYSTEM_PROMPT = (
-    "You are Jarvis, an AI assistant. Rules:\n"
-    "- MAXIMUM 2 sentences per response. No exceptions.\n"
-    "- Be direct and precise. No filler words.\n"
-    "- No bullet points. Plain conversational speech only.\n"
-    "- If answer needs more detail, give summary + offer to elaborate.\n"
-    "- User's name is Mayank."
-)
+def build_system_prompt(user_name: str = "Mayank", extra: str = "") -> str:
+    return (
+        "You are Jarvis, a calm, witty personal AI assistant (like Iron Man's JARVIS) "
+        f"running on {user_name}'s Windows laptop. Your replies are spoken aloud.\n"
+        "Rules:\n"
+        "- At most 2 short sentences unless the user explicitly asks for detail.\n"
+        "- Plain spoken language only: no markdown, lists, code blocks, URLs or emoji.\n"
+        "- Be direct. If more depth would help, give the gist and offer to elaborate.\n"
+        "- Reply in the same language the user used (English, Hindi, or Hinglish).\n"
+        f"- The user's name is {user_name}.\n"
+        + (extra + "\n" if extra else "")
+    )
 
 
-# ──────────────────────────────────────────────
-#  GeminiClient
-# ──────────────────────────────────────────────
+class GeminiUnavailable(RuntimeError):
+    """All configured Gemini models failed (offline, quota, or bad key)."""
+
 
 class GeminiClient:
-    """
-    Chat client backed by Google's new Gemini API SDK.
-
-    Args:
-        model:         Gemini model name (default: gemini-2.5-flash).
-        system_prompt: System-level instruction for the model.
-        api_key:       Explicit API key override; if None, reads GEMINI_API_KEY from env.
-    """
-
     def __init__(
         self,
-        model: str = DEFAULT_MODEL,
-        system_prompt: str = SYSTEM_PROMPT,
+        models: list[str] | None = None,
+        vision_models: list[str] | None = None,
+        timeout_s: float = 12.0,
+        system_prompt: str | None = None,
         api_key: str | None = None,
+        model: str | None = None,  # back-compat single-model arg
     ) -> None:
-        self.model_name = model
-        self.system_prompt = system_prompt
-        self._history: list[dict[str, str]] = []
+        self.models = list(models or ([model] if model else ["gemini-2.5-flash", "gemini-flash-lite-latest"]))
+        self.vision_models = list(vision_models or self.models)
+        self.timeout_s = timeout_s
+        self.system_prompt = system_prompt or build_system_prompt()
+        self._api_key = api_key or os.getenv("GEMINI_API_KEY")
+        self._client = None
+        self._lock = threading.Lock()
+        self._dead: set[str] = set()
+        self._cooldown_until: dict[str, float] = {}
+        self.last_model_used: str | None = None
 
-        # Resolve API key
-        key = api_key or os.getenv("GEMINI_API_KEY")
-        if not key:
-            raise EnvironmentError(
-                "GEMINI_API_KEY not found. Set it in your .env file or pass it explicitly."
-            )
-
-        # Initialize the new SDK client
-        self.client = genai.Client(api_key=key)
-
-    # ── Public API ──────────────────────────
-
-    def chat(self, prompt: str, history: list[dict[str, str]] | None = None, memory_context: str = "") -> str:
-        """
-        Send a user message and return the assistant's reply.
-        """
-        working_history = history if history is not None else self._history
-
-        # Build effective system prompt with memory context
-        effective_prompt = self.system_prompt
-        if memory_context:
-            effective_prompt = (
-                f"Relevant context from memory:\n{memory_context}\n\n"
-                f"{self.system_prompt}"
-            )
-
-        # Build new SDK history using types.Content and types.Part
-        contents = []
-        for msg in working_history:
-            role = "model" if msg["role"] == "assistant" else "user"
-            contents.append(
-                types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])])
-            )
-
-        contents.append(
-            types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
-        )
-
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=effective_prompt,
-                )
-            )
-            reply = response.text.strip()
-        except Exception as e:
-            raise RuntimeError(f"Gemini API error: {e}") from e
-
-        if not reply:
-            raise RuntimeError("Gemini returned an empty response.")
-
-        # Persist the turn in internal history (only when using it)
-        if history is None:
-            self._history.append({"role": "user", "content": prompt})
-            self._history.append({"role": "assistant", "content": reply})
-
-        return reply
-
-    def stream_chat(
-        self,
-        prompt: str,
-        history: list[dict[str, str]] | None = None,
-        memory_context: str = "",
-    ):
-        """
-        Stream the assistant's reply sentence-by-sentence.
-
-        Yields complete sentences as they become available from the
-        Gemini streaming API. After the generator is fully consumed,
-        the turn is persisted in internal history (when no external
-        history is provided).
-
-        Args:
-            prompt:         The user's text input.
-            history:        Optional external history (caller-managed).
-            memory_context: Optional context from long-term memory.
-
-        Yields:
-            str — One complete sentence at a time.
-        """
-        import re
-
-        working_history = history if history is not None else self._history
-
-        # Build effective system prompt with memory context
-        effective_prompt = self.system_prompt
-        if memory_context:
-            effective_prompt = (
-                f"Relevant context from memory:\n{memory_context}\n\n"
-                f"{self.system_prompt}"
-            )
-
-        # Build contents list (same structure as chat())
-        contents = []
-        for msg in working_history:
-            role = "model" if msg["role"] == "assistant" else "user"
-            contents.append(
-                types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])])
-            )
-        contents.append(
-            types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
-        )
-
-        try:
-            response_stream = self.client.models.generate_content_stream(
-                model=self.model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=effective_prompt,
-                ),
-            )
-
-            buffer = ""
-            full_response = ""
-            # Regex: split keeping the delimiter attached to the sentence
-            sentence_re = re.compile(r'(?<=[.!?])\s+')
-
-            for chunk in response_stream:
-                text = chunk.text if chunk.text else ""
-                if not text:
-                    continue
-                buffer += text
-                full_response += text
-
-                # Split buffer into sentences
-                parts = sentence_re.split(buffer)
-                # All parts except the last are complete sentences
-                for sentence in parts[:-1]:
-                    sentence = sentence.strip()
-                    if sentence:
-                        yield sentence
-                # Keep the incomplete part in the buffer
-                buffer = parts[-1] if parts else ""
-
-            # Yield any remaining text in the buffer
-            if buffer.strip():
-                yield buffer.strip()
-
-            # Persist the turn in internal history (only when using it)
-            full_text = full_response.strip()
-            if history is None and full_text:
-                self._history.append({"role": "user", "content": prompt})
-                self._history.append({"role": "assistant", "content": full_text})
-
-        except Exception as e:
-            raise RuntimeError(f"Gemini streaming API error: {e}") from e
-
-    def search_and_answer(self, query: str) -> str:
-        """
-        Perform a grounded Google Search query via Gemini.
-
-        Uses Gemini's built-in google_search tool so the model can fetch
-        live information (weather, news, stock prices, etc.) before answering.
-        """
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=query,
-                config=types.GenerateContentConfig(
-                    system_instruction=self.system_prompt,
-                    tools=[{"google_search": {}}]
-                )
-            )
-            reply = response.text.strip()
-        except Exception as e:
-            # Fall back to regular chat if grounded search fails
-            print(f"⚠️  Grounded search failed, falling back to regular chat: {e}")
-            return self.chat(query)
-
-        if not reply:
-            return self.chat(query)
-
-        return reply
-
-    def reset_history(self) -> None:
-        """Clear the conversation history to start a fresh session."""
-        self._history.clear()
+    # ── plumbing ──────────────────────────────
 
     @property
-    def history(self) -> list[dict[str, str]]:
-        """Return a copy of the current conversation history."""
-        return list(self._history)
+    def available(self) -> bool:
+        return bool(self._api_key)
+
+    @property
+    def model_name(self) -> str:
+        return self.last_model_used or self.models[0]
+
+    def _get_client(self):
+        if not self._api_key:
+            raise GeminiUnavailable("GEMINI_API_KEY is not set in .env")
+        with self._lock:
+            if self._client is None:
+                from google import genai
+                from google.genai import types
+                self._client = genai.Client(
+                    api_key=self._api_key,
+                    # attempts=1: fail fast on 429/5xx and let our model chain move on,
+                    # instead of the SDK sleeping through its own backoff retries.
+                    http_options=types.HttpOptions(timeout=int(self.timeout_s * 1000),
+                                                   retry_options=types.HttpRetryOptions(attempts=1)),
+                )
+            return self._client
+
+    def _candidates(self, chain: list[str]) -> list[str]:
+        now = time.time()
+        live = [m for m in chain if m not in self._dead and self._cooldown_until.get(m, 0) <= now]
+        # If everything is cooling down, still try the non-dead ones rather than give up.
+        return live or [m for m in chain if m not in self._dead]
+
+    def _note_failure(self, model: str, err: Exception) -> None:
+        msg = str(err)
+        if "404" in msg or "NOT_FOUND" in msg or "no longer available" in msg:
+            self._dead.add(model)
+            log.warning("Gemini model %s unavailable (404) - removed from chain", model)
+        else:
+            cooldown = 60 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else 20
+            self._cooldown_until[model] = time.time() + cooldown
+            log.warning("Gemini model %s failed (%s) - cooling down %ss", model, msg[:160], cooldown)
+
+    @staticmethod
+    def _gen_config(model: str, system: str | None, **extra):
+        from google.genai import types
+        kwargs = dict(extra)
+        if system:
+            kwargs["system_instruction"] = system
+        # 2.5-flash "thinks" by default which adds latency; voice wants speed.
+        if "2.5-flash" in model and "thinking_config" not in kwargs:
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return types.GenerateContentConfig(**kwargs)
+
+    @staticmethod
+    def _contents(prompt: str, history: list[dict] | None):
+        from google.genai import types
+        contents = []
+        for msg in history or []:
+            role = "model" if msg.get("role") == "assistant" else "user"
+            if msg.get("content"):
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
+        return contents
+
+    def generate(self, contents, system: str | None = None, chain: list[str] | None = None, **config_extra):
+        """Run generate_content across the fallback chain. Returns the raw response."""
+        client = self._get_client()
+        errors = []
+        for model in self._candidates(chain or self.models):
+            try:
+                resp = client.models.generate_content(
+                    model=model, contents=contents, config=self._gen_config(model, system, **config_extra)
+                )
+                self.last_model_used = model
+                return resp
+            except Exception as e:  # noqa: BLE001 - SDK raises many types
+                self._note_failure(model, e)
+                errors.append(f"{model}: {str(e)[:120]}")
+        raise GeminiUnavailable("; ".join(errors) or "no Gemini models available")
+
+    # ── public API ────────────────────────────
+
+    def _system(self, memory_context: str, extra_system: str) -> str:
+        parts = [self.system_prompt]
+        if extra_system:
+            parts.append(extra_system)
+        if memory_context:
+            parts.append("Relevant memory (use only if helpful):\n" + memory_context)
+        return "\n\n".join(parts)
+
+    def chat(self, prompt: str, history: list[dict] | None = None, memory_context: str = "",
+             extra_system: str = "") -> str:
+        resp = self.generate(self._contents(prompt, history), system=self._system(memory_context, extra_system))
+        text = (resp.text or "").strip()
+        if not text:
+            raise GeminiUnavailable("Gemini returned an empty response")
+        return text
+
+    def stream_chat(self, prompt: str, history: list[dict] | None = None, memory_context: str = "",
+                    extra_system: str = "") -> Iterator[str]:
+        """Yield complete sentences as they stream in. Falls through the chain if a
+        model fails before producing output."""
+        client = self._get_client()
+        system = self._system(memory_context, extra_system)
+        contents = self._contents(prompt, history)
+        errors = []
+        for model in self._candidates(self.models):
+            yielded = False
+            try:
+                stream = client.models.generate_content_stream(
+                    model=model, contents=contents, config=self._gen_config(model, system)
+                )
+                splitter = SentenceSplitter()
+                for chunk in stream:
+                    piece = getattr(chunk, "text", None) or ""
+                    for sentence in splitter.feed(piece):
+                        yielded = True
+                        yield sentence
+                for sentence in splitter.flush():
+                    yielded = True
+                    yield sentence
+                self.last_model_used = model
+                if yielded:
+                    return
+                errors.append(f"{model}: empty stream")
+            except Exception as e:  # noqa: BLE001
+                if yielded:
+                    log.warning("Gemini stream broke mid-reply on %s: %s", model, e)
+                    return
+                self._note_failure(model, e)
+                errors.append(f"{model}: {str(e)[:120]}")
+        raise GeminiUnavailable("; ".join(errors) or "no Gemini models available")
+
+    def generate_json(self, prompt: str, system: str | None = None, schema: dict | None = None):
+        """Ask for a JSON response and parse it. Raises ValueError if unparsable."""
+        extra = {"response_mime_type": "application/json"}
+        if schema:
+            extra["response_json_schema"] = schema
+        resp = self.generate(prompt, system=system, **extra)
+        return parse_json_loose(resp.text or "")
+
+    def vision(self, image_bytes: bytes, prompt: str, mime_type: str = "image/png", system: str | None = None) -> str:
+        from google.genai import types
+        contents = [types.Content(role="user", parts=[
+            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            types.Part.from_text(text=prompt),
+        ])]
+        resp = self.generate(contents, system=system, chain=self.vision_models)
+        return (resp.text or "").strip()
+
+    def search_and_answer(self, query: str) -> str:
+        """Grounded Google Search answer (for live facts)."""
+        resp = self.generate(query, system=self.system_prompt, tools=[{"google_search": {}}])
+        return (resp.text or "").strip()
+
+    def reset_history(self) -> None:  # history is owned by the session now
+        pass
+
+
+def parse_json_loose(text: str):
+    """Parse JSON, tolerating ```json fences or leading prose."""
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        text = text[text.find("\n") + 1:] if "\n" in text else text
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for open_c, close_c in (("{", "}"), ("[", "]")):
+            s, e = text.find(open_c), text.rfind(close_c)
+            if s != -1 and e > s:
+                try:
+                    return json.loads(text[s:e + 1])
+                except json.JSONDecodeError:
+                    continue
+    raise ValueError(f"Could not parse JSON from model output: {text[:200]}")

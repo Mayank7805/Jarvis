@@ -19,9 +19,6 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
-from dotenv import load_dotenv
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -307,58 +304,44 @@ def get_world_data() -> dict:
 #  Spoken Summary (for TTS)
 # ──────────────────────────────────────────────
 
-def get_spoken_summary() -> str:
-    """
-    Generate a concise, TTS-friendly summary of world events.
-
-    Called by the router when the user says "what's happening in the world".
-    Jarvis speaks this while the dashboard opens on screen.
-
-    Returns:
-        A voice-friendly summary string.
-    """
-    data = get_world_data()
-
-    parts = ["Here's what's happening in the world."]
-
-    # Top headlines (first 3)
-    news = data.get("news", [])
-    if news:
-        parts.append("Top headlines:")
-        for i, article in enumerate(news[:3], 1):
-            parts.append(f"{i}. {article['title']}.")
-
-    # Markets
-    markets = data.get("markets", {})
-    market_parts = []
-    for key in ("nifty", "sensex", "btc"):
-        m = markets.get(key, {})
+def get_spoken_summary(data: dict | None = None) -> str:
+    """Two spoken sentences while the dashboard opens (details are on screen)."""
+    data = data or get_world_data()
+    news = data.get("news") or []
+    first = f"Here's the world right now. The top story: {news[0]['title'].rstrip('.')}." if news         else "Here's the world right now, though the news feed is unavailable."
+    bits = []
+    for key, label in (("nifty", "Nifty"), ("btc", "Bitcoin")):
+        m = (data.get("markets") or {}).get(key) or {}
         if m.get("value"):
-            direction = "up" if m["changePercent"] >= 0 else "down"
-            if key == "btc":
-                market_parts.append(
-                    f"Bitcoin is at ${m['value']:,.0f}, {direction} {abs(m['changePercent'])}%"
-                )
-            else:
-                market_parts.append(
-                    f"{m['name']} is at {m['value']:,.0f}, {direction} {abs(m['changePercent'])}%"
-                )
+            bits.append(f"{label} is {'up' if m['changePercent'] >= 0 else 'down'} {abs(m['changePercent']):.1f} percent")
+    w = data.get("weather") or {}
+    if w.get("condition") and w.get("condition") != "unavailable":
+        bits.append(f"it's {w['temp']} degrees in {w['city']}")
+    second = (bits[0][0].upper() + ", ".join(bits)[1:] + ".") if bits else ""
+    return f"{first} {second}".strip()
 
-    if market_parts:
-        parts.append("Markets: " + ". ".join(market_parts) + ".")
 
-    # Weather
-    weather = data.get("weather", {})
-    if weather.get("temp"):
-        parts.append(
-            f"Weather in {weather['city']}: {weather['temp']}°C, {weather['condition']}."
-        )
-
-    # Sports (first 2)
-    sports = data.get("sports", [])
-    if sports:
-        parts.append("In sports:")
-        for article in sports[:2]:
-            parts.append(f"{article['title']}.")
-
-    return " ".join(parts)
+def summarize_article(index: int, lang: str = "en") -> tuple[dict | None, str]:
+    """Gemini summary of the index-th headline (0-based, -1 = last). Returns (article, summary)."""
+    news = get_world_data().get("news") or []
+    if not news:
+        return None, "The news feed isn't available right now."
+    if index < -len(news) or index >= len(news):
+        return None, f"There are only {len(news)} stories on the board."
+    art = news[index]
+    cache_key = f"summary_{art['url']}_{lang}"
+    cached = _get_cached(cache_key, 3600)
+    if cached:
+        return art, cached
+    try:
+        from core.services import services
+        lang_line = {"hi": "Answer in Hindi.", "hinglish": "Answer in Hinglish."}.get(lang, "")
+        summary = services.get_gemini().chat(
+            f"Summarize this news story in 2 or 3 spoken sentences for a busy listener, with context on why it matters. "
+            f"Only use the given facts. {lang_line}\nHeadline: {art['title']}\nSource: {art['source']}\n"
+            f"Description: {art.get('description') or ''}", history=[])
+    except Exception as e:
+        logger.warning("Article summary failed: %s", e)
+        summary = art.get("description") or art["title"]
+    _set_cached(cache_key, summary)
+    return art, summary

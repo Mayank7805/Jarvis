@@ -1,0 +1,247 @@
+"""
+core/agent/tools.py — Every action Jarvis can take, registered with a JSON schema
+and a safety level. The planner can only choose from this list.
+
+BLOCKED tools are registered on purpose so attempts are refused *and logged*
+(the old agent could exec model-generated Python and shell commands).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+from ctypes import wintypes
+from pathlib import Path
+
+from core.agent.registry import Safety, Tool, ToolRegistry, ToolResult
+
+
+def _s(**props) -> dict:
+    """Small helper to build an object schema. Keys ending in '?' are optional."""
+    required = [k for k in props if not k.endswith("?")]
+    return {"type": "object", "additionalProperties": False, "required": required,
+            "properties": {k.rstrip("?"): v for k, v in props.items()}}
+
+
+STR = {"type": "string", "minLength": 1}
+OPT_STR = {"type": "string"}
+LEVEL = {"type": "integer", "minimum": 0, "maximum": 100}
+LANG = {"type": "string", "enum": ["en", "hi", "hinglish"]}
+
+
+# ── small tools implemented here ─────────────────────────────────────────
+
+def _desktop() -> Path:
+    for c in (Path.home() / "OneDrive" / "Desktop", Path.home() / "Desktop"):
+        if c.exists():
+            return c
+    return Path.home()
+
+
+def write_file(filename: str, content: str) -> ToolResult:
+    safe = re.sub(r'[<>:"/\\|?*]', "_", filename).strip() or "note.txt"
+    path = _desktop() / safe
+    path.write_text(content, encoding="utf-8")
+    return ToolResult(True, f"Saved {safe} on your Desktop.", verified=path.exists())
+
+
+def _file_exists_on_desktop(args: dict) -> Safety:
+    safe = re.sub(r'[<>:"/\\|?*]', "_", args.get("filename", ""))
+    return Safety.CONFIRM if (_desktop() / safe).exists() else Safety.SAFE
+
+
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+
+def delete_file(path: str) -> ToolResult:
+    """Move a file to the Recycle Bin (recoverable)."""
+    p = Path(os.path.expandvars(os.path.expanduser(path)))
+    if not p.is_absolute():
+        p = _desktop() / p
+    if not p.exists():
+        return ToolResult(False, f"I can't find {p.name}.")
+    protected = [Path(os.environ.get("WINDIR", r"C:\Windows")), Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))]
+    if any(str(p).lower().startswith(str(d).lower()) for d in protected) or p == p.anchor:
+        return ToolResult(False, "That location is protected, I won't delete there.")
+    op = _SHFILEOPSTRUCTW(wFunc=3, pFrom=str(p) + "\0\0", fFlags=0x0040 | 0x0010 | 0x0004 | 0x0400)  # recycle, silent
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc != 0 or p.exists():
+        return ToolResult(False, f"Deleting {p.name} failed (code {rc}).")
+    return ToolResult(True, f"Moved {p.name} to the Recycle Bin.", verified=True)
+
+
+def open_file(path: str) -> ToolResult:
+    p = Path(os.path.expandvars(os.path.expanduser(path)))
+    if not p.exists():
+        return ToolResult(False, f"I can't find {p.name}.")
+    os.startfile(str(p))
+    return ToolResult(True, f"Opened {p.name}.")
+
+
+def clipboard(action: str, text: str = "") -> ToolResult:
+    import pyperclip
+    if action == "copy":
+        pyperclip.copy(text)
+        return ToolResult(True, "Copied to clipboard.")
+    content = (pyperclip.paste() or "").strip()
+    if not content:
+        return ToolResult(True, "The clipboard is empty.")
+    return ToolResult(True, "Your clipboard says: " + (content[:200] + "..." if len(content) > 200 else content), data=content)
+
+
+def system_info(kind: str = "all") -> ToolResult:
+    import psutil
+    parts = []
+    if kind in ("battery", "all"):
+        b = psutil.sensors_battery()
+        if b:
+            parts.append(f"battery {b.percent:.0f} percent{' and charging' if b.power_plugged else ''}")
+    if kind in ("cpu", "all"):
+        parts.append(f"CPU {psutil.cpu_percent(interval=0.3):.0f} percent")
+    if kind in ("ram", "all"):
+        vm = psutil.virtual_memory()
+        parts.append(f"RAM {vm.percent:.0f} percent used, {vm.available / 1e9:.1f} GB free")
+    if kind in ("disk", "all"):
+        du = psutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+        parts.append(f"disk {du.percent:.0f} percent full")
+    return ToolResult(True, (", ".join(parts) or "No data").capitalize() + ".")
+
+
+def weather(city: str = "") -> ToolResult:
+    from core.config import get_config
+    from skills.weather import get_weather_data
+    reply, data = get_weather_data(city or get_config().user.city)
+    if data:
+        try:
+            from server.event_bus import event_bus
+            event_bus.broadcast("content_update", {"type": "weather", "payload": data})
+        except Exception:
+            pass
+    return ToolResult(bool(data), reply, data=data)
+
+
+def news(topic: str = "") -> ToolResult:
+    from skills.news import get_news_data
+    reply, headlines = get_news_data(topic or "top news")
+    if headlines:
+        try:
+            from server.event_bus import event_bus
+            event_bus.broadcast("content_update", {"type": "news", "payload": {"headlines": headlines}})
+        except Exception:
+            pass
+    return ToolResult(bool(headlines), reply, data=headlines)
+
+
+def remember_fact(fact: str) -> ToolResult:
+    from core.services import services
+    if services.memory is None:
+        return ToolResult(False, "My memory isn't available right now.")
+    services.memory.remember("fact", fact)
+    return ToolResult(True, "Got it, I'll remember that.")
+
+
+def recall_fact(query: str) -> ToolResult:
+    from core.services import services
+    hit = services.memory.recall(query) if services.memory else None
+    if hit:
+        hit = re.sub(r"^(fact|note):\s*", "", hit).rstrip(".")
+    return ToolResult(bool(hit), f"You told me {hit}." if hit else "I don't have anything saved about that.")
+
+
+# ── registry ─────────────────────────────────────────────────────────────
+
+def build_registry() -> ToolRegistry:
+    from skills import app_launcher, dev_tools, email_skill, file_search, google_calendar, messaging, notes
+    from skills import screenshot, system_control, timer
+    from skills.music import player
+
+    r = ToolRegistry()
+    add = r.register
+
+    add(Tool("open_app", "Open a desktop application (notepad, chrome, vs code, spotify, settings...). Waits for its window.",
+             _s(name=STR), app_launcher.open_app))
+    add(Tool("open_url", "Open a website in the browser.", _s(url=STR), app_launcher.open_url))
+    add(Tool("web_search", "Search Google (or YouTube when site='youtube') in the browser.",
+             _s(query=STR, **{"site?": OPT_STR}), app_launcher.web_search))
+    add(Tool("type_text", "Type text into the currently focused window. Use after open_app.",
+             _s(text=STR, **{"press_enter?": {"type": "boolean"}}), system_control.type_text))
+    add(Tool("new_document", "Open a new blank document (Ctrl+N) in an editor and verify it; use between open_app and type_text.",
+             _s(**{"app?": OPT_STR}), system_control.new_document))
+    add(Tool("press_keys", "Press a key or shortcut, e.g. 'ctrl+s', 'enter', 'alt+tab', 'win+d'.",
+             _s(keys=STR), system_control.press_keys))
+    add(Tool("wait", "Pause between steps (seconds, max 15).",
+             _s(seconds={"type": "number", "minimum": 0, "maximum": 15}), system_control.wait))
+    add(Tool("set_volume", "Set system volume 0-100 or action mute/unmute/up/down/max.",
+             _s(**{"level?": LEVEL, "action?": {"type": "string", "enum": ["mute", "unmute", "up", "down", "max"]}}),
+             system_control.set_volume))
+    add(Tool("set_brightness", "Set screen brightness 0-100 or action up/down/max.",
+             _s(**{"level?": LEVEL, "action?": {"type": "string", "enum": ["up", "down", "max"]}}),
+             system_control.set_brightness))
+    add(Tool("power", "Lock, sleep, shutdown, restart the PC, or cancel a pending shutdown.",
+             _s(action={"type": "string", "enum": ["lock", "sleep", "shutdown", "restart", "cancel"]}), system_control.power,
+             safety_fn=lambda a: Safety.CONFIRM if a.get("action") in ("shutdown", "restart", "sleep") else Safety.SAFE,
+             confirm_text=lambda a: f"Do you really want me to {a.get('action')} the computer?"))
+    add(Tool("system_info", "Battery, CPU, RAM or disk status.",
+             _s(**{"kind?": {"type": "string", "enum": ["battery", "cpu", "ram", "disk", "all"]}}), system_info))
+    add(Tool("take_screenshot", "Save a screenshot.", _s(), screenshot.take_screenshot))
+    add(Tool("read_screen", "Look at the screen with vision AI and answer a question about it (read, explain, solve).",
+             _s(**{"question?": OPT_STR, "lang?": LANG}), screenshot.read_screen))
+    add(Tool("add_note", "Save a note.", _s(text=STR), lambda text: notes.add_note(text)))
+    add(Tool("read_notes", "Read the latest notes aloud.", _s(**{"count?": {"type": "integer", "minimum": 1, "maximum": 20}}),
+             lambda count=5: notes.read_notes(count)))
+    add(Tool("clear_notes", "Delete all notes (a backup is kept).", _s(), lambda: notes.clear_notes(),
+             safety=Safety.CONFIRM, confirm_text=lambda a: "Clear all your notes?"))
+    add(Tool("set_timer", "Start a countdown timer.",
+             _s(seconds={"type": "number", "exclusiveMinimum": 0}, **{"label?": OPT_STR}), timer.set_timer))
+    add(Tool("cancel_timers", "Cancel all running timers.", _s(), timer.cancel_timers))
+    add(Tool("play_music", "Play a song/artist/genre from YouTube.", _s(query=STR), player.play))
+    add(Tool("music_control", "Pause, resume, stop, louder or quieter music.",
+             _s(action={"type": "string", "enum": ["pause", "resume", "stop", "louder", "quieter"]}), player.control))
+    add(Tool("weather", "Current weather for a city (default: home city).", _s(**{"city?": OPT_STR}), weather))
+    add(Tool("news", "Latest headlines, optionally on a topic.", _s(**{"topic?": OPT_STR}), news))
+    add(Tool("clipboard", "Read the clipboard or copy text to it.",
+             _s(action={"type": "string", "enum": ["read", "copy"]}, **{"text?": OPT_STR}), clipboard))
+    add(Tool("write_file", "Create a text file on the Desktop.", _s(filename=STR, content=OPT_STR), write_file,
+             safety_fn=_file_exists_on_desktop, confirm_text=lambda a: f"{a.get('filename')} already exists. Overwrite it?"))
+    add(Tool("delete_file", "Move a file to the Recycle Bin.", _s(path=STR), delete_file, safety=Safety.CONFIRM,
+             confirm_text=lambda a: f"Move {Path(a.get('path', '')).name} to the Recycle Bin?"))
+    add(Tool("open_file", "Open a file by full path.", _s(path=STR), open_file))
+    add(Tool("find_files", "Semantic search of the user's folders; opens the best match ('pull up my ML notes').",
+             _s(query=STR, **{"open_best?": {"type": "boolean"}}), file_search.find_files))
+    add(Tool("email_summary", "Summarize unread Gmail.", _s(**{"count?": {"type": "integer", "minimum": 1, "maximum": 20}}),
+             lambda count=5: email_skill.summarize_inbox(count)))
+    add(Tool("email_draft", "Write an email draft (saved to Gmail drafts, not sent).",
+             _s(to=STR, about=STR, **{"lang?": LANG}), email_skill.draft_email))
+    add(Tool("email_send", "Send an email.", _s(to=STR, subject=OPT_STR, body=STR), email_skill.send_email,
+             safety=Safety.CONFIRM, confirm_text=lambda a: f"Send the email to {a.get('to')} saying: {a.get('body', '')[:120]}?"))
+    add(Tool("email_send_draft", "Send the most recent email draft.", _s(), email_skill.send_last_draft,
+             safety=Safety.CONFIRM, confirm_text=lambda a: _draft_confirm()))
+    add(Tool("calendar_today", "Read the calendar schedule for today or tomorrow.",
+             _s(**{"day?": {"type": "string", "enum": ["today", "tomorrow"]}}), google_calendar.schedule))
+    add(Tool("calendar_add", "Add a calendar event.",
+             _s(title=STR, when=STR, **{"duration_minutes?": {"type": "integer", "minimum": 5, "maximum": 1440}}),
+             google_calendar.add_event, safety=Safety.CONFIRM,
+             confirm_text=lambda a: f"Add {a.get('title')} to your calendar, {a.get('when')}?"))
+    add(Tool("draft_message", "Draft a chat message for someone; copied to clipboard, not sent.",
+             _s(recipient=STR, intent=STR, **{"tone?": OPT_STR, "lang?": LANG}), messaging.draft_message))
+    add(Tool("git_status", "Git status of a project.", _s(**{"project?": OPT_STR}), dev_tools.git_status))
+    add(Tool("open_project", "Open a project folder in VS Code.", _s(**{"project?": OPT_STR}), dev_tools.open_in_vscode))
+    add(Tool("start_project", "Start a project's dev server in a new terminal.", _s(**{"project?": OPT_STR}),
+             dev_tools.start_server))
+    add(Tool("remember_fact", "Remember a personal fact for later.", _s(fact=STR), remember_fact))
+    add(Tool("recall_fact", "Recall a fact the user asked me to remember.", _s(query=STR), recall_fact))
+
+    # Deliberately blocked — present so attempts are refused and logged.
+    add(Tool("run_shell", "Run an arbitrary shell command.", _s(command=STR), None, safety=Safety.BLOCKED))
+    add(Tool("run_python", "Execute generated Python code.", _s(code=STR), None, safety=Safety.BLOCKED))
+    return r
+
+
+def _draft_confirm() -> str:
+    from core.services import services
+    d = services.state.get("last_email_draft") or {}
+    return f"Send the email to {d.get('to', 'them')} with subject {d.get('subject', '')}?"

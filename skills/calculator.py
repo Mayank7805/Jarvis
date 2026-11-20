@@ -1,183 +1,89 @@
 """
-skills/calculator.py — Calculator Skill
+skills/calculator.py — Spoken arithmetic ("what is 15 percent of 240").
 
-Evaluates math expressions safely using ``sympy`` (no raw ``eval``).
-Converts natural-language math ("5 plus 3") to symbolic expressions
-and solves them.
-
-Dependencies:
-    pip install sympy
-
-Smart "what is" guard:
-    The keyword "what is" only triggers this skill when the query also
-    contains digits OR math words (plus, minus, times, etc.).
-    Pure "what is X" without numbers → returns False, falls through to LLM.
+Evaluation uses a tiny AST walker (numbers and + - * / % ** only, with size
+limits) — no eval/sympify, so "9**9**9**9" can't hang the assistant.
 """
 
+from __future__ import annotations
+
+import ast
+import math
+import operator
 import re
 
 from skills.base_skill import BaseSkill
 
+_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.Mod: operator.mod, ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos}
 
-# Words that confirm a "what is" query is actually math
-MATH_WORDS: set[str] = {
-    "plus", "minus", "times", "divided", "multiply", "multiplied",
-    "percent", "percentage", "square root", "sqrt", "power",
-    "raised", "modulo", "mod", "factorial",
-}
+
+def safe_eval(expr: str) -> float:
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
+            left, right = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Pow) and (abs(right) > 100 or abs(left) > 1e6):
+                raise ValueError("number too large")
+            return _OPS[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
+            return _OPS[type(node.op)](ev(node.operand))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "sqrt" and len(node.args) == 1:
+            return math.sqrt(ev(node.args[0]))
+        raise ValueError("unsupported expression")
+    return ev(ast.parse(expr, mode="eval"))
+
+
+_WORDS = [(r"\bplus\b|\badd\b|\bjod\b", "+"), (r"\bminus\b|\bsubtract\b|\bghata\b", "-"),
+          (r"\b(times|multiplied by|multiply by|into|guna)\b|\bx\b", "*"),
+          (r"\b(divided by|over|divide by|bhag)\b", "/"), (r"\b(mod|modulo)\b", "%"),
+          (r"\b(to the power of|raised to the power of|raised to|to the power|power)\b", "**")]
+
+
+def to_expression(query: str) -> str:
+    q = query.lower().strip().rstrip("?.")
+    q = re.sub(r"^(hey jarvis,?\s*)?(calculate|compute|evaluate|what is|what's|how much is|kitna hai|kitna hota hai)\s+", "", q)
+    q = re.sub(r"\s+(kitna hai|kitna hota hai|equals|please)$", "", q)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:percent|%)\s*of\s*(\d+(?:\.\d+)?)", q)
+    if m:
+        return f"({m.group(1)}/100)*{m.group(2)}"
+    m = re.fullmatch(r"(?:the\s+)?(?:square\s*root\s*(?:of)?|sqrt)\s*(\d+(?:\.\d+)?)", q)
+    if m:
+        return f"sqrt({m.group(1)})"
+    q = re.sub(r"(\d+(?:\.\d+)?)\s*squared", r"\1**2", q)
+    q = re.sub(r"(\d+(?:\.\d+)?)\s*cubed", r"\1**3", q)
+    for pat, rep in _WORDS:
+        q = re.sub(pat, rep, q)
+    q = q.replace("×", "*").replace("÷", "/").replace("^", "**")
+    if re.search(r"[a-z]", q):
+        return ""
+    return re.sub(r"\s+", "", q)
+
+
+def _looks_like_math(expr: str) -> bool:
+    return bool(re.fullmatch(r"[\d.+\-*/%()sqrt]+", expr)) and bool(re.search(r"\d\s*(\*\*|[-+*/%])\s*[\d(]|sqrt\(", expr))
 
 
 class CalculatorSkill(BaseSkill):
-    """Evaluates math expressions safely using sympy."""
-
-    @property
-    def name(self) -> str:
-        return "Calculator"
-
-    @property
-    def keywords(self) -> list[str]:
-        return [
-            "calculate", "what is", "math",
-            "plus", "minus", "times", "divided",
-            "percent", "square root",
-        ]
+    name = "Calculator"
+    keywords = ["calculate", "plus", "minus", "times", "divided", "percent", "square root", "kitna"]
 
     def can_handle(self, query: str) -> bool:
-        """
-        Smart matching: "what is" only triggers when the query also
-        contains numbers or math-specific words.
-
-        "what is 5 plus 3"    → True  (has digits + math word)
-        "what is the time"    → False (no digits, no math word)
-        "calculate 2 * 5"     → True  (explicit "calculate" keyword)
-        "square root of 144"  → True  (math word keyword)
-        """
-        q = query.lower()
-
-        # "what is" requires extra validation
-        if "what is" in q:
-            has_digits = bool(re.search(r"\d", q))
-            has_math_word = any(mw in q for mw in MATH_WORDS)
-            return has_digits or has_math_word
-
-        # All other keywords are unambiguous math triggers
-        other_keywords = [kw for kw in self.keywords if kw != "what is"]
-        return any(kw in q for kw in other_keywords)
+        return _looks_like_math(to_expression(query))
 
     def execute(self, query: str) -> str:
-        """Parse the math expression and evaluate it."""
-        expression = self._nl_to_expression(query)
-        if not expression:
-            return "I couldn't find a math expression in that. Try saying calculate 5 plus 3."
-
-        return self._evaluate(expression)
-
-    # ── Evaluation ─────────────────────────────
-
-    @staticmethod
-    def _evaluate(expression: str) -> str:
-        """
-        Evaluate a math expression string safely using sympy.
-
-        Returns a voice-friendly result string.
-        """
+        expr = to_expression(query)
         try:
-            from sympy import sympify, N, SympifyError
-            from sympy import sqrt, pi, E, oo  # noqa: F401  — needed in namespace
-
-            # sympify safely parses the expression (no eval)
-            result = sympify(expression)
-
-            # Evaluate to a numeric value
-            numeric = float(N(result))
-
-            # Format nicely for voice
-            # If it's an integer, drop the decimal
-            if numeric == int(numeric):
-                answer = str(int(numeric))
-            else:
-                # Round to 6 decimal places for voice readout
-                answer = str(round(numeric, 6))
-
-            return f"The answer is {answer}."
-
-        except (SympifyError, TypeError, ValueError):
-            return f"Sorry, I couldn't calculate that expression: {expression}"
-        except Exception as e:
-            return f"Math error: {e}"
-
-    # ── Natural Language → Expression ──────────
-
-    @staticmethod
-    def _nl_to_expression(query: str) -> str:
-        """
-        Convert natural-language math to a sympy-compatible expression.
-
-        Examples:
-            "what is 5 plus 3"           → "5 + 3"
-            "calculate 10 divided by 2"  → "10 / 2"
-            "square root of 144"         → "sqrt(144)"
-            "2 raised to the power 8"    → "2 ** 8"
-            "15 percent of 200"          → "(15/100) * 200"
-            "what is 50% of 300"         → "(50/100) * 300"
-        """
-        q = query.lower().strip()
-
-        # Remove trigger phrases
-        for prefix in (
-            "calculate ", "compute ", "solve ", "evaluate ",
-            "what is ", "what's ", "how much is ", "math ",
-        ):
-            if q.startswith(prefix):
-                q = q[len(prefix):]
-
-        # Remove trailing filler
-        for suffix in (" please", " for me", " equals"):
-            if q.endswith(suffix):
-                q = q[: -len(suffix)]
-
-        q = q.strip()
-
-        # ── Percentage: "X percent of Y" → "(X/100) * Y"
-        pct_match = re.match(r"(\d+(?:\.\d+)?)\s*(?:percent|%)\s*(?:of)\s*(\d+(?:\.\d+)?)", q)
-        if pct_match:
-            return f"({pct_match.group(1)}/100) * {pct_match.group(2)}"
-
-        # ── Square root: "square root of X" or "sqrt X"
-        sqrt_match = re.match(r"(?:square\s*root\s*(?:of)?|sqrt)\s*(\d+(?:\.\d+)?)", q)
-        if sqrt_match:
-            return f"sqrt({sqrt_match.group(1)})"
-
-        # ── Power: "X raised to the power Y" / "X to the power Y" / "X power Y"
-        pow_match = re.match(
-            r"(\d+(?:\.\d+)?)\s*(?:raised\s+to\s+(?:the\s+)?power\s+(?:of\s+)?|"
-            r"to\s+the\s+power\s+(?:of\s+)?|power\s+)(\d+(?:\.\d+)?)", q
-        )
-        if pow_match:
-            return f"{pow_match.group(1)} ** {pow_match.group(2)}"
-
-        # ── Word replacements for arithmetic
-        replacements = [
-            (r"\bplus\b", "+"),
-            (r"\bminus\b", "-"),
-            (r"\btimes\b", "*"),
-            (r"\bmultiplied\s+by\b", "*"),
-            (r"\bmultiply\s+by\b", "*"),
-            (r"\bmultiply\b", "*"),
-            (r"\bdivided\s+by\b", "/"),
-            (r"\bover\b", "/"),
-            (r"\bmod\b", "%"),
-            (r"\bmodulo\b", "%"),
-            (r"\bx\b", "*"),           # "5 x 3" → "5 * 3"
-            (r"\binto\b", "*"),         # "5 into 3" → "5 * 3"
-        ]
-        for pattern, replacement in replacements:
-            q = re.sub(pattern, replacement, q)
-
-        # Remove any remaining non-math characters (keep digits, operators, parens, dots)
-        q = re.sub(r"[^0-9+\-*/().%\s]", "", q).strip()
-
-        # Collapse whitespace
-        q = re.sub(r"\s+", " ", q).strip()
-
-        return q if q else ""
+            value = safe_eval(expr)
+        except ZeroDivisionError:
+            return "You can't divide by zero."
+        except Exception:
+            return "I couldn't work that out."
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        elif isinstance(value, float):
+            value = round(value, 4)
+        return f"That's {value:,}." if isinstance(value, int) else f"That's {value}."

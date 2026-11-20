@@ -1,296 +1,119 @@
 """
-skills/music.py — Music Playback Skill
+skills/music.py — Music from YouTube via yt-dlp, streamed with VLC.
 
-Plays audio from YouTube via yt-dlp (search + download) and pygame
-(playback).  Downloads audio to a temporary file for reliable Windows
-playback, then streams it through ``pygame.mixer.music``.
-
-Dependencies:
-    pip install yt-dlp pygame
-
-Commands:
-    "play Shape of You"       → search YouTube, download audio, play
-    "stop music"              → stop playback
-    "pause music"             → pause
-    "resume music"            → resume
-    "next song"               → stop current, prompt for next
+Why VLC (python-vlc): the old code downloaded .m4a and played it through
+pygame.mixer.music, which (a) SDL_mixer can't decode reliably and (b) is the
+same channel TTS uses, so any spoken reply killed the song. libvlc streams the
+audio URL directly (no download), runs independently of TTS, and lets us duck
+the volume while Jarvis speaks. If VLC isn't installed we open YouTube instead.
 """
 
-import os
-import re
-import tempfile
+from __future__ import annotations
+
+import logging
 import threading
-from pathlib import Path
 
-from skills.base_skill import BaseSkill
+from core.agent.registry import ToolResult
 
-
-# ──────────────────────────────────────────────
-#  Module-level state (singleton playback)
-# ──────────────────────────────────────────────
-
-_mixer_initialised: bool = False
-_current_temp_file: str | None = None
-_current_track_info: dict | None = None       # {"title": ..., "artist": ...}
-_download_lock = threading.Lock()
-_is_downloading: bool = False
+log = logging.getLogger(__name__)
 
 
-def _ensure_mixer() -> None:
-    """Lazy-initialise pygame.mixer exactly once."""
-    global _mixer_initialised
-    if _mixer_initialised:
-        return
-    try:
-        import pygame
-        pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=4096)
-        _mixer_initialised = True
-        print("   [+] pygame.mixer initialised (44100 Hz, stereo)")
-    except Exception as e:
-        print(f"   [!] pygame.mixer init failed: {e}")
-        raise
-
-
-def _cleanup_temp_file() -> None:
-    """Remove the previous temp audio file, if any."""
-    global _current_temp_file
-    if _current_temp_file and os.path.exists(_current_temp_file):
+class MusicPlayer:
+    def __init__(self) -> None:
+        self._vlc = None
+        self._instance = None
+        self._player = None
+        self._volume = 70
+        self.now_playing: dict | None = None
+        self._lock = threading.Lock()
         try:
-            os.remove(_current_temp_file)
-        except OSError:
-            pass  # file may be locked; will be cleaned up on next play
-    _current_temp_file = None
-
-
-# ──────────────────────────────────────────────
-#  MusicSkill
-# ──────────────────────────────────────────────
-
-class MusicSkill(BaseSkill):
-    """Plays music from YouTube via yt-dlp + pygame."""
-
-    @property
-    def name(self) -> str:
-        return "Music"
-
-    @property
-    def keywords(self) -> list[str]:
-        return [
-            "play", "music", "song",
-            "pause music", "stop music", "resume music",
-            "next song",
-        ]
-
-    # ── Smarter matching ──────────────────────
-
-    def can_handle(self, query: str) -> bool:
-        """
-        Override default matching to reduce false positives.
-
-        "play" alone is far too generic (could be "play a game"), so we
-        require either a compound keyword ("pause music", "stop music",
-        etc.) **or** "play" followed by content that looks like a music
-        request.
-        """
-        q = query.lower()
-
-        # Compound keywords — always match
-        compound = [
-            "pause music", "stop music", "resume music",
-            "next song", "play song", "play music",
-        ]
-        if any(kw in q for kw in compound):
-            return True
-
-        # "play <something>" — match if there's actual content after "play"
-        match = re.search(r"\bplay\s+(.+)", q)
-        if match:
-            after_play = match.group(1).strip()
-            # Exclude commands that are clearly not music
-            non_music = {"a game", "the video", "video", "game"}
-            if after_play and after_play not in non_music:
-                return True
-
-        # Standalone "song" or "music" with intent words
-        if any(kw in q for kw in ("put on some music", "i want to hear", "sing")):
-            return True
-
-        return False
-
-    # ── Execution router ──────────────────────
-
-    def execute(self, query: str) -> str:
-        """Route to play / stop / pause / resume based on keywords."""
-        q = query.lower()
-
-        if "stop music" in q or "stop the music" in q:
-            return self._stop()
-
-        if "pause music" in q or "pause the music" in q:
-            return self._pause()
-
-        if "resume music" in q or "resume the music" in q or "unpause" in q:
-            return self._resume()
-
-        if "next song" in q:
-            self._stop()
-            return "Stopped the current song. Tell me what to play next."
-
-        # Default: treat as a play request
-        return self._play(query)
-
-    # ── Playback controls ─────────────────────
-
-    def _play(self, query: str) -> str:
-        """Search YouTube and play the first result's audio."""
-        global _is_downloading, _current_temp_file, _current_track_info
-
-        search_query = self._extract_song_query(query)
-        if not search_query:
-            return "What would you like me to play? Try saying play followed by a song name."
-
-        # Prevent overlapping downloads
-        if _is_downloading:
-            return "I'm already downloading a track. Please wait a moment."
-
-        # Stop any current playback and clean up
-        self._stop()
-
-        try:
-            _ensure_mixer()
-        except Exception:
-            return "Sorry, I couldn't initialise the audio system."
-
-        # Download and play in the current thread (blocking but reliable)
-        # The main loop's TTS will wait until we return.
-        try:
-            _is_downloading = True
-
-            import yt_dlp
-
-            # Create temp file for audio
-            fd, temp_path = tempfile.mkstemp(suffix=".m4a", prefix="jarvis_music_")
-            os.close(fd)
-
-            ydl_opts = {
-                "format": "bestaudio[ext=m4a]/bestaudio/best",
-                "outtmpl": temp_path,
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "extract_flat": False,
-                # Overwrite the temp file we just created
-                "overwrites": True,
-            }
-
-            print(f"   [♪] Searching YouTube for: {search_query}")
-
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(f"ytsearch1:{search_query}", download=True)
-
-                if not info or "entries" not in info or not info["entries"]:
-                    _cleanup_temp_file()
-                    return "Sorry, I couldn't find that song on YouTube."
-
-                entry = info["entries"][0]
-                title = entry.get("title", "Unknown")
-                artist = entry.get("uploader", entry.get("channel", "Unknown"))
-
-                # yt-dlp may use a slightly different filename
-                # Find the actual downloaded file
-                actual_file = entry.get("requested_downloads", [{}])[0].get(
-                    "filepath", temp_path
-                )
-                if not os.path.exists(actual_file):
-                    actual_file = temp_path
-
-            _current_temp_file = actual_file
-            _current_track_info = {"title": title, "artist": artist}
-
-            # Play via pygame
-            import pygame
-            pygame.mixer.music.load(actual_file)
-            pygame.mixer.music.play()
-
-            print(f"   [♪] Now playing: {title} — {artist}")
-            return f"Playing {title} by {artist}."
-
-        except Exception as e:
-            print(f"   [!] Music playback error: {e}")
-            _cleanup_temp_file()
-            return f"Sorry, I couldn't play that. Error: {e}"
-
-        finally:
-            _is_downloading = False
-
-    @staticmethod
-    def _stop() -> str:
-        """Stop playback and clean up resources."""
-        try:
-            import pygame
-            if _mixer_initialised and pygame.mixer.music.get_busy():
-                pygame.mixer.music.stop()
-                pygame.mixer.music.unload()
+            from core.tts import duck_hooks
+            duck_hooks.append(self.duck)
         except Exception:
             pass
-        _cleanup_temp_file()
-        return "Music stopped."
 
-    @staticmethod
-    def _pause() -> str:
-        """Pause the currently playing track."""
+    def _ensure(self) -> bool:
+        if self._player is not None:
+            return True
         try:
-            import pygame
-            if _mixer_initialised and pygame.mixer.music.get_busy():
-                pygame.mixer.music.pause()
-                return "Music paused."
-            return "Nothing is playing right now."
+            import vlc
+            self._vlc = vlc
+            self._instance = vlc.Instance("--no-video", "--quiet")
+            self._player = self._instance.media_player_new()
+            self._player.audio_set_volume(self._volume)
+            return True
         except Exception as e:
-            return f"Couldn't pause: {e}"
+            log.warning("VLC unavailable: %s", e)
+            return False
 
     @staticmethod
-    def _resume() -> str:
-        """Resume a paused track."""
+    def search(query: str) -> dict | None:
+        import yt_dlp
+        opts = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noplaylist": True,
+                "default_search": "ytsearch1", "socket_timeout": 10}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+        entries = (info or {}).get("entries") or []
+        if not entries:
+            return None
+        e = entries[0]
+        return {"title": e.get("title", query), "artist": e.get("uploader") or e.get("channel") or "",
+                "url": e.get("url"), "page": e.get("webpage_url"), "thumbnail": e.get("thumbnail")}
+
+    def play(self, query: str) -> ToolResult:
+        query = (query or "").strip()
+        if not query:
+            return ToolResult(False, "What should I play?")
         try:
-            import pygame
-            if _mixer_initialised:
-                pygame.mixer.music.unpause()
-                return "Music resumed."
-            return "Nothing is paused right now."
+            track = self.search(query)
         except Exception as e:
-            return f"Couldn't resume: {e}"
+            log.warning("yt-dlp search failed: %s", e)
+            return ToolResult(False, "I couldn't reach YouTube right now.")
+        if not track:
+            return ToolResult(False, f"I couldn't find {query}.")
+        with self._lock:
+            if not self._ensure() or not track.get("url"):
+                import webbrowser
+                webbrowser.open(track.get("page") or f"https://www.youtube.com/results?search_query={query}")
+                return ToolResult(True, f"Opening {track['title']} on YouTube.")
+            self._player.stop()
+            self._player.set_media(self._instance.media_new(track["url"]))
+            self._player.play()
+            self.now_playing = track
+        self._broadcast("playing")
+        artist = f" by {track['artist']}" if track["artist"] else ""
+        return ToolResult(True, f"Playing {track['title']}{artist}.", data=track)
 
-    # ── Helpers ────────────────────────────────
+    def control(self, action: str) -> ToolResult:
+        action = action.lower()
+        if self._player is None:
+            return ToolResult(False, "Nothing is playing.")
+        if action in ("pause",):
+            self._player.set_pause(1); self._broadcast("paused"); return ToolResult(True, "Paused.")
+        if action in ("resume", "play"):
+            self._player.set_pause(0); self._broadcast("playing"); return ToolResult(True, "Resumed.")
+        if action == "stop":
+            self._player.stop(); self._broadcast("stopped"); self.now_playing = None
+            return ToolResult(True, "Music stopped.")
+        if action in ("louder", "quieter"):
+            self._volume = max(10, min(100, self._volume + (15 if action == "louder" else -15)))
+            self._player.audio_set_volume(self._volume)
+            return ToolResult(True, f"Music volume {self._volume} percent.")
+        return ToolResult(False, f"I can't {action} the music.")
 
-    @staticmethod
-    def _extract_song_query(query: str) -> str:
-        """
-        Extract the song/artist name from the user's query.
+    def duck(self, on: bool) -> None:
+        if self._player is not None and self._player.is_playing():
+            self._player.audio_set_volume(int(self._volume * 0.25) if on else self._volume)
 
-        Examples:
-            "play Shape of You"               → "Shape of You"
-            "play song Bohemian Rhapsody"      → "Bohemian Rhapsody"
-            "play some music by Coldplay"      → "music by Coldplay"
-            "I want to hear Blinding Lights"   → "Blinding Lights"
-        """
-        q = query.strip()
+    def _broadcast(self, status: str) -> None:
+        try:
+            from server.event_bus import event_bus
+            t = self.now_playing or {}
+            event_bus.broadcast("content_update", {"type": "music", "payload": {
+                "title": t.get("title", ""), "artist": t.get("artist", ""), "status": status,
+                "thumbnail": t.get("thumbnail", "")}})
+        except Exception:
+            pass
 
-        # Try "play [song] <content>"
-        match = re.search(
-            r"\bplay\s+(?:song\s+|music\s+|some\s+)?(.+)",
-            q,
-            re.IGNORECASE,
-        )
-        if match:
-            return match.group(1).strip()
 
-        # Try "i want to hear <content>"
-        match = re.search(r"(?:want to hear|listen to)\s+(.+)", q, re.IGNORECASE)
-        if match:
-            return match.group(1).strip()
-
-        # Fallback — return the whole query minus common prefixes
-        for prefix in ("play", "song", "music"):
-            if q.lower().startswith(prefix):
-                q = q[len(prefix):].strip()
-        return q
+player = MusicPlayer()

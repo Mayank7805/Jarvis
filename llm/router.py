@@ -1,574 +1,346 @@
 """
-llm/router.py — LLM Routing Engine
+llm/router.py — Decides how to answer each utterance. Yields spoken sentences.
 
-Routes user queries based on intent and connectivity:
-  • Skills         → Local skill engine (instant, no LLM)
-  • Weather queries → OpenWeatherMap API (direct, no LLM)
-  • News queries    → NewsAPI (direct, no LLM)
-  • Agent          → Gemini function-calling (tools: apps, web, typing, etc.)
-  • Online  → Gemini Flash (cloud, fast, accurate)
-  • Offline → Ollama (local CPU fallback)
+Order (cheapest first):
+  1. pending confirmation ("yes" / "no")       -> resume or cancel the paused plan
+  2. session control ("reset", "new conversation")
+  3. UI commands (world dashboard, expand story, close, dark/minimal, coding mode)
+  4. local planner (regex, offline, instant)    -> executor
+  5. keyword skills (calculator, user skills)
+  6. Gemini planner, only if the text looks actionable -> executor
+  7. conversation: Gemini stream -> Ollama stream -> apology
+After every turn: session history, long-term memory, routine log.
 """
 
 from __future__ import annotations
 
-import requests
+import logging
+import re
+import socket
+import threading
+import time
+from typing import Iterator
 
-from llm.ollama_client import OllamaClient
-from llm.gemini_client import GeminiClient
-from skills.weather import get_weather, get_weather_data, extract_city
-from skills.news import get_news, get_news_data
-from skills.skill_manager import SkillManager
-from server.event_bus import event_bus
+from core.agent.executor import Executor, Outcome, classify_confirmation
+from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
+from core.session import PendingConfirmation, Session
+from core.text import detect_language, language_instruction, limit_sentences, parse_ordinal, split_sentences
+from llm.gemini_client import GeminiUnavailable
 
-from typing import TYPE_CHECKING
+log = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    from core.memory import JarvisMemory
-    from core.agent_executor import AgentExecutor
-
-
-# ──────────────────────────────────────────────
-#  Weather Detection Keywords
-# ──────────────────────────────────────────────
-
-WEATHER_KEYWORDS: list[str] = [
-    "weather", "temperature", "temp", "degree", "celsius",
-    "forecast", "humid", "humidity",
-]
-
-
-# ──────────────────────────────────────────────
-#  News Detection Keywords
-# ──────────────────────────────────────────────
-
-NEWS_KEYWORDS: list[str] = [
-    "news", "headlines", "headline", "happening in the world",
-    "what's going on", "current affairs", "current events",
-    "latest updates", "breaking news", "top stories",
-    "what's happening", "whats happening", "going on in the world",
-]
+_RESET = re.compile(r"^(reset|clear (the )?(history|conversation|context)|new conversation|start over|forget (this|that) conversation)$", re.I)
+_DASH_OPEN = re.compile(r"(what'?s|what is) (happening|going on) in the world|world (news|update|dashboard|briefing)|"
+                        r"(show|open)( me)? (the )?(world )?(dashboard|news dashboard)|news briefing|"
+                        r"duniya (mein|me) kya (ho raha|chal raha)|world intelligence", re.I)
+_DASH_CLOSE = re.compile(r"^(close|close it|close (the )?(dashboard|world dashboard|news)|exit( dashboard)?|go back|"
+                         r"back to (the )?hud|hide (the )?dashboard|dashboard band karo|band karo)$", re.I)
+_EXPAND = re.compile(r"\b(tell me more|more about|expand|details?|elaborate|explain|open)\b.*\b(news|story|headline|article)\b|"
+                     r"\b(news|story|headline|khabar)\b.*\b(ke baare mein|batao|explain)\b", re.I)
+_UI_MODE = re.compile(r"\b(dark|minimal|normal|full|compact|focus) (mode|hud|view)\b|\b(hide|show) (the )?hud\b", re.I)
+_CODING = re.compile(r"\b(coding|focus|do not disturb|dnd) mode\b|\bi'?m (going to )?cod(e|ing)\b", re.I)
+_DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell me more|long answer|vistar se|detail mein)\b", re.I)
 
 
-# ──────────────────────────────────────────────
-#  World Dashboard Keywords
-# ──────────────────────────────────────────────
+class Connectivity:
+    """Cached online check (a TCP connect to Gemini's host, ~30 ms)."""
 
-WORLD_DASHBOARD_KEYWORDS: list[str] = [
-    "what's happening in the world", "what is happening in the world",
-    "world news", "tell me the news", "show me news",
-    "world update", "news briefing", "what's going on in the world",
-    "show me the news", "world intelligence",
-]
+    def __init__(self, ttl: float = 30) -> None:
+        self.ttl = ttl
+        self._value: bool | None = None
+        self._at = 0.0
 
-EXPAND_NEWS_KEYWORDS: dict[str, int] = {
-    "first": 0, "1st": 0,
-    "second": 1, "2nd": 1,
-    "third": 2, "3rd": 2,
-}
-
-CLOSE_DASHBOARD_KEYWORDS: list[str] = [
-    "close dashboard", "hide dashboard", "close the dashboard",
-    "hide the dashboard", "exit dashboard",
-]
-
-
-# ──────────────────────────────────────────────
-#  Connectivity Check
-# ──────────────────────────────────────────────
-
-def is_online() -> bool:
-    """
-    Quick internet connectivity check.
-
-    Sends a lightweight request to Google with a 2-second timeout.
-    Returns True if reachable, False otherwise.
-    """
-    try:
-        requests.get("https://www.google.com", timeout=2)
-        return True
-    except Exception:
-        return False
-
-
-# ──────────────────────────────────────────────
-#  LLMRouter
-# ──────────────────────────────────────────────
-
-class LLMRouter:
-    """
-    Routes user queries to the appropriate LLM backend.
-
-    - Online  → Gemini (cloud, default — fast and accurate).
-    - Offline → Ollama (local CPU fallback).
-
-    Args:
-        ollama_model:  Model tag for Ollama (e.g. "phi3.5").
-        gemini_model:  Model name for Gemini (e.g. "gemini-2.5-flash").
-        max_history:   Max conversation turns to retain before trimming.
-        memory:        Optional JarvisMemory instance for long-term memory.
-        agent:         Optional AgentExecutor for Gemini function-calling tools.
-    """
-
-    def __init__(
-        self,
-        ollama_model: str = "phi3.5",
-        gemini_model: str = "gemini-2.5-flash",
-        internet_keywords: list[str] | None = None,  # kept for backwards compat, ignored
-        max_history: int = 10,
-        memory: JarvisMemory | None = None,
-        agent: AgentExecutor | None = None,
-    ) -> None:
-        self.max_history = max_history
-        self._history: list[dict[str, str]] = []
-        self._memory = memory
-        self._agent = agent
-
-        # Initialize the skills engine (runs before any LLM)
-        print("⚡  Initializing Skills Engine...")
-        self._skill_manager = SkillManager()
-
-        # Pass memory to skills that support it
-        if self._memory is not None:
-            self._skill_manager.set_memory(self._memory)
-
-        # Initialize both LLM backends
-        print("🧠  Initializing Ollama (local) client...")
+    def online(self) -> bool:
+        if self._value is not None and time.monotonic() - self._at < self.ttl:
+            return self._value
         try:
-            self._ollama = OllamaClient(model=ollama_model)
-            print(f"✅  Ollama ready — model: {ollama_model}")
-        except Exception as e:
-            print(f"⚠️  Ollama initialization failed: {e}. Local fallback disabled.")
-            self._ollama = None
+            socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=1.5).close()
+            self._value = True
+        except OSError:
+            self._value = False
+        self._at = time.monotonic()
+        return self._value
 
-        print("☁️   Initializing Gemini (cloud) client...")
-        self._gemini = GeminiClient(model=gemini_model)
-        print(f"✅  Gemini ready — model: {gemini_model}")
+    def mark_offline(self) -> None:
+        self._value, self._at = False, time.monotonic()
 
-    # ── Public API ──────────────────────────
 
-    def route(self, text: str) -> str:
-        """
-        Determine which LLM should handle the query.
+class Router:
+    def __init__(self, registry, gemini, ollama=None, memory=None, skills=None, event_bus=None,
+                 user_name: str = "Mayank") -> None:
+        self.registry = registry
+        self.gemini = gemini
+        self.ollama = ollama
+        self.memory = memory
+        self.skills = skills
+        self.bus = event_bus
+        self.user_name = user_name
+        self.net = Connectivity()
+        self.gemini_planner = GeminiPlanner(registry, gemini) if gemini is not None and gemini.available else None
+        self.executor = Executor(registry, planner=self.gemini_planner, event_cb=self._emit)
+        self.last_route = ""
 
-        Returns ``"gemini"`` if the device is online, else ``"ollama"``.
-        """
-        return "gemini" if is_online() else "ollama"
+    # ── helpers ───────────────────────────────
 
-    def ask(self, text: str, history: list[dict[str, str]] | None = None) -> str:
-        """
-        Route the user's text to the correct LLM and return the response.
-
-        Args:
-            text:    The user's transcribed speech.
-            history: Optional external conversation history.
-
-        Returns:
-            The LLM's response string.
-        """
-        working_history = history if history is not None else self._history
-
-        # ── Fetch memory context for this query ──
-        memory_context = ""
-        if self._memory is not None:
+    def _emit(self, event: str, data: dict | None = None) -> None:
+        if self.bus is not None:
             try:
-                memory_context = self._memory.get_context(text)
-            except Exception as e:
-                print(f"⚠️  Memory context retrieval failed: {e}")
-
-        # ── Skills engine intercept (fastest — no network, no LLM) ──
-        skill_result = self._skill_manager.route_to_skill(text)
-        if skill_result is not None:
-            # Save to long-term memory even for skill responses
-            self._save_to_memory(text, skill_result)
-            # Broadcast content_update for World Monitor (skill-type detection)
-            self._broadcast_skill_content(text, skill_result)
-            if history is not None:
-                pass  # caller manages external history
-            else:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": skill_result})
-                self._trim_history()
-            return skill_result
-
-        # ── Weather skill intercept (skip LLM entirely) ──
-        text_lower = text.lower()
-        if any(kw in text_lower for kw in WEATHER_KEYWORDS):
-            print("🌤️  Weather query detected — using OpenWeatherMap API...")
-            city = extract_city(text)
-            reply, weather_data = get_weather_data(city)
-            self._save_to_memory(text, reply)
-            # Broadcast structured weather data to World Monitor
-            if weather_data:
-                event_bus.broadcast("content_update", {"type": "weather", "payload": weather_data})
-            # Record in history so the LLM has context if user follows up
-            if history is not None:
-                pass  # caller already appended user message & will append response
-            else:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": reply})
-                self._trim_history()
-            return reply
-
-        # ── World Dashboard intercept (opens full-screen dashboard) ──
-        if any(kw in text_lower for kw in WORLD_DASHBOARD_KEYWORDS):
-            print("🌍  World dashboard requested — opening intelligence center...")
-            event_bus.broadcast("open_dashboard", {})
-            from skills.world_briefing import get_spoken_summary
-            reply = get_spoken_summary()
-            self._save_to_memory(text, reply)
-            if history is not None:
-                pass
-            else:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": reply})
-                self._trim_history()
-            return reply
-
-        # ── Close dashboard command ──
-        if any(kw in text_lower for kw in CLOSE_DASHBOARD_KEYWORDS):
-            event_bus.broadcast("close_dashboard", {})
-            reply = "Closing the dashboard."
-            return reply
-
-        # ── Expand news command ("tell me more about first/second/third news") ──
-        if "tell me more" in text_lower and any(kw in text_lower for kw in EXPAND_NEWS_KEYWORDS):
-            for keyword, index in EXPAND_NEWS_KEYWORDS.items():
-                if keyword in text_lower:
-                    event_bus.broadcast("expand_news", {"index": index})
-                    reply = "Expanding that story for you."
-                    return reply
-
-        # ── News skill intercept (skip LLM entirely) ──
-        if any(kw in text_lower for kw in NEWS_KEYWORDS):
-            print("📰  News query detected — using NewsAPI...")
-            reply, headlines = get_news_data(text)
-            self._save_to_memory(text, reply)
-            # Broadcast structured news data to World Monitor
-            if headlines:
-                event_bus.broadcast("content_update", {"type": "news", "payload": {"headlines": headlines}})
-            if history is not None:
-                pass  # caller manages external history
-            else:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": reply})
-                self._trim_history()
-            return reply
-
-        backend = self.route(text)
-
-        # ── Agent executor intercept (Gemini function calling) ──
-        if self._agent is not None and backend == "gemini":
-            print("🤖  Trying AgentExecutor (Gemini function calling)...")
-            try:
-                agent_result = self._agent.execute(text)
-                if agent_result is not None:
-                    print("   [OK] Agent handled the request.")
-                    self._save_to_memory(text, agent_result)
-                    if history is None:
-                        self._history.append({"role": "user", "content": text})
-                        self._history.append({"role": "assistant", "content": agent_result})
-                        self._trim_history()
-                    return agent_result
-                print("   [→] Agent passed — falling through to conversation LLM.")
-            except Exception as e:
-                print(f"⚠️  Agent error: {e} — falling through to LLM.")
-
-        try:
-            if backend == "gemini":
-                print("🌐  Routing to Gemini (online)...")
-                reply = self._gemini.chat(text, history=working_history, memory_context=memory_context)
-            else:
-                print("🏠  Routing to Ollama (offline fallback)...")
-                if self._ollama is None:
-                    raise ConnectionError("Ollama local client is not running.")
-                reply = self._ollama.chat(text, history=working_history, memory_context=memory_context)
-        except Exception as e:
-            print(f"⚠️  {backend.title()} failed, trying fallback...")
-            # If primary fails, try the other backend
-            try:
-                if backend == "gemini":
-                    if self._ollama is None:
-                        raise ConnectionError("Ollama local client is not running.")
-                    reply = self._ollama.chat(text, history=working_history, memory_context=memory_context)
-                    print("↩️   Fell back to Ollama.")
-                else:
-                    reply = self._gemini.chat(text, history=working_history, memory_context=memory_context)
-                    print("↩️   Fell back to Gemini.")
-            except Exception as fallback_err:
-                return f"I'm sorry, both LLM backends are unavailable. Error: {fallback_err}"
-
-        # Save to long-term memory
-        self._save_to_memory(text, reply)
-
-        # Update conversation history
-        if history is None:
-            self._history.append({"role": "user", "content": text})
-            self._history.append({"role": "assistant", "content": reply})
-            self._trim_history()
-
-        return reply
-
-    def ask_stream(self, text: str, history: list[dict[str, str]] | None = None):
-        """
-        Stream the response sentence-by-sentence.
-
-        Mirrors the routing logic of ``ask()`` but yields sentences as they
-        arrive instead of returning the full response at once.
-
-        For non-LLM paths (skills, weather, news, agent) the complete
-        response is yielded as a single item. For LLM backends, the
-        streaming variant is used and sentences are yielded incrementally.
-
-        After the generator is fully consumed, the turn is saved to
-        long-term memory and conversation history.
-
-        Args:
-            text:    The user's transcribed speech.
-            history: Optional external conversation history.
-
-        Yields:
-            str — One sentence (or full response for instant paths).
-        """
-        working_history = history if history is not None else self._history
-
-        # ── Fetch memory context ──
-        memory_context = ""
-        if self._memory is not None:
-            try:
-                memory_context = self._memory.get_context(text)
-            except Exception as e:
-                print(f"⚠️  Memory context retrieval failed: {e}")
-
-        # ── Skills engine intercept ──
-        skill_result = self._skill_manager.route_to_skill(text)
-        if skill_result is not None:
-            self._save_to_memory(text, skill_result)
-            self._broadcast_skill_content(text, skill_result)
-            if history is None:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": skill_result})
-                self._trim_history()
-            yield skill_result
-            return
-
-        # ── Weather skill intercept ──
-        text_lower = text.lower()
-        if any(kw in text_lower for kw in WEATHER_KEYWORDS):
-            print("🌤️  Weather query detected — using OpenWeatherMap API...")
-            city = extract_city(text)
-            reply, weather_data = get_weather_data(city)
-            self._save_to_memory(text, reply)
-            if weather_data:
-                event_bus.broadcast("content_update", {"type": "weather", "payload": weather_data})
-            if history is None:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": reply})
-                self._trim_history()
-            yield reply
-            return
-
-        # ── World Dashboard intercept (streaming path) ──
-        if any(kw in text_lower for kw in WORLD_DASHBOARD_KEYWORDS):
-            print("🌍  World dashboard requested — opening intelligence center...")
-            event_bus.broadcast("open_dashboard", {})
-            from skills.world_briefing import get_spoken_summary
-            reply = get_spoken_summary()
-            self._save_to_memory(text, reply)
-            if history is None:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": reply})
-                self._trim_history()
-            yield reply
-            return
-
-        # ── Close dashboard command (streaming path) ──
-        if any(kw in text_lower for kw in CLOSE_DASHBOARD_KEYWORDS):
-            event_bus.broadcast("close_dashboard", {})
-            yield "Closing the dashboard."
-            return
-
-        # ── Expand news command (streaming path) ──
-        if "tell me more" in text_lower and any(kw in text_lower for kw in EXPAND_NEWS_KEYWORDS):
-            for keyword, index in EXPAND_NEWS_KEYWORDS.items():
-                if keyword in text_lower:
-                    event_bus.broadcast("expand_news", {"index": index})
-                    yield "Expanding that story for you."
-                    return
-
-        # ── News skill intercept ──
-        if any(kw in text_lower for kw in NEWS_KEYWORDS):
-            print("📰  News query detected — using NewsAPI...")
-            reply, headlines = get_news_data(text)
-            self._save_to_memory(text, reply)
-            if headlines:
-                event_bus.broadcast("content_update", {"type": "news", "payload": {"headlines": headlines}})
-            if history is None:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": reply})
-                self._trim_history()
-            yield reply
-            return
-
-        backend = self.route(text)
-
-        # ── Agent executor intercept ──
-        if self._agent is not None and backend == "gemini":
-            print("🤖  Trying AgentExecutor (Gemini function calling)...")
-            try:
-                agent_result = self._agent.execute(text)
-                if agent_result is not None:
-                    print("   [OK] Agent handled the request.")
-                    self._save_to_memory(text, agent_result)
-                    if history is None:
-                        self._history.append({"role": "user", "content": text})
-                        self._history.append({"role": "assistant", "content": agent_result})
-                        self._trim_history()
-                    yield agent_result
-                    return
-                print("   [→] Agent passed — falling through to streaming LLM.")
-            except Exception as e:
-                print(f"⚠️  Agent error: {e} — falling through to LLM.")
-
-        # ── Streaming LLM path ──
-        full_parts: list[str] = []
-        try:
-            if backend == "gemini":
-                print("🌐  Streaming from Gemini (online)...")
-                stream = self._gemini.stream_chat(text, history=working_history, memory_context=memory_context)
-            else:
-                print("🏠  Streaming from Ollama (offline fallback)...")
-                if self._ollama is None:
-                    raise ConnectionError("Ollama local client is not running.")
-                stream = self._ollama.stream_chat(text, history=working_history, memory_context=memory_context)
-
-            for sentence in stream:
-                full_parts.append(sentence)
-                yield sentence
-
-        except Exception as e:
-            print(f"⚠️  {backend.title()} streaming failed, trying fallback...")
-            try:
-                if backend == "gemini":
-                    if self._ollama is None:
-                        raise ConnectionError("Ollama local client is not running.")
-                    reply = self._ollama.chat(text, history=working_history, memory_context=memory_context)
-                    print("↩️   Fell back to Ollama (non-streaming).")
-                else:
-                    reply = self._gemini.chat(text, history=working_history, memory_context=memory_context)
-                    print("↩️   Fell back to Gemini (non-streaming).")
-                full_parts = [reply]
-                yield reply
-            except Exception as fallback_err:
-                error_msg = f"I'm sorry, both LLM backends are unavailable. Error: {fallback_err}"
-                full_parts = [error_msg]
-                yield error_msg
-
-        # ── Post-stream: save to memory and history ──
-        full_response = " ".join(full_parts).strip()
-        if full_response:
-            self._save_to_memory(text, full_response)
-            if history is None:
-                self._history.append({"role": "user", "content": text})
-                self._history.append({"role": "assistant", "content": full_response})
-                self._trim_history()
-
-    def reset_history(self) -> None:
-        """Clear conversation history across all backends."""
-        self._history.clear()
-        if self._ollama is not None:
-            self._ollama.reset_history()
-        self._gemini.reset_history()
-
-    @property
-    def history(self) -> list[dict[str, str]]:
-        """Return a copy of the current conversation history."""
-        return list(self._history)
-
-    # ── Internal helpers ────────────────────
-
-    def _save_to_memory(self, user_text: str, assistant_reply: str) -> None:
-        """Persist the user + assistant turn to long-term memory."""
-        if self._memory is None:
-            return
-        try:
-            self._memory.save("user", user_text)
-            self._memory.save("assistant", assistant_reply)
-        except Exception as e:
-            print(f"⚠️  Failed to save to memory: {e}")
-
-    def _trim_history(self) -> None:
-        """Keep only the last ``max_history`` turns (each turn = 2 messages)."""
-        max_messages = self.max_history * 2  # user + assistant per turn
-        if len(self._history) > max_messages:
-            self._history = self._history[-max_messages:]
-
-    @staticmethod
-    def _broadcast_skill_content(text: str, result: str) -> None:
-        """
-        Detect the skill type from the query/result and broadcast
-        a content_update event for the World Monitor UI.
-        """
-        import psutil
-
-        text_lower = text.lower()
-
-        # Music skill
-        if any(kw in text_lower for kw in ("play ", "stop music", "pause music", "resume music")):
-            # Parse title/artist from result like "Playing X by Y."
-            title, artist, status = "Unknown", "Unknown", "playing"
-            if "playing" in result.lower():
-                import re
-                m = re.search(r"Playing (.+?) by (.+?)\.", result)
-                if m:
-                    title, artist = m.group(1), m.group(2)
-                status = "playing"
-            elif "paused" in result.lower():
-                status = "paused"
-            elif "stopped" in result.lower():
-                status = "stopped"
-            elif "resumed" in result.lower():
-                status = "playing"
-            event_bus.broadcast("content_update", {
-                "type": "music",
-                "payload": {"title": title, "artist": artist, "status": status},
-            })
-            return
-
-        # System info skill
-        if any(kw in text_lower for kw in ("battery", "ram", "memory", "cpu", "disk", "storage", "system info", "performance")):
-            try:
-                cpu = psutil.cpu_percent(interval=None)
-                ram = psutil.virtual_memory().percent
-                battery = psutil.sensors_battery()
-                bat_pct = int(battery.percent) if battery else -1
-                disk = psutil.disk_usage("C:\\").percent
-                event_bus.broadcast("content_update", {
-                    "type": "system",
-                    "payload": {"cpu": cpu, "ram": ram, "battery": bat_pct, "disk": disk},
-                })
+                self.bus.broadcast(event, data or {})
             except Exception:
                 pass
+
+    def _gemini_ok(self) -> bool:
+        return self.gemini is not None and self.gemini.available and self.net.online()
+
+    def localize(self, text: str, lang: str) -> str:
+        """Translate canned/tool English into the user's language (best effort)."""
+        if lang == "en" or not text or not self._gemini_ok():
+            return text
+        try:
+            return self.gemini.chat(f"Translate for speaking aloud, keep it short and natural. {language_instruction(lang)}\n"
+                                    f"Text: {text}", history=[]).strip()
+        except Exception:
+            return text
+
+    # ── main entry ────────────────────────────
+
+    def handle(self, text: str, session: Session) -> Iterator[str]:
+        text = (text or "").strip()
+        if not text:
+            return
+        lang = detect_language(text)
+        session.lang = lang
+        reply_parts: list[str] = []
+        try:
+            for sentence in self._route(text, session, lang):
+                if sentence:
+                    reply_parts.append(sentence)
+                    yield sentence
+        finally:
+            reply = " ".join(reply_parts)
+            session.add_turn(text, reply)
+            self._after_turn(text, reply)
+
+    def _after_turn(self, text: str, reply: str) -> None:
+        if self.memory is None:
             return
 
-        # Screenshot skill
-        if any(kw in text_lower for kw in ("screenshot", "screen capture", "capture")):
-            # Extract filename from result like "Screenshot saved to screenshot_20240101_120000.png."
-            import re
-            m = re.search(r"(screenshot_[\w]+\.png)", result, re.IGNORECASE)
-            filepath = m.group(1) if m else ""
-            event_bus.broadcast("content_update", {
-                "type": "screenshot",
-                "payload": {"filepath": filepath},
-            })
+        def work():
+            try:
+                self.memory.save_turn(text, reply)
+                if self.last_route in ("local_plan", "gemini_plan", "ui"):
+                    self.memory.log_command(text)
+            except Exception as e:
+                log.debug("memory save failed: %s", e)
+        threading.Thread(target=work, name="memory-save", daemon=True).start()
+
+    def _route(self, text: str, session: Session, lang: str) -> Iterator[str]:
+        low = text.lower().strip(" .!?")
+
+        # 1. pending confirmation
+        pending = session.pending
+        if pending is not None:
+            session.pending = None
+            if not pending.expired:
+                answer = classify_confirmation(low)
+                if answer == "yes":
+                    self.last_route = "confirm"
+                    yield from self._speak_outcome(self.executor.run(pending.steps, goal="", lang=pending.lang,
+                                                                     confirmed_first=True, prior_messages=pending.results),
+                                                   session, pending.lang)
+                    return
+                if answer == "no":
+                    self.last_route = "confirm"
+                    yield self.localize("Okay, cancelled.", lang)
+                    return
+            # anything else: drop the pending action and treat as a new request
+
+        # 2. session control
+        if _RESET.match(low):
+            session.reset()
+            self.last_route = "reset"
+            yield self.localize("Fresh start. I've cleared our conversation.", lang)
             return
 
-        # Timer skill — already handled inside timer.py via event_bus
-        if any(kw in text_lower for kw in ("timer", "alarm", "remind me in")):
+        # 3. UI commands
+        ui = self._ui_command(low, session, lang)
+        if ui is not None:
+            self.last_route = "ui"
+            yield from ui
             return
 
-        # Default: broadcast search/general for LLM-like responses from skills
-        event_bus.broadcast("content_update", {
-            "type": "search",
-            "payload": {"query": text, "summary": result, "url": ""},
-        })
+        # 4. local planner
+        steps = parse_local(text, lang)
+        if steps:
+            self.last_route = "local_plan"
+            log.info("Local plan: %s", steps)
+            yield from self._run_plan(steps, text, session, lang)
+            return
+
+        # 5. keyword skills
+        if self.skills is not None:
+            hit = self.skills.route_to_skill(text)
+            if hit:
+                self.last_route = f"skill:{hit[0]}"
+                self._emit("skill_matched", {"skill": hit[0]})
+                yield self.localize(hit[1], lang)
+                return
+
+        # 6. Gemini planner for actionable requests
+        if self.gemini_planner is not None and looks_actionable(text) and self._gemini_ok():
+            try:
+                steps, is_chat = self.gemini_planner.plan(text, lang=lang, context=self._context_hint(session))
+            except Exception as e:
+                log.warning("Gemini planner failed: %s", e)
+                steps, is_chat = [], True
+            if steps:
+                self.last_route = "gemini_plan"
+                log.info("Gemini plan: %s", steps)
+                yield from self._run_plan(steps, text, session, lang)
+                return
+
+        # 7. conversation
+        self.last_route = "chat"
+        yield from self._chat(text, session, lang)
+
+    # ── plans ─────────────────────────────────
+
+    def _run_plan(self, steps, goal, session, lang) -> Iterator[str]:
+        # read_screen etc. answer in the user's language themselves
+        outcome = self.executor.run(steps, goal=goal, lang=lang)
+        yield from self._speak_outcome(outcome, session, lang)
+
+    def _speak_outcome(self, outcome: Outcome, session: Session, lang: str) -> Iterator[str]:
+        self._emit("agent_result", {"status": outcome.status, "speech": outcome.speech})
+        if outcome.status == "needs_confirmation":
+            session.pending = PendingConfirmation(prompt=outcome.speech, steps=outcome.pending_steps,
+                                                  results=outcome.done_messages, lang=lang)
+            self._emit("confirm_request", {"prompt": outcome.speech})
+        speech = outcome.speech
+        if lang != "en" and not any(r.data and isinstance(r.data, dict) and r.data.get("path") for r in outcome.results):
+            speech = self.localize(speech, lang)
+        for s in split_sentences(speech) or [speech]:
+            yield s
+
+    def _context_hint(self, session: Session) -> str:
+        try:
+            from skills.system_control import _foreground_title
+            title = _foreground_title()
+        except Exception:
+            title = ""
+        hist = session.get_history()[-4:]
+        recent = " | ".join(f"{m['role']}: {m['content'][:80]}" for m in hist)
+        return f"Foreground window: {title or 'unknown'}. Recent conversation: {recent or 'none'}"
+
+    # ── UI ────────────────────────────────────
+
+    def _ui_command(self, low: str, session: Session, lang: str):
+        from core.services import services
+        state = services.state
+        if _DASH_OPEN.search(low):
+            return self._open_dashboard(lang)
+        if state.get("dashboard_open") and _DASH_CLOSE.match(low):
+            state["dashboard_open"] = False
+            self._emit("close_dashboard")
+            return iter([self.localize("Back to the HUD.", lang)])
+        if _DASH_CLOSE.match(low) and low.startswith(("close dashboard", "close the dashboard", "hide")):
+            self._emit("close_dashboard")
+            return iter([self.localize("Dashboard closed.", lang)])
+        if _EXPAND.search(low) or (state.get("dashboard_open") and re.search(r"\b(tell me more|more about|batao)\b", low)):
+            idx = parse_ordinal(low)
+            if idx is not None:
+                return self._expand_story(idx, lang)
+        m = _CODING.search(low)
+        if m:
+            on = not re.search(r"\b(off|stop|end|exit|disable|band|khatam)\b", low)
+            state["coding_mode"] = on
+            self._emit("ui_mode", {"mode": "minimal" if on else "normal", "coding_mode": on})
+            msg = ("Coding mode on. I'll keep the HUD minimal and hold non-critical alerts." if on
+                   else "Coding mode off. Alerts are back on.")
+            return iter([self.localize(msg, lang)])
+        m = _UI_MODE.search(low)
+        if m:
+            word = (m.group(1) or m.group(2) or "").lower()
+            mode = {"dark": "dark", "minimal": "minimal", "compact": "minimal", "focus": "minimal", "hide": "hidden",
+                    "show": "normal", "normal": "normal", "full": "normal"}.get(word, "normal")
+            state["ui_mode"] = mode
+            self._emit("ui_mode", {"mode": mode})
+            return iter([self.localize(f"Switched to {mode} mode." if mode != "hidden" else "Hiding the HUD.", lang)])
+        return None
+
+    def _open_dashboard(self, lang: str):
+        from core.services import services
+        from skills.world_briefing import get_spoken_summary, get_world_data
+        services.state["dashboard_open"] = True
+        self._emit("open_dashboard")
+        try:
+            summary = get_spoken_summary(get_world_data())
+        except Exception as e:
+            log.warning("World data failed: %s", e)
+            summary = "Here's the world dashboard. Some feeds are unavailable right now."
+        yield self.localize(summary, lang)
+
+    def _expand_story(self, idx: int, lang: str):
+        from core.services import services
+        from skills.world_briefing import summarize_article
+        if not services.state.get("dashboard_open"):
+            services.state["dashboard_open"] = True
+            self._emit("open_dashboard")
+        art, summary = summarize_article(idx, lang)
+        if art is not None:
+            self._emit("expand_news", {"index": idx, "summary": summary, "url": art.get("url", "")})
+        for s in split_sentences(summary) or [summary]:
+            yield s
+
+    # ── conversation ──────────────────────────
+
+    def _chat(self, text: str, session: Session, lang: str) -> Iterator[str]:
+        history = session.get_history()
+        memory_context = ""
+        if self.memory is not None:
+            try:
+                memory_context = self.memory.get_context(text)
+            except Exception as e:
+                log.debug("memory context failed: %s", e)
+        detail = bool(_DETAIL.search(text))
+        extra = language_instruction(lang) + (" The user asked for detail: up to 6 sentences is fine." if detail else "")
+        max_sentences = 6 if detail else 2
+
+        if self._gemini_ok():
+            try:
+                n = 0
+                for s in self.gemini.stream_chat(text, history=history, memory_context=memory_context, extra_system=extra):
+                    n += 1
+                    if n > max_sentences:
+                        break
+                    yield s
+                if n:
+                    return
+            except GeminiUnavailable as e:
+                log.warning("Gemini unavailable, falling back to Ollama: %s", e)
+                if "getaddrinfo" in str(e) or "connect" in str(e).lower():
+                    self.net.mark_offline()
+
+        if self.ollama is not None:
+            try:
+                n = 0
+                for s in self.ollama.stream_chat(text, history=history, memory_context=memory_context, extra_system=extra):
+                    n += 1
+                    if n > max_sentences:
+                        break
+                    yield s
+                if n:
+                    return
+            except Exception as e:
+                log.warning("Ollama failed too: %s", e)
+
+        yield {"hi": "माफ़ कीजिए, अभी मेरा दिमाग़ ऑफ़लाइन है। थोड़ी देर बाद फिर कोशिश करें।",
+               "hinglish": "Sorry, abhi mera brain offline hai. Thodi der baad try karo."}.get(
+            lang, "Sorry, I can't reach my language models right now. Check the internet or start Ollama.")
+
+
+def collect(gen: Iterator[str]) -> str:
+    return " ".join(s for s in gen if s)
+
+
+__all__ = ["Router", "collect", "limit_sentences"]

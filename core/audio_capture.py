@@ -1,77 +1,79 @@
 """
-core/audio_capture.py — Microphone Audio Capture & Clap Detection
+core/audio_capture.py — Microphone capture, silence calibration, clap detection.
 
-Provides two main capabilities:
-  1. record_speech()        — Streams mic audio and auto-stops on silence.
-  2. ClapDetector class     — Detects double-clap patterns in audio chunks.
-
-All audio is captured at 16 kHz, mono, float32 — the format expected by
-both faster-whisper and openwakeword.
+* calibrate_silence_threshold(): ambient RMS x multiplier, clamped.
+* record_speech(): starts after the echo guard, waits up to `no_speech_timeout`
+  for speech to begin, stops after `silence_duration` of silence.
+* open_input_stream(): retries on device errors instead of crashing.
 """
 
+from __future__ import annotations
+
+import logging
 import time
+
 import numpy as np
 import sounddevice as sd
 
+from core.audio_state import audio_state
 
-# ──────────────────────────────────────────────
-#  Speech Recording with Silence Detection
-# ──────────────────────────────────────────────
+log = logging.getLogger(__name__)
 
-def _rms(audio_chunk: np.ndarray) -> float:
-    """Compute the Root Mean Square of an audio chunk."""
-    return float(np.sqrt(np.mean(audio_chunk ** 2)))
+MIN_THRESHOLD = 0.004
+MAX_THRESHOLD = 0.08
 
 
-# ──────────────────────────────────────────────
-#  Auto-Calibrating Silence Threshold
-# ──────────────────────────────────────────────
-
-# Hard limits to keep the threshold sensible regardless of mic noise
-_MIN_THRESHOLD = 0.005
-_MAX_THRESHOLD = 0.05
+def rms(chunk: np.ndarray) -> float:
+    if chunk.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
 
 
-def calibrate_silence_threshold(
-    duration: float = 1.0,
-    sample_rate: int = 16000,
-) -> float:
-    """
-    Record ambient noise for `duration` seconds and derive a silence threshold.
+def open_input_stream(retries: int = 5, backoff: float = 1.5, **kwargs) -> sd.InputStream:
+    """Open the default mic, retrying on transient device errors (unplugged, busy)."""
+    delay = 1.0
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            stream = sd.InputStream(**kwargs)
+            stream.start()
+            return stream
+        except Exception as e:  # PortAudioError, OSError...
+            last_err = e
+            log.warning("Mic open failed (attempt %d/%d): %s", attempt, retries, e)
+            time.sleep(delay)
+            delay *= backoff
+            try:  # re-scan devices; helps after a USB headset reconnect
+                sd._terminate(); sd._initialize()
+            except Exception:
+                pass
+    raise RuntimeError(f"Microphone unavailable: {last_err}")
 
-    The threshold is set to 4× the ambient RMS, clamped to
-    [0.005, 0.05] so that an unusually quiet or noisy environment
-    doesn't produce an extreme value.
 
-    Returns:
-        float — calibrated silence threshold.
-    """
-    print("🔇  Calibrating mic... (stay quiet)")
-    block_size = 1024
-    frames: list[np.ndarray] = []
+def threshold_from_ambient(ambient_rms: float, multiplier: float = 3.5) -> float:
+    return float(np.clip(ambient_rms * multiplier, MIN_THRESHOLD, MAX_THRESHOLD))
 
+
+def calibrate_silence_threshold(duration: float = 1.0, sample_rate: int = 16000,
+                                multiplier: float = 3.5) -> float:
+    """Measure ambient noise and return a speech/silence RMS threshold."""
+    audio_state.wait_until_mic_free(10)
+    block = 1024
+    levels: list[float] = []
     try:
-        with sd.InputStream(
-            samplerate=sample_rate,
-            channels=1,
-            dtype="float32",
-            blocksize=block_size,
-        ) as stream:
-            samples_needed = int(sample_rate * duration)
-            samples_read = 0
-            while samples_read < samples_needed:
-                data, _ = stream.read(block_size)
-                chunk = data[:, 0] if data.ndim > 1 else data.flatten()
-                frames.append(chunk.copy())
-                samples_read += len(chunk)
+        stream = open_input_stream(retries=2, samplerate=sample_rate, channels=1, dtype="float32", blocksize=block)
+        with stream:
+            for _ in range(max(1, int(sample_rate * duration / block))):
+                data, _ = stream.read(block)
+                levels.append(rms(data[:, 0]))
     except Exception as e:
-        print(f"⚠️  Calibration failed ({e}) — using default threshold {_MIN_THRESHOLD}")
-        return _MIN_THRESHOLD
-
-    ambient = np.concatenate(frames, axis=0)
-    ambient_rms = _rms(ambient)
-    threshold = float(np.clip(ambient_rms * 4, _MIN_THRESHOLD, _MAX_THRESHOLD))
-    return threshold
+        log.warning("Mic calibration failed (%s); using %.3f", e, MIN_THRESHOLD * 2)
+        return MIN_THRESHOLD * 2
+    # Median is robust to a single cough/click during calibration
+    ambient = float(np.median(levels)) if levels else 0.0
+    thr = threshold_from_ambient(ambient, multiplier)
+    log.info("Mic calibrated: ambient=%.4f threshold=%.4f", ambient, thr)
+    return thr
 
 
 def record_speech(
@@ -79,167 +81,93 @@ def record_speech(
     channels: int = 1,
     block_size: int = 1024,
     silence_threshold: float = 0.01,
-    silence_duration: float = 1.5,
-    max_record_seconds: float = 30.0,
-    lead_in_discard: float = 0.3,
+    silence_duration: float = 0.7,
+    max_record_seconds: float = 15.0,
+    no_speech_timeout: float = 6.0,
+    pre_roll_blocks: int = 4,
 ) -> np.ndarray | None:
-    """
-    Record speech from the microphone and return a numpy array.
-
-    Recording starts immediately and stops after `silence_duration` seconds
-    of continuous silence (RMS below `silence_threshold`).  A safety cap of
-    `max_record_seconds` prevents infinite recordings.
-
-    The first `lead_in_discard` seconds of audio are silently thrown away
-    to skip any residual speaker echo picked up by the mic.
-
-    Returns:
-        np.ndarray  — Recorded audio (float32, mono, 16 kHz).
-        None        — If no speech was detected at all.
-    """
+    """Record one utterance. Returns float32 mono audio, or None if nobody spoke."""
+    audio_state.wait_until_mic_free(30)
     frames: list[np.ndarray] = []
-    silent_time: float = 0.0
-    has_speech: bool = False
-    start_time = time.time()
-
-    # Number of samples to discard at the start (echo grace period)
-    discard_samples = int(sample_rate * lead_in_discard)
-    discarded_so_far = 0
-
-    print("🎙️  Listening... (speak now)")
+    pre_roll: list[np.ndarray] = []  # keep a little audio before speech onset
+    has_speech = False
+    silent_time = 0.0
+    loud_blocks = 0
+    start = time.monotonic()
+    block_s = block_size / sample_rate
 
     try:
-        with sd.InputStream(
-            samplerate=sample_rate,
-            channels=channels,
-            dtype="float32",
-            blocksize=block_size,
-        ) as stream:
-            while True:
-                # Read a chunk of audio
-                data, overflowed = stream.read(block_size)
-                if overflowed:
-                    print("⚠️  Audio buffer overflowed — some audio may be lost.")
+        stream = open_input_stream(samplerate=sample_rate, channels=channels, dtype="float32", blocksize=block_size)
+    except RuntimeError as e:
+        log.error("%s", e)
+        time.sleep(2)
+        return None
 
-                chunk = data[:, 0] if data.ndim > 1 else data.flatten()
+    with stream:
+        while True:
+            data, _overflow = stream.read(block_size)
+            chunk = data[:, 0].copy()
+            if audio_state.mic_blocked():  # Jarvis started talking (e.g. an alert) — drop it
+                frames.clear(); pre_roll.clear(); has_speech = False; loud_blocks = 0
+                continue
+            level = rms(chunk)
+            elapsed = time.monotonic() - start
 
-                # ── Discard early frames to skip speaker echo residue ──
-                if discarded_so_far < discard_samples:
-                    discarded_so_far += len(chunk)
-                    continue
-
-                rms = _rms(chunk)
-
-                # Track whether we've heard any speech
-                if rms >= silence_threshold:
+            if not has_speech:
+                pre_roll.append(chunk)
+                pre_roll = pre_roll[-pre_roll_blocks:]
+                # Two consecutive loud blocks = speech onset (ignores single clicks)
+                loud_blocks = loud_blocks + 1 if level >= silence_threshold else 0
+                if loud_blocks >= 2:
                     has_speech = True
-                    silent_time = 0.0
-                else:
-                    silent_time += block_size / sample_rate
+                    frames.extend(pre_roll)
+                elif elapsed >= no_speech_timeout:
+                    return None
+                continue
 
-                # Only start collecting frames once speech is detected
-                if has_speech:
-                    frames.append(chunk.copy())
+            frames.append(chunk)
+            silent_time = silent_time + block_s if level < silence_threshold else 0.0
+            if silent_time >= silence_duration or elapsed >= max_record_seconds:
+                break
 
-                # Stop conditions
-                if has_speech and silent_time >= silence_duration:
-                    print("🔇  Silence detected — stopping recording.")
-                    break
-
-                if (time.time() - start_time) >= max_record_seconds:
-                    print("⏱️  Max recording time reached — stopping.")
-                    break
-
-    except Exception as e:
-        print(f"❌  Audio capture error: {e}")
+    audio = np.concatenate(frames) if frames else None
+    if audio is None or len(audio) < sample_rate * 0.3:
         return None
-
-    if not frames:
-        print("🤷  No speech detected.")
-        return None
-
-    # Concatenate all captured frames into a single array
-    audio = np.concatenate(frames, axis=0)
-    duration = len(audio) / sample_rate
-    print(f"✅  Captured {duration:.1f}s of audio ({len(audio)} samples)")
     return audio
 
 
-# ──────────────────────────────────────────────
-#  Double-Clap Detector
-# ──────────────────────────────────────────────
-
 class ClapDetector:
-    """
-    Detects a double-clap pattern in a streaming audio signal.
+    """Detects two sharp amplitude spikes within `max_interval` seconds."""
 
-    A "clap" is defined as a short amplitude spike above `spike_threshold`.
-    Two claps occurring within `max_interval` seconds trigger a detection.
-
-    Usage:
-        detector = ClapDetector(spike_threshold=0.3, max_interval=0.8)
-        # In your audio loop:
-        if detector.feed(audio_chunk, sample_rate):
-            print("Double clap!")
-    """
-
-    def __init__(
-        self,
-        spike_threshold: float = 0.3,
-        max_interval: float = 0.8,
-        cooldown: float = 1.0,
-    ):
+    def __init__(self, spike_threshold: float = 0.3, max_interval: float = 0.8,
+                 min_interval: float = 0.12, cooldown: float = 1.5) -> None:
         self.spike_threshold = spike_threshold
         self.max_interval = max_interval
+        self.min_interval = min_interval
         self.cooldown = cooldown
+        self._last_spike: float | None = None
+        self._last_detection = 0.0
+        self._in_spike = False
 
-        self._last_spike_time: float | None = None
-        self._last_detection_time: float = 0.0
-        self._in_spike: bool = False  # prevents counting a single clap as multiple
-
-    def feed(self, audio_chunk: np.ndarray, sample_rate: int) -> bool:
-        """
-        Feed an audio chunk and return True if a double-clap is detected.
-
-        Args:
-            audio_chunk:  1-D float32 numpy array of audio samples.
-            sample_rate:  Sample rate (e.g. 16000).
-
-        Returns:
-            True if a double-clap pattern was detected in this chunk.
-        """
-        now = time.time()
-
-        # Cooldown — ignore detections that are too close together
-        if (now - self._last_detection_time) < self.cooldown:
+    def feed(self, chunk: np.ndarray, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        if now - self._last_detection < self.cooldown:
             return False
-
-        peak = float(np.max(np.abs(audio_chunk)))
-
+        peak = float(np.max(np.abs(chunk))) if chunk.size else 0.0
         if peak >= self.spike_threshold:
             if not self._in_spike:
-                # Rising edge — new spike detected
                 self._in_spike = True
-
-                if self._last_spike_time is not None:
-                    interval = now - self._last_spike_time
-                    if interval <= self.max_interval:
-                        # Double clap detected!
-                        self._last_spike_time = None
-                        self._last_detection_time = now
-                        self._in_spike = False
-                        return True
-
-                self._last_spike_time = now
+                if self._last_spike is not None and self.min_interval <= now - self._last_spike <= self.max_interval:
+                    self._last_spike = None
+                    self._last_detection = now
+                    return True
+                self._last_spike = now
         else:
-            # Signal dropped below threshold — reset spike flag
             self._in_spike = False
-
-            # If too much time has passed since the first spike, reset
-            if (
-                self._last_spike_time is not None
-                and (now - self._last_spike_time) > self.max_interval
-            ):
-                self._last_spike_time = None
-
+            if self._last_spike is not None and now - self._last_spike > self.max_interval:
+                self._last_spike = None
         return False
+
+    def reset(self) -> None:
+        self._last_spike = None
+        self._in_spike = False

@@ -1,0 +1,197 @@
+"""
+core/config.py — Typed, validated configuration.
+
+Loads config/jarvis.yaml, fills defaults, and validates types/ranges with
+pydantic (already a FastAPI dependency, so no new package). Invalid config
+fails fast at startup with a readable message instead of a crash later.
+
+Usage:
+    from core.config import get_config
+    cfg = get_config()
+    cfg.llm.gemini_models
+"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "jarvis.yaml"
+
+
+class _Section(BaseModel):
+    model_config = {"extra": "ignore"}
+
+
+class UserCfg(_Section):
+    name: str = "Mayank"
+    city: str = "Delhi"
+
+
+class ActivationCfg(_Section):
+    wake_words: list[str] = ["hey jarvis"]
+    clap_detection: bool = True
+    clap_spike_threshold: float = Field(0.3, gt=0, le=1)
+    clap_max_interval: float = Field(0.8, gt=0, le=3)
+
+
+class WakeWordCfg(_Section):
+    model_name: str = "hey_jarvis"
+    threshold: float = Field(0.5, gt=0, lt=1)
+    chunk_size: int = Field(1280, gt=0)
+
+
+class AudioCfg(_Section):
+    sample_rate: Literal[16000] = 16000
+    channels: int = Field(1, ge=1, le=2)
+    block_size: int = Field(1024, gt=0)
+    # "auto" = calibrate from ambient noise at startup (recommended)
+    silence_threshold: float | Literal["auto"] = "auto"
+    silence_multiplier: float = Field(3.5, gt=1, le=20)
+    silence_duration: float = Field(0.7, gt=0.1, le=5)
+    max_record_seconds: float = Field(15, gt=1, le=120)
+    # Seconds to wait for the user to START speaking before giving up
+    no_speech_timeout: float = Field(6, gt=1, le=60)
+    # Mic is ignored this long after TTS ends (speaker echo decay)
+    echo_guard_ms: int = Field(500, ge=0, le=5000)
+
+
+class STTCfg(_Section):
+    model: str = "tiny.en"
+    device: str = "cpu"
+    compute_type: str = "int8"
+    beam_size: int = Field(1, ge=1, le=10)
+    no_speech_threshold: float = Field(0.6, ge=0, le=1)
+    # None = auto-detect (multilingual models only). "en" forced for *.en models.
+    language: str | None = None
+    initial_prompt: str | None = None
+
+
+class TTSCfg(_Section):
+    voice: str = "en-US-GuyNeural"
+    voice_hindi: str = "hi-IN-MadhurNeural"
+    voice_hinglish: str = "en-IN-PrabhatNeural"
+    rate: str = "+10%"
+    volume: str = "+0%"
+
+
+class LLMCfg(_Section):
+    local_model: str = "phi3.5"
+    # Tried in order; on 404/429/5xx/timeout the next model is used.
+    gemini_models: list[str] = ["gemini-2.5-flash", "gemini-flash-lite-latest"]
+    vision_models: list[str] = ["gemini-2.5-flash", "gemini-flash-lite-latest"]
+    request_timeout_s: float = Field(12, gt=1, le=120)
+    max_history: int = Field(10, ge=1, le=50)
+    # Back-compat: old single-model key is folded into gemini_models.
+    api_model: str | None = None
+
+    @field_validator("gemini_models", "vision_models")
+    @classmethod
+    def _non_empty(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("must list at least one model")
+        return v
+
+
+class ProjectCfg(_Section):
+    path: str
+    start_command: str | None = None
+
+
+class SkillsCfg(_Section):
+    enabled: bool = True
+    notes_file: str = "data/notes.txt"
+    screenshots_dir: str = "data/screenshots"
+    file_search_folders: list[str] = []
+    file_search_extensions: list[str] = [".txt", ".md", ".py", ".ipynb", ".pdf", ".docx"]
+    projects: dict[str, ProjectCfg] = {}
+    # Every sub-folder here is also a project ("open <folder> in VS Code")
+    projects_root: str | None = None
+    contacts_file: str = "data/contacts.json"
+
+
+class ProactiveCfg(_Section):
+    enabled: bool = True
+    check_interval_s: int = Field(60, ge=10)
+    battery_low: int = Field(20, ge=1, le=100)
+    battery_critical: int = Field(10, ge=1, le=100)
+    ram_high: int = Field(90, ge=50, le=100)
+    cpu_high: int = Field(85, ge=50, le=100)
+    break_reminder_minutes: int = Field(90, ge=10)
+    briefing_after_hour: int = Field(5, ge=0, le=23)
+    routine_suggestions: bool = True
+
+
+class ServerCfg(_Section):
+    host: str = "127.0.0.1"
+    port: int = Field(8765, ge=1024, le=65535)
+
+
+class JarvisConfig(_Section):
+    assistant: dict = {"name": "Jarvis"}
+    user: UserCfg = UserCfg()
+    activation: ActivationCfg = ActivationCfg()
+    wake_word: WakeWordCfg = WakeWordCfg()
+    audio: AudioCfg = AudioCfg()
+    stt: STTCfg = STTCfg()
+    tts: TTSCfg = TTSCfg()
+    beep: dict = {"frequency": 880, "duration": 0.1, "volume": 0.5}
+    llm: LLMCfg = LLMCfg()
+    skills: SkillsCfg = SkillsCfg()
+    proactive: ProactiveCfg = ProactiveCfg()
+    server: ServerCfg = ServerCfg()
+
+    @property
+    def assistant_name(self) -> str:
+        return str(self.assistant.get("name", "Jarvis"))
+
+
+class ConfigError(Exception):
+    """Raised when the config file is missing or invalid."""
+
+
+def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> JarvisConfig:
+    path = Path(path)
+    if not path.exists():
+        raise ConfigError(f"Config file not found: {path}")
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"YAML parse error in {path}: {e}") from e
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must contain a mapping at the top level")
+    try:
+        cfg = JarvisConfig.model_validate(raw)
+    except ValidationError as e:
+        lines = [f"  - {'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()]
+        raise ConfigError("Invalid config values:\n" + "\n".join(lines)) from e
+
+    # Fold legacy llm.api_model into the front of the chain
+    if cfg.llm.api_model and cfg.llm.api_model not in cfg.llm.gemini_models:
+        cfg.llm.gemini_models.insert(0, cfg.llm.api_model)
+    return cfg
+
+
+_cached: JarvisConfig | None = None
+_lock = threading.Lock()
+
+
+def get_config() -> JarvisConfig:
+    """Process-wide config singleton (loaded lazily; defaults if file broken in tests)."""
+    global _cached
+    with _lock:
+        if _cached is None:
+            _cached = load_config()
+        return _cached
+
+
+def set_config(cfg: JarvisConfig) -> None:
+    """Override the singleton (used by main at startup and by tests)."""
+    global _cached
+    with _lock:
+        _cached = cfg

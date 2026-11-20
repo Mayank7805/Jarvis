@@ -1,219 +1,205 @@
 """
-core/tts.py — Text-to-Speech Engine (Microsoft Edge TTS)
+core/tts.py — Text-to-speech.
 
-Uses the edge-tts library to synthesize speech from text using
-Microsoft Edge's free neural TTS voices.  Audio is played through
-pygame.mixer to avoid conflicts with sounddevice (used for recording).
+Primary: edge-tts neural voices (online). Fallback: Windows SAPI via pywin32
+(offline, already installed). Voice is chosen per language (en / hi / hinglish).
 
-Typical voice: "en-US-GuyNeural" — deep, calm, professional tone.
+All playback runs inside `audio_state.speaking()` so the mic ignores it, and
+under `audio_state.speech_lock` so replies, alerts and timers never overlap.
+Music is ducked while speaking via `duck_hooks`.
 """
 
+from __future__ import annotations
+
 import asyncio
+import logging
 import os
+import queue
 import tempfile
+import threading
 import time
-import edge_tts
-import pygame
+from typing import Callable, Iterable
+
+from core.audio_state import audio_state
+from core.text import clean_for_speech, detect_language
+
+log = logging.getLogger(__name__)
+
+# Music player registers fn(ducked: bool) here.
+duck_hooks: list[Callable[[bool], None]] = []
+
+
+def _duck(on: bool) -> None:
+    for hook in list(duck_hooks):
+        try:
+            hook(on)
+        except Exception as e:
+            log.debug("duck hook failed: %s", e)
 
 
 class TTS:
-    """
-    Text-to-Speech engine powered by edge-tts.
-
-    Args:
-        voice:   Edge TTS voice identifier (e.g. "en-US-GuyNeural").
-        rate:    Speech rate adjustment (e.g. "+10%", "-5%").
-        volume:  Volume adjustment (e.g. "+0%", "+20%").
-    """
-
-    def __init__(
-        self,
-        voice: str = "en-US-GuyNeural",
-        rate: str = "+0%",
-        volume: str = "+0%",
-    ):
-        self.voice = voice
+    def __init__(self, voice: str = "en-US-GuyNeural", rate: str = "+0%", volume: str = "+0%",
+                 voice_hindi: str = "hi-IN-MadhurNeural", voice_hinglish: str = "en-IN-PrabhatNeural") -> None:
+        self.voices = {"en": voice, "hi": voice_hindi, "hinglish": voice_hinglish}
         self.rate = rate
         self.volume = volume
-        self._is_speaking = False
+        self._stop = threading.Event()
+        self._mixer_ready = False
+        self._edge_ok_until = 0.0  # after an edge failure, skip straight to SAPI for a while
 
-        # Initialize pygame mixer once — 22050 Hz is fine for speech playback
-        pygame.mixer.init(frequency=22050, size=-16, channels=2, buffer=2048)
-
-    # ──────────────────────────────────────────
-    #  Public API
-    # ──────────────────────────────────────────
-
-    def speak(self, text: str) -> None:
-        """
-        Synthesize and play the given text as speech.
-
-        Blocks until playback finishes.  Empty/whitespace-only text
-        is silently ignored.
-
-        Args:
-            text:  The string to speak aloud.
-        """
-        if not text or not text.strip():
-            return
-
-        self._is_speaking = True
-        tmp_path = None
-
-        try:
-            # Create a temp file for the synthesized audio
-            tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp3")
-            os.close(tmp_fd)  # close the file descriptor; edge-tts writes by path
-
-            # Run the async synthesis in a sync context (Windows fix)
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                loop.run_until_complete(self._synthesize(text, tmp_path))
-            finally:
-                loop.close()
-
-            # Play the generated audio
-            self._play(tmp_path)
-
-        except Exception as e:
-            print(f"⚠️  TTS error: {e}")
-
-        finally:
-            self._is_speaking = False
-            # Clean up the temp file
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass  # non-critical — OS will clean up temp dir eventually
-
-    def speak_stream(self, sentence_generator) -> str:
-        """
-        Speak sentences from a generator as they arrive — streaming TTS.
-
-        Uses a producer/consumer pattern:
-          • Producer thread: iterates the generator, synthesizes each sentence
-            to a temp MP3 file, and pushes the path onto a queue.
-          • Consumer (this thread): pops paths and plays them sequentially.
-
-        Pre-buffers the next sentence during playback to eliminate gaps.
-
-        Args:
-            sentence_generator: An iterable/generator yielding sentence strings.
-
-        Returns:
-            str — The full concatenated response text (for history/logging).
-        """
-        import queue
-        import threading
-
-        audio_queue: queue.Queue = queue.Queue(maxsize=2)
-        full_text_parts: list[str] = []
-        producer_error: list[Exception] = []
-
-        def _producer():
-            """Synthesize sentences in a background thread."""
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                for sentence in sentence_generator:
-                    if not sentence or not sentence.strip():
-                        continue
-                    full_text_parts.append(sentence)
-                    try:
-                        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp3")
-                        os.close(tmp_fd)
-                        loop.run_until_complete(self._synthesize(sentence, tmp_path))
-                        audio_queue.put(tmp_path)
-                    except Exception as e:
-                        print(f"⚠️  TTS stream synthesis error: {e}")
-                        producer_error.append(e)
-            finally:
-                loop.close()
-                audio_queue.put(None)  # sentinel — signals end of stream
-
-        self._is_speaking = True
-        producer_thread = threading.Thread(target=_producer, daemon=True)
-        producer_thread.start()
-
-        try:
-            while True:
-                audio_path = audio_queue.get()
-                if audio_path is None:
-                    break  # sentinel — producer is done
-
-                try:
-                    self._play(audio_path)
-                except Exception as e:
-                    print(f"⚠️  TTS stream playback error: {e}")
-                finally:
-                    try:
-                        os.remove(audio_path)
-                    except OSError:
-                        pass
-        finally:
-            self._is_speaking = False
-            producer_thread.join(timeout=5)
-
-        return " ".join(full_text_parts)
-
-    def stop(self) -> None:
-        """Stop any currently playing speech immediately."""
-        try:
-            if pygame.mixer.music.get_busy():
-                pygame.mixer.music.stop()
-        except Exception:
-            pass
-        self._is_speaking = False
+    # ── public ────────────────────────────────
 
     @property
     def is_speaking(self) -> bool:
-        """Return True if TTS audio is currently playing."""
-        return self._is_speaking
+        return audio_state.is_speaking
 
-    # ──────────────────────────────────────────
-    #  Internal helpers
-    # ──────────────────────────────────────────
+    def stop(self) -> None:
+        self._stop.set()
 
-    async def _synthesize(self, text: str, output_path: str) -> None:
-        """
-        Use edge-tts to synthesize speech and save it to `output_path`.
+    def speak(self, text: str, lang: str | None = None) -> None:
+        self.speak_stream([text], lang=lang)
 
-        Args:
-            text:         Text to synthesize.
-            output_path:  File path to write the .mp3 audio to.
-        """
-        communicate = edge_tts.Communicate(
-            text,
-            voice=self.voice,
-            rate=self.rate,
-            volume=self.volume,
-        )
-        await communicate.save(output_path)
+    def speak_stream(self, sentences: Iterable[str], lang: str | None = None,
+                     on_first_audio: Callable[[], None] | None = None) -> str:
+        """Synthesize sentences in a producer thread while playing the previous one.
+        Returns the full spoken text."""
+        spoken: list[str] = []
+        q: queue.Queue = queue.Queue(maxsize=3)
+        self._stop.clear()
+        state = {"lang": lang}
 
-    def _play(self, audio_path: str) -> None:
-        """
-        Play an audio file through pygame.mixer and block until complete.
+        def producer() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                for raw in sentences:
+                    if self._stop.is_set():
+                        break
+                    text = clean_for_speech(raw or "")
+                    if not text:
+                        continue
+                    spoken.append(text)
+                    if state["lang"] is None:
+                        state["lang"] = detect_language(text)
+                    q.put(("text", text, self._synthesize(loop, text, state["lang"])))
+            except Exception as e:
+                log.error("TTS producer failed: %s", e)
+            finally:
+                loop.close()
+                q.put(None)
 
-        Args:
-            audio_path:  Path to the .mp3 file to play.
-        """
+        with audio_state.speech_lock, audio_state.speaking():
+            _duck(True)
+            t = threading.Thread(target=producer, name="tts-producer", daemon=True)
+            t.start()
+            first = True
+            try:
+                while True:
+                    item = q.get()
+                    if item is None:
+                        break
+                    _, text, path = item
+                    if self._stop.is_set():
+                        self._cleanup(path)
+                        continue
+                    if first and on_first_audio:
+                        on_first_audio()
+                    first = False
+                    if path:
+                        self._play_file(path)
+                        self._cleanup(path)
+                    else:
+                        self._sapi_speak(text)
+            finally:
+                _duck(False)
+                t.join(timeout=10)
+        return " ".join(spoken)
+
+    def warm_up(self) -> None:
+        """Open the edge-tts connection path once so the first reply is faster."""
+        loop = asyncio.new_event_loop()
         try:
-            pygame.mixer.music.load(audio_path)
-            pygame.mixer.music.play()
-
-            clock = pygame.time.Clock()
-            # Block until playback fully finishes or stop() is called
-            while pygame.mixer.music.get_busy() and self._is_speaking:
-                clock.tick(10)
-
-            # Post-playback grace period — lets speaker output fully decay
-            # before the mic starts listening again (prevents echo pickup)
-            time.sleep(0.5)
-
-        except Exception as e:
-            print(f"⚠️  Audio playback error: {e}")
+            path = self._synthesize(loop, "Ready.", "en")
+            self._cleanup(path)
+            self._ensure_mixer()
         finally:
-            # Unload so the temp file can be deleted on Windows
-            pygame.mixer.music.unload()
+            loop.close()
+
+    # ── internals ─────────────────────────────
+
+    def _synthesize(self, loop, text: str, lang: str) -> str | None:
+        """Return an mp3 path from edge-tts, or None to signal 'use SAPI'."""
+        if time.monotonic() < self._edge_ok_until:
+            return None
+        fd, path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
+        os.close(fd)
+        try:
+            import edge_tts
+            voice = self.voices.get(lang, self.voices["en"])
+            comm = edge_tts.Communicate(text, voice=voice, rate=self.rate, volume=self.volume)
+            loop.run_until_complete(asyncio.wait_for(comm.save(path), timeout=8))
+            if os.path.getsize(path) == 0:
+                raise RuntimeError("empty audio")
+            return path
+        except Exception as e:
+            log.warning("edge-tts failed (%s) — using offline SAPI voice", e)
+            self._edge_ok_until = time.monotonic() + 60
+            self._cleanup(path)
+            return None
+
+    def _ensure_mixer(self) -> bool:
+        if self._mixer_ready:
+            return True
+        try:
+            os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+            import pygame
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=24000, size=-16, channels=1, buffer=1024)
+            self._mixer_ready = True
+        except Exception as e:
+            log.error("Audio output init failed: %s", e)
+        return self._mixer_ready
+
+    def _play_file(self, path: str) -> None:
+        if not self._ensure_mixer():
+            return
+        import pygame
+        for attempt in range(2):
+            try:
+                pygame.mixer.music.load(path)
+                pygame.mixer.music.play()
+                while pygame.mixer.music.get_busy() and not self._stop.is_set():
+                    time.sleep(0.02)
+                if self._stop.is_set():
+                    pygame.mixer.music.stop()
+                pygame.mixer.music.unload()
+                return
+            except Exception as e:
+                log.warning("Playback error (attempt %d): %s", attempt + 1, e)
+                self._mixer_ready = False
+                try:
+                    pygame.mixer.quit()
+                except Exception:
+                    pass
+                if not self._ensure_mixer():
+                    return
+
+    @staticmethod
+    def _sapi_speak(text: str) -> None:
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            try:
+                win32com.client.Dispatch("SAPI.SpVoice").Speak(text)
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as e:
+            log.error("Offline TTS failed too: %s", e)
+
+    @staticmethod
+    def _cleanup(path: str | None) -> None:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass

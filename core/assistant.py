@@ -1,0 +1,255 @@
+"""
+core/assistant.py — Wires everything together and runs the voice loop.
+
+    Assistant.process_text(text)  — used by the voice loop AND by POST /command
+    Assistant.run_voice_loop()    — wake word -> listen -> STT -> route -> speak
+
+The loop never dies: every iteration is wrapped, device errors back off and
+retry, and per-stage timings go to data/logs/timings.log.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from typing import Iterator
+
+import numpy as np
+
+from core.audio_state import audio_state
+from core.config import JarvisConfig
+from core.services import services
+from core.session import Session
+from core.text import detect_language
+from core.timing import TurnTimer
+
+log = logging.getLogger(__name__)
+
+EXIT_RE = re.compile(r"^(goodbye|bye|good bye|sleep|go to sleep|that'?s all|that is all|jarvis stop|stop listening|"
+                     r"thank you,? that'?s all|bas|bas karo|so jao|alvida)$", re.I)
+STOP_RE = re.compile(r"^(stop|shut up|be quiet|quiet|chup|chup karo|ruko)$", re.I)
+
+
+class Assistant:
+    def __init__(self, cfg: JarvisConfig, event_bus, state) -> None:
+        self.cfg = cfg
+        self.bus = event_bus
+        self.state = state                     # server.jarvis_state.JarvisState
+        self.session = Session(max_turns=cfg.llm.max_history)
+        self._turn_lock = threading.Lock()     # one turn at a time (voice + API)
+        self.stt = None
+        self.tts = None
+        self.detector = None
+        self.router = None
+        self.silence_threshold = 0.01
+        self.ready = threading.Event()
+        self.started_at = time.time()
+        self.voice_enabled = True
+        self.last_error = ""
+
+    # ── startup ───────────────────────────────
+
+    def init_brain(self) -> None:
+        """Everything needed for text commands (fast; no audio models)."""
+        from core.agent.tools import build_registry
+        from llm.ollama_client import OllamaClient
+        from llm.gemini_client import build_system_prompt
+        from skills.skill_manager import SkillManager
+
+        gemini = services.get_gemini()
+        if not gemini.available:
+            log.warning("GEMINI_API_KEY missing — running on Ollama only")
+        services.ollama = OllamaClient(model=self.cfg.llm.local_model, system_prompt=build_system_prompt(self.cfg.user.name))
+        try:
+            from core.memory import JarvisMemory
+            services.memory = JarvisMemory()
+        except Exception as e:
+            log.error("Long-term memory disabled: %s", e)
+        registry = build_registry()
+        skills = SkillManager()
+        from llm.router import Router
+        self.router = Router(registry, gemini, services.ollama, services.memory, skills, self.bus, self.cfg.user.name)
+        self.state.update(skills=sorted(registry.names() + skills.loaded_skills))
+        # Background: semantic file index (never blocks startup)
+        try:
+            from skills.file_search import get_index
+            get_index().build_async()
+        except Exception as e:
+            log.warning("File index not started: %s", e)
+
+    def init_voice(self) -> None:
+        """Audio models. Failures here leave text mode working."""
+        from core.audio_capture import calibrate_silence_threshold
+        from core.stt import STT
+        from core.tts import TTS
+        from core.wake_word import WakeWordDetector
+
+        c = self.cfg
+        audio_state.echo_guard_s = c.audio.echo_guard_ms / 1000
+        self.tts = TTS(voice=c.tts.voice, rate=c.tts.rate, volume=c.tts.volume,
+                       voice_hindi=c.tts.voice_hindi, voice_hinglish=c.tts.voice_hinglish)
+        services.tts = self.tts
+        try:
+            self.stt = STT(model_size=c.stt.model, device=c.stt.device, compute_type=c.stt.compute_type,
+                           beam_size=c.stt.beam_size, no_speech_threshold=c.stt.no_speech_threshold,
+                           language=c.stt.language, initial_prompt=c.stt.initial_prompt)
+            self.detector = WakeWordDetector(model_name=c.wake_word.model_name, threshold=c.wake_word.threshold,
+                                             chunk_size=c.wake_word.chunk_size, sample_rate=c.audio.sample_rate,
+                                             clap_threshold=c.activation.clap_spike_threshold,
+                                             clap_max_interval=c.activation.clap_max_interval)
+            if c.audio.silence_threshold == "auto":
+                self.silence_threshold = calibrate_silence_threshold(sample_rate=c.audio.sample_rate,
+                                                                     multiplier=c.audio.silence_multiplier)
+            else:
+                self.silence_threshold = float(c.audio.silence_threshold)
+        except Exception as e:
+            self.voice_enabled = False
+            self.last_error = f"Voice disabled: {e}"
+            log.exception("Voice input unavailable — text commands still work")
+
+    def warm_up(self) -> None:
+        t = time.perf_counter()
+        for name, fn in (("stt", lambda: self.stt and self.stt.transcribe(np.zeros(16000, np.float32))),
+                         ("tts", lambda: self.tts and self.tts.warm_up()),
+                         ("gemini", lambda: services.gemini.available and services.gemini.chat("Reply with: ok", history=[]))):
+            try:
+                fn()
+            except Exception as e:
+                log.warning("Warm-up %s failed: %s", name, e)
+        log.info("Warm-up done in %.1fs (Gemini model in use: %s)", time.perf_counter() - t,
+                 services.gemini.last_model_used if services.gemini else "-")
+
+    # ── text entry point (voice + API) ────────
+
+    def respond(self, text: str, timer: TurnTimer | None = None) -> Iterator[str]:
+        """Route and stream sentences; broadcasts UI events."""
+        audio_state.touch()
+        self.bus.broadcast("transcribed", {"text": text})
+        self.state.update(last_query=text, status="thinking")
+        self.state.add_message("user", text)
+        self.bus.broadcast("thinking", {})
+        first = True
+        for sentence in self.router.handle(text, self.session):
+            if first and timer:
+                timer.mark("first_sentence")
+                first = False
+            self.bus.broadcast("partial_response", {"text": sentence})
+            yield sentence
+
+    def process_text(self, text: str, speak: bool = False) -> str:
+        """Handle a typed command (HUD / API). Optionally speak the reply."""
+        with self._turn_lock:
+            timer = TurnTimer("text")
+            gen = self.respond(text, timer)
+            if speak and self.tts is not None:
+                self._set_status("speaking")
+                reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"))
+            else:
+                reply = " ".join(gen)
+            self._finish_turn(reply, timer, route=self.router.last_route)
+            return reply
+
+    def _finish_turn(self, reply: str, timer: TurnTimer, route: str) -> None:
+        self.state.update(last_response=reply, status="idle")
+        self.state.add_message("assistant", reply)
+        self.bus.broadcast("responding", {"text": reply, "route": route})
+        timer.finish(f"route={route}")
+
+    def _set_status(self, status: str, **data) -> None:
+        self.state.update(status=status)
+        self.bus.broadcast(status, data)
+
+    # ── voice loop ────────────────────────────
+
+    def beep(self, freq: int | None = None) -> None:
+        try:
+            import sounddevice as sd
+            b = self.cfg.beep
+            f, d, v = freq or b.get("frequency", 880), b.get("duration", 0.08), b.get("volume", 0.4)
+            t = np.linspace(0, d, int(16000 * d), endpoint=False)
+            tone = (v * np.sin(2 * np.pi * f * t) * np.hanning(len(t))).astype(np.float32)
+            with audio_state.speaking():
+                sd.play(tone, 16000)
+                sd.wait()
+        except Exception as e:
+            log.debug("beep failed: %s", e)
+
+    def run_voice_loop(self) -> None:
+        if not self.voice_enabled or self.detector is None:
+            log.warning("Voice loop not started (%s). Use the HUD text box or POST /command.", self.last_error)
+            while True:
+                time.sleep(3600)
+        log.info("Ready. Say 'Hey Jarvis' or double-clap.")
+        while True:
+            try:
+                self._set_status("idle")
+                trigger = self.detector.listen_for_wake_word(clap_enabled=self.cfg.activation.clap_detection)
+                self.bus.broadcast("wake_detected", {"trigger": trigger})
+                self._conversation()
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:  # the loop must never die
+                log.exception("Voice loop error: %s", e)
+                self.bus.broadcast("error", {"message": f"Voice loop recovered from: {e}"})
+                audio_state.in_conversation = False
+                time.sleep(1)
+
+    def _conversation(self) -> None:
+        """Active conversation: keep listening without the wake word until idle/exit."""
+        from core.audio_capture import record_speech
+        a = self.cfg.audio
+        audio_state.in_conversation = True
+        idle_rounds = 0
+        try:
+            self.beep()
+            while True:
+                timer = TurnTimer("voice")
+                self._set_status("listening")
+                audio = record_speech(sample_rate=a.sample_rate, channels=a.channels, block_size=a.block_size,
+                                      silence_threshold=self.silence_threshold, silence_duration=a.silence_duration,
+                                      max_record_seconds=a.max_record_seconds, no_speech_timeout=a.no_speech_timeout)
+                timer.mark("record")
+                if audio is None:
+                    idle_rounds += 1
+                    if idle_rounds >= 2:     # ~12 s of silence ends the conversation
+                        break
+                    continue
+                self._set_status("transcribing")
+                text = self.stt.transcribe(audio)
+                timer.mark("stt")
+                if not text:
+                    idle_rounds += 1
+                    if idle_rounds >= 3:
+                        break
+                    continue
+                idle_rounds = 0
+                log.info("Heard: %s", text)
+                low = text.lower().strip(" .!?")
+                if EXIT_RE.match(low):
+                    self.bus.broadcast("transcribed", {"text": text})
+                    with self._turn_lock:
+                        farewell = {"hi": "ठीक है, ज़रूरत हो तो बुला लेना।",
+                                    "hinglish": "Theek hai, zaroorat ho toh bula lena."}
+                        self.tts.speak(farewell.get(detect_language(text), "Going quiet. Call me when you need me."))
+                    break
+                if STOP_RE.match(low):
+                    self.tts.stop()
+                    continue
+                with self._turn_lock:
+                    self._set_status("thinking")
+                    gen = self.respond(text, timer)
+
+                    def first_audio():
+                        timer.mark("tts_first_audio")
+                        self._set_status("speaking")
+                        log.info("Latency end-of-speech -> first audio: %.2fs",
+                                 sum(v for k, v in timer.stages.items() if k != "record"))
+
+                    reply = self.tts.speak_stream(gen, on_first_audio=first_audio)
+                    self._finish_turn(reply, timer, route=self.router.last_route)
+        finally:
+            audio_state.in_conversation = False
+            self._set_status("idle")
+            self.beep(freq=440)

@@ -1,176 +1,84 @@
 """
-skills/notes.py — Notes Skill
+skills/notes.py — Timestamped notes with explicit read vs write intents.
 
-Allows the user to dictate quick notes which are persisted to disk
-with timestamps, and recall their most recent notes.
-
-Storage: ``data/notes.txt`` (created automatically if missing).
+Intent detection is in `classify_notes_intent()`:
+    "read my notes" / "what are my notes" / "meri notes padho"   -> read
+    "note down buy milk" / "take a note ..." / "add a note ..."  -> write
+    "open notepad and ..." / "remember that ..."                 -> None (not notes)
 """
 
 from __future__ import annotations
 
-import os
+import re
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from skills.base_skill import BaseSkill
+from core.agent.registry import ToolResult
+from core.config import PROJECT_ROOT
 
-if TYPE_CHECKING:
-    from core.memory import JarvisMemory
+NOTES_FILE = PROJECT_ROOT / "data" / "notes.txt"
+
+_READ = re.compile(
+    r"\b(read|show|list|tell me|what are|what're|what's in|open|check|recite|padho|sunao|dikhao|batao)\b"
+    r".{0,25}\bnotes?\b|\bnotes?\b.{0,20}\b(padho|sunao|dikhao|batao|kya hai|kya hain)\b|^(my )?notes\??$",
+    re.I,
+)
+_WRITE = re.compile(
+    r"^(please\s+)?(note down|note that|note:|note\s|take (a|this) note|make a note|add (a )?note|write down|jot down"
+    r"|add to (my )?notes|save (a )?note|note karo|note kar lo|likh lo)",
+    re.I,
+)
+_WRITE_PREFIX = re.compile(
+    r"^(please\s+)?(note down|note that|note:|note|take (a|this) note( that)?|make a note( that)?( of)?|add (a )?note( that)?"
+    r"|write down|jot down|add to (my )?notes|save (a )?note( that)?|note karo|note kar lo|likh lo)[\s:,-]*",
+    re.I,
+)
+_CLEAR = re.compile(r"\b(clear|delete|erase|remove) (all )?(my )?notes\b", re.I)
 
 
-# Default notes file relative to project root
-NOTES_FILE = Path("data") / "notes.txt"
+def classify_notes_intent(text: str) -> str | None:
+    t = text.strip().lower()
+    if re.search(r"\bnotepad\b", t):
+        return None
+    if _CLEAR.search(t):
+        return "clear"
+    if _WRITE.search(t):
+        return "write"
+    if _READ.search(t):
+        return "read"
+    return None
 
 
-class NotesSkill(BaseSkill):
-    """Takes and reads timestamped notes stored in a local text file."""
+def extract_note_body(text: str) -> str:
+    body = _WRITE_PREFIX.sub("", text.strip(), count=1).strip()
+    return body.rstrip(".").strip()
 
-    # Phrases that indicate the user wants to READ notes
-    READ_PHRASES: list[str] = [
-        "read notes", "show notes", "what are my notes",
-        "read my notes", "show my notes", "i do not see",
-        "see notes", "see my notes", "list notes", "list my notes",
-    ]
 
-    # Phrases that indicate the user wants to WRITE a note
-    WRITE_PHRASES: list[str] = [
-        "note down", "note", "remember", "write down",
-        "remind me to", "take a note", "make a note", "add note",
-    ]
+def add_note(text: str, path: Path = NOTES_FILE) -> ToolResult:
+    text = (text or "").strip()
+    if not text:
+        return ToolResult(False, "What should the note say?")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"[{datetime.now():%Y-%m-%d %H:%M}] {text}\n")
+    return ToolResult(True, f"Noted: {text}.", verified=path.read_text(encoding="utf-8").rstrip().endswith(text))
 
-    def __init__(self, notes_file: str | Path | None = None) -> None:
-        self._notes_file = Path(notes_file) if notes_file else NOTES_FILE
-        # Ensure parent directory exists
-        self._notes_file.parent.mkdir(parents=True, exist_ok=True)
-        self._memory: JarvisMemory | None = None
 
-    def set_memory(self, memory: JarvisMemory) -> None:
-        """Inject the long-term memory instance for explicit fact storage."""
-        self._memory = memory
+def read_notes(count: int = 5, path: Path = NOTES_FILE) -> ToolResult:
+    if not path.exists():
+        return ToolResult(True, "You don't have any notes yet.", data=[])
+    lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines:
+        return ToolResult(True, "You don't have any notes yet.", data=[])
+    recent = [re.sub(r"^\[[^\]]*\]\s*", "", ln) for ln in lines[-count:]]
+    if len(recent) == 1:
+        return ToolResult(True, f"You have one note: {recent[0]}.", data=recent)
+    spoken = "; ".join(recent)
+    return ToolResult(True, f"Your last {len(recent)} notes: {spoken}.", data=recent)
 
-    @property
-    def name(self) -> str:
-        return "Notes"
 
-    @property
-    def keywords(self) -> list[str]:
-        return self.READ_PHRASES + self.WRITE_PHRASES
-
-    def can_handle(self, query: str) -> bool:
-        """Match if the query contains any read or write phrase."""
-        q = query.lower()
-        return any(phrase in q for phrase in self.READ_PHRASES + self.WRITE_PHRASES)
-
-    def execute(self, query: str) -> str:
-        """Decide whether to read or write a note based on the query."""
-        q = query.lower()
-
-        # Check READ phrases first
-        if any(phrase in q for phrase in self.READ_PHRASES):
-            return self._read_notes()
-
-        # Check WRITE phrases — extract the note body
-        if any(phrase in q for phrase in self.WRITE_PHRASES):
-            note_text = self._extract_note_body(query)
-            if note_text:
-                # Also save to vector memory for semantic recall
-                if self._memory is not None and any(
-                    kw in q for kw in ("remember", "remind")
-                ):
-                    try:
-                        self._memory.remember("note", note_text)
-                    except Exception as e:
-                        print(f"⚠️  Failed to save note to memory: {e}")
-                return self._add_note(note_text)
-
-        return "Would you like me to add a new note or read your existing notes?"
-
-    # ── Core Operations ────────────────────────
-
-    def _add_note(self, text: str) -> str:
-        """Append a timestamped note to the notes file."""
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-        entry = f"[{timestamp}] {text}\n"
-
-        try:
-            with open(self._notes_file, "a", encoding="utf-8") as f:
-                f.write(entry)
-            return f"Got it. I've noted down: {text}"
-        except Exception as e:
-            return f"Sorry, I couldn't save that note. Error: {e}"
-
-    def _read_notes(self, count: int = 5) -> str:
-        """Read and return the last *count* notes."""
-        if not self._notes_file.exists():
-            return "You don't have any notes yet."
-
-        try:
-            with open(self._notes_file, "r", encoding="utf-8") as f:
-                lines = [line.strip() for line in f.readlines() if line.strip()]
-        except Exception as e:
-            return f"Sorry, I couldn't read your notes. Error: {e}"
-
-        if not lines:
-            return "Your notes file is empty."
-
-        recent = lines[-count:]
-        # Format as a clean numbered list for voice
-        numbered = []
-        for i, line in enumerate(recent, start=1):
-            # Strip timestamp bracket if present: "[2025-05-30 14:30] Buy groceries" → "Buy groceries"
-            body = line
-            if line.startswith("[") and "]" in line:
-                body = line[line.index("]") + 1:].strip()
-            numbered.append(f"{i}. {body}")
-
-        return "Your notes: " + " ".join(numbered)
-
-    # ── Helpers ─────────────────────────────────
-
-    @staticmethod
-    def _extract_note_body(query: str) -> str:
-        """
-        Strip trigger phrases to isolate the note content.
-
-        Examples:
-            "note remember to buy milk"      → "remember to buy milk"
-            "remind me to call the doctor"   → "call the doctor"
-            "write down meeting at 3 PM"     → "meeting at 3 PM"
-        """
-        q = query.strip()
-
-        # Remove leading trigger phrases (order matters — longest first)
-        prefixes = [
-            "remind me to ", "remember this ", "write down ",
-            "note down ", "take a note ", "make a note ",
-            "note ", "add note ",
-        ]
-        q_lower = q.lower()
-        for prefix in prefixes:
-            if q_lower.startswith(prefix):
-                q = q[len(prefix):]
-                break
-
-        return q.strip()
-
-    @staticmethod
-    def _humanize_note(line: str) -> str:
-        """
-        Convert a stored note line into a voice-friendly string.
-
-        Input:  "[2025-05-30 14:30] Buy groceries"
-        Output: "On May 30 at 2:30 PM, Buy groceries"
-        """
-        try:
-            if line.startswith("[") and "]" in line:
-                bracket_end = line.index("]")
-                ts_str = line[1:bracket_end]
-                body = line[bracket_end + 2:]
-                dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M")
-                human_ts = dt.strftime("%B %d at %I:%M %p")
-                return f"On {human_ts}, {body}"
-        except (ValueError, IndexError):
-            pass
-        return line
+def clear_notes(path: Path = NOTES_FILE) -> ToolResult:
+    if path.exists():
+        backup = path.with_suffix(f".{datetime.now():%Y%m%d%H%M%S}.bak")
+        path.rename(backup)
+    return ToolResult(True, "All notes cleared. I kept a backup copy.")

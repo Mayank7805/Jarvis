@@ -1,269 +1,219 @@
 """
-server/app.py — FastAPI + WebSocket Server for Jarvis
+server/app.py — FastAPI + WebSocket server (runs in a daemon thread).
 
-Provides:
-    • WebSocket endpoint (ws://localhost:8765/ws) for real-time events
-    • REST endpoints for status, history, skills, and text commands
-    • Background task that broadcasts system_info every 5 seconds
+    GET  /health                  component status (used by supervisor + HUD)
+    GET  /status, /history, /skills
+    POST /command {text, speak}   run a typed command through the same brain as voice
+    GET  /world-data              dashboard data (each widget fetched independently)
+    GET  /news-summary?index=1    Gemini summary of a headline (dashboard expand)
+    GET  /screenshots/{name}      serve a screenshot to the HUD
+    WS   /ws                      live events; client may send {"type":"command","text":...}
+                                  or {"type":"activate"} (start listening without the wake word)
 
-Started as a daemon thread from main.py — does NOT block the voice loop.
+Bound to 127.0.0.1 by default: /command can control the PC.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
+import re
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import psutil
-from pathlib import Path
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from server.jarvis_state import JarvisState
 from server.event_bus import event_bus
+from server.jarvis_state import JarvisState
 
-logger = logging.getLogger(__name__)
-
-# ──────────────────────────────────────────────
-#  FastAPI App
-# ──────────────────────────────────────────────
-
-app = FastAPI(
-    title="Jarvis API",
-    description="Real-time WebSocket events and REST API for the Jarvis voice assistant.",
-    version="1.0.0",
-)
-
-# CORS — allow Electron and local dev frontends
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Shared state singleton
+log = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parent.parent
 state = JarvisState()
+_assistant = None  # core.assistant.Assistant, attached by main.py
 
 
-# ──────────────────────────────────────────────
-#  WebSocket Connection Manager
-# ──────────────────────────────────────────────
+def attach_assistant(assistant) -> None:
+    global _assistant
+    _assistant = assistant
+
 
 class ConnectionManager:
-    """Manages multiple concurrent WebSocket clients."""
-
     def __init__(self) -> None:
-        self.active_connections: list[WebSocket] = []
+        self.active: list[WebSocket] = []
 
-    async def connect(self, websocket: WebSocket) -> None:
-        """Accept and register a new WebSocket client."""
-        await websocket.accept()
-        self.active_connections.append(websocket)
-        logger.info(f"WebSocket client connected. Total: {len(self.active_connections)}")
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self.active.append(ws)
 
-    def disconnect(self, websocket: WebSocket) -> None:
-        """Remove a disconnected client."""
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
-        logger.info(f"WebSocket client disconnected. Total: {len(self.active_connections)}")
+    def disconnect(self, ws: WebSocket) -> None:
+        if ws in self.active:
+            self.active.remove(ws)
 
     async def broadcast(self, event: dict) -> None:
-        """Send a JSON event to every connected client."""
-        dead: list[WebSocket] = []
-        message = json.dumps(event)
-
-        for connection in self.active_connections:
+        msg = json.dumps(event, default=str)
+        for ws in list(self.active):
             try:
-                await connection.send_text(message)
+                await asyncio.wait_for(ws.send_text(msg), timeout=2)
             except Exception:
-                dead.append(connection)
-
-        # Clean up dead connections
-        for conn in dead:
-            self.disconnect(conn)
+                self.disconnect(ws)
 
 
 manager = ConnectionManager()
 
 
-# ──────────────────────────────────────────────
-#  Startup: wire EventBus ↔ ConnectionManager
-# ──────────────────────────────────────────────
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    """Register the running event loop and manager with the EventBus."""
-    loop = asyncio.get_running_loop()
-    event_bus.set_loop(loop)
-    event_bus.set_manager(manager)
-    logger.info("EventBus wired to WebSocket manager.")
-
-    # Start the system-info broadcaster
-    asyncio.create_task(_system_info_broadcaster())
-
-
-async def _system_info_broadcaster() -> None:
-    """Broadcast CPU / RAM / battery stats every 5 seconds."""
+async def _system_info_loop() -> None:
+    psutil.cpu_percent(interval=None)
+    proc = psutil.Process()
     while True:
         try:
-            cpu = psutil.cpu_percent(interval=None)
-            ram = psutil.virtual_memory().percent
-
-            battery = psutil.sensors_battery()
-            bat_pct = int(battery.percent) if battery else -1
-
-            await manager.broadcast({
-                "event": "system_info",
-                "data": {
-                    "cpu": cpu,
-                    "ram": ram,
-                    "battery": bat_pct,
-                },
-            })
+            b = psutil.sensors_battery()
+            await manager.broadcast({"event": "system_info", "data": {
+                "cpu": psutil.cpu_percent(interval=None), "ram": psutil.virtual_memory().percent,
+                "battery": int(b.percent) if b else -1, "charging": bool(b and b.power_plugged),
+                "jarvis_mb": round(proc.memory_info().rss / 1e6)}})
         except Exception as e:
-            logger.debug(f"system_info broadcast error: {e}")
-
+            log.debug("system_info broadcast failed: %s", e)
         await asyncio.sleep(5)
 
 
-# ──────────────────────────────────────────────
-#  WebSocket Endpoint
-# ──────────────────────────────────────────────
-
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket) -> None:
-    """
-    Real-time event stream.
-
-    Clients connect and receive JSON events pushed by the voice loop.
-    The server also accepts incoming messages (for future bidirectional use).
-    """
-    await manager.connect(websocket)
-    try:
-        while True:
-            # Keep connection alive; handle any client-sent messages
-            data = await websocket.receive_text()
-            # Echo acknowledgement (useful for heartbeats / ping)
-            await websocket.send_text(json.dumps({"event": "ack", "data": data}))
-    except WebSocketDisconnect:
-        manager.disconnect(websocket)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    event_bus.set_loop(asyncio.get_running_loop())
+    event_bus.set_manager(manager)
+    task = asyncio.create_task(_system_info_loop())
+    yield
+    task.cancel()
 
 
-# ──────────────────────────────────────────────
-#  REST Endpoints
-# ──────────────────────────────────────────────
+app = FastAPI(title="Jarvis API", version="2.0.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["null", "file://", "http://localhost:8765", "http://127.0.0.1:8765"],
+                   allow_methods=["*"], allow_headers=["*"])
+
+
+# ── health / status ───────────────────────────────────────────────────────
+
+@app.get("/health")
+def health() -> dict:
+    from core.services import services
+    g = services.gemini
+    a = _assistant
+    return {
+        "ok": a is not None and a.ready.is_set(),
+        "uptime_s": round(time.time() - (a.started_at if a else time.time())),
+        "voice": bool(a and a.voice_enabled),
+        "status": state.status,
+        "gemini": {"configured": bool(g and g.available), "last_model": g.last_model_used if g else None,
+                   "dead_models": sorted(g._dead) if g else []},
+        "memory": services.memory is not None,
+        "coding_mode": services.state.get("coding_mode", False),
+        "ws_clients": len(manager.active),
+        "rss_mb": round(psutil.Process().memory_info().rss / 1e6),
+        "last_error": a.last_error if a else "",
+        "pid": os.getpid(),
+    }
+
 
 @app.get("/status")
-async def get_status() -> dict:
-    """Return Jarvis's current operational state."""
+def get_status() -> dict:
     return state.get_state()
 
 
 @app.get("/history")
-async def get_history(count: int = 10) -> list[dict]:
-    """Return the last *count* conversation messages."""
+def get_history(count: int = 10) -> list[dict]:
     return state.get_history(count)
 
 
 @app.get("/skills")
-async def get_skills() -> dict:
-    """Return the list of all loaded skills."""
+def get_skills() -> dict:
     return {"skills": state.skills}
 
 
 class CommandRequest(BaseModel):
-    """Body schema for the /command endpoint."""
-    text: str
+    text: str = Field(min_length=1, max_length=2000)
+    speak: bool = False
 
 
 @app.post("/command")
-async def post_command(cmd: CommandRequest) -> dict:
-    """
-    Accept a text command as if the user spoke it.
-
-    The actual processing is delegated to the voice loop
-    via the event bus — we just record the intent here.
-    """
-    event_bus.broadcast("command_received", {"text": cmd.text})
-    state.update(last_query=cmd.text, status="thinking")
-    return {"status": "received", "text": cmd.text}
+def post_command(cmd: CommandRequest) -> dict:
+    """Runs in FastAPI's threadpool, so a slow command never blocks the event loop."""
+    if _assistant is None or _assistant.router is None:
+        raise HTTPException(503, "Jarvis is still starting")
+    t0 = time.perf_counter()
+    reply = _assistant.process_text(cmd.text, speak=cmd.speak)
+    return {"text": cmd.text, "reply": reply, "route": _assistant.router.last_route,
+            "ms": round((time.perf_counter() - t0) * 1000)}
 
 
-# ──────────────────────────────────────────────
-#  Screenshot Serving (for World Monitor)
-# ──────────────────────────────────────────────
-
-@app.get("/screenshots/{filename}")
-async def get_screenshot(filename: str):
-    """
-    Serve a screenshot image from data/screenshots/.
-
-    Used by the World Monitor to display captured screenshots
-    without needing file:// protocol (CSP-safe).
-    """
-    from fastapi.responses import FileResponse
-    from pathlib import Path
-
-    screenshots_dir = Path("data") / "screenshots"
-    filepath = screenshots_dir / filename
-
-    if not filepath.exists() or not filepath.is_file():
-        from fastapi.responses import JSONResponse
-        return JSONResponse(status_code=404, content={"error": "Screenshot not found"})
-
-    return FileResponse(str(filepath), media_type="image/png")
-
-
-# ──────────────────────────────────────────────
-#  World Dashboard Data (combined endpoint)
-# ──────────────────────────────────────────────
+# ── dashboard ─────────────────────────────────────────────────────────────
 
 @app.get("/world-data")
-async def get_world_data() -> dict:
-    """
-    Return combined world intelligence data for the dashboard.
-
-    Aggregates: top headlines, sports, market data, weather.
-    All data is cached server-side to respect API rate limits.
-    """
-    from skills.world_briefing import get_world_data as fetch_world_data
-    return fetch_world_data()
+def world_data() -> dict:
+    from skills.world_briefing import get_world_data
+    return get_world_data()
 
 
-# ──────────────────────────────────────────────
-#  Web UI Serving (open in browser)
-# ──────────────────────────────────────────────
+@app.get("/news-summary")
+def news_summary(index: int = 0, lang: str = "en") -> dict:
+    from skills.world_briefing import summarize_article
+    art, summary = summarize_article(index, lang)
+    return {"index": index, "summary": summary, "url": (art or {}).get("url", "")}
 
-_ui_dir = Path(__file__).resolve().parent.parent / "ui"
-if _ui_dir.exists():
-    app.mount("/ui", StaticFiles(directory=str(_ui_dir)), name="ui")
+
+@app.get("/screenshots/{filename}")
+def get_screenshot(filename: str):
+    if not re.fullmatch(r"screenshot_[\w-]+\.png", filename):
+        raise HTTPException(400, "bad filename")
+    path = ROOT / "data" / "screenshots" / filename
+    if not path.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="image/png")
+
+
+# ── websocket ─────────────────────────────────────────────────────────────
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await manager.connect(ws)
+    await ws.send_text(json.dumps({"event": "hello", "data": {"status": state.status, "health": health()}}, default=str))
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            kind = msg.get("type")
+            if kind == "ping":
+                await ws.send_text(json.dumps({"event": "pong", "data": {}}))
+            elif kind == "command" and _assistant is not None and msg.get("text"):
+                loop = asyncio.get_running_loop()
+                loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")))
+            elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
+                _assistant.detector.external_trigger.set()
+    except WebSocketDisconnect:
+        manager.disconnect(ws)
+    except Exception:
+        manager.disconnect(ws)
+
+
+# Browser access to the HUD (http://127.0.0.1:8765/)
+_ui = ROOT / "ui"
+if (_ui / "dist").exists():
+    app.mount("/ui", StaticFiles(directory=str(_ui)), name="ui")
 
     @app.get("/")
-    async def get_index():
+    def index():
         return RedirectResponse(url="/ui/src/index.html")
 
 
-
-# ──────────────────────────────────────────────
-#  Server Launcher (called from main.py thread)
-# ──────────────────────────────────────────────
-
-def start_server(host: str = "0.0.0.0", port: int = 8765) -> None:
-    """
-    Run the uvicorn server.
-
-    Called inside a daemon thread from main.py so it doesn't
-    block the voice loop.
-    """
+def start_server(host: str = "127.0.0.1", port: int = 8765) -> None:
     import uvicorn
-
-    uvicorn.run(
-        app,
-        host=host,
-        port=port,
-        log_level="warning",  # keep console clean for Jarvis output
-    )
+    uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)

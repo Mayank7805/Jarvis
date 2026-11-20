@@ -1,69 +1,98 @@
 # ─────────────────────────────────────────────
-# Jarvis Voice Assistant — Configuration
+# Jarvis — Configuration (validated at startup by core/config.py)
+# Secrets (API keys, passwords) go in .env, never here.
 # ─────────────────────────────────────────────
 
 assistant:
   name: "Jarvis"
 
+user:
+  name: "Mayank"
+  city: "Delhi"                  # default city for weather / briefing
+
 # ── Wake / Activation ───────────────────────
 activation:
   wake_words: ["hey jarvis"]
   clap_detection: true
-  clap_spike_threshold: 0.3      # amplitude threshold for a clap spike
-  clap_max_interval: 0.8         # max seconds between two claps
+  clap_spike_threshold: 0.3      # peak amplitude (0-1) that counts as a clap; raise if it false-triggers
+  clap_max_interval: 0.8         # max seconds between the two claps
+
+wake_word:
+  model_name: "hey_jarvis"
+  threshold: 0.5                 # 0-1; raise (e.g. 0.6) if it wakes by itself, lower if it misses you
+  chunk_size: 1280               # 80 ms at 16 kHz (openWakeWord frame size)
 
 # ── Audio Capture ───────────────────────────
 audio:
-  sample_rate: 16000             # Hz — required by Whisper
-  channels: 1                    # mono
-  block_size: 1024               # frames per read chunk
-  silence_threshold: 0.001       # RMS below this = silence
-  silence_duration: 0.7          # snappier end-of-speech detection
-  max_record_seconds: 20         # safety cap on recording length
+  sample_rate: 16000
+  channels: 1
+  block_size: 1024
+  silence_threshold: auto        # "auto" = calibrate from room noise at startup, or a number like 0.01
+  silence_multiplier: 3.5        # auto threshold = ambient noise x this
+  silence_duration: 0.7          # seconds of silence that ends your sentence
+  max_record_seconds: 15
+  no_speech_timeout: 6           # give up if you don't start talking within this many seconds
+  echo_guard_ms: 500             # ignore the mic this long after Jarvis stops speaking
 
 # ── Speech-to-Text (faster-whisper) ─────────
 stt:
-  model: "tiny.en"
+  model: "tiny.en"               # use "base" (multilingual) for Hindi; see README > Languages
   device: "cpu"
   compute_type: "int8"
-  beam_size: 1              # fastest; tiny model doesn't benefit from wide beams
-  no_speech_threshold: 0.6       # segments with no_speech_prob above this are discarded
+  beam_size: 1
+  no_speech_threshold: 0.6
+  language: null                 # null = auto (multilingual models only)
 
-# ── Wake Word (openwakeword) ────────────────
-wake_word:
-  model_name: "hey_jarvis"
-  threshold: 0.5                 # confidence threshold for detection
-  chunk_size: 1280               # frames per prediction (80 ms at 16 kHz)
-
-# ── Beep Feedback ──────────────────────────
 beep:
-  frequency: 880                 # Hz
-  duration: 0.1                  # seconds
-  volume: 0.5                    # 0.0 – 1.0
+  frequency: 880
+  duration: 0.08
+  volume: 0.4
 
-# ── Text-to-Speech (edge-tts) ─────────────
+# ── Text-to-Speech (edge-tts, falls back to Windows SAPI offline) ──
 tts:
-  voice: "en-US-GuyNeural"       # deep, calm, professional
-  rate: "+10%"                   # slightly faster than default
-  volume: "+0%"                  # no volume adjustment
+  voice: "en-US-GuyNeural"
+  voice_hindi: "hi-IN-MadhurNeural"
+  voice_hinglish: "en-IN-PrabhatNeural"
+  rate: "+10%"
+  volume: "+0%"
 
-# ── LLM Brain ─────────────────────────────
+# ── LLM ─────────────────────────────────────
 llm:
-  local_model: "phi3.5"
-  api_model: "gemini-2.0-flash"
-  max_history: 10
-  internet_keywords:
-    - search
-    - weather
-    - news
-    - latest
-    - today
-    - current price
-    - who won
-    - score
+  local_model: "phi3.5"          # Ollama model used when offline / Gemini quota exhausted
+  gemini_models:                 # tried in order; dead (404) models are skipped automatically
+    - "gemini-2.5-flash"
+    - "gemini-flash-lite-latest"
+    - "gemini-3.1-flash-lite"
+  vision_models:                 # used for "read my screen"
+    - "gemini-2.5-flash"
+    - "gemini-flash-latest"
+    - "gemini-flash-lite-latest"
+  request_timeout_s: 12
+  max_history: 10                # conversation turns kept in context
 
-# ── Skills Engine ─────────────────────────
+# ── Skills ──────────────────────────────────
 skills:
-  enabled: true
   notes_file: "data/notes.txt"
   screenshots_dir: "data/screenshots"
+  file_search_folders:           # "pull up my ML notes" searches these
+    - "~/OneDrive/Documents"
+    - "~/OneDrive/Desktop"
+  file_search_extensions: [".txt", ".md", ".py", ".ipynb", ".pdf", ".docx"]
+  projects_root: "~/OneDrive/Desktop/Mayank/Project"   # each sub-folder is a project
+  projects: {}                   # e.g. myapp: {path: "C:/code/myapp", start_command: "npm run dev"}
+
+# ── Proactive intelligence ──────────────────
+proactive:
+  enabled: true
+  check_interval_s: 60
+  battery_low: 20
+  battery_critical: 10
+  ram_high: 90
+  cpu_high: 85
+  break_reminder_minutes: 90
+  briefing_after_hour: 5         # first launch after this hour each day gets the morning briefing
+  routine_suggestions: true
+
+server:
+  host: "127.0.0.1"              # local only; the API can control your PC
+  port: 8765

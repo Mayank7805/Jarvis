@@ -1,67 +1,28 @@
 """
-skills/base_skill.py — Abstract Base Skill
+skills/base_skill.py — Base class for simple keyword skills.
 
-Every Jarvis skill inherits from BaseSkill.  The SkillManager uses
-``can_handle()`` to decide which skill should process a query and then
-calls ``execute()`` on the first match.
+Most actions are now tools in core/agent/tools.py (they can be chained and
+need confirmation where appropriate). A BaseSkill is still the quickest way to
+add a self-contained question->answer skill: drop a module in skills/ and the
+SkillManager discovers it.
 
-Subclasses MUST implement:
-    • name       – human-readable skill name (property)
-    • keywords   – list of trigger words/phrases (property)
-    • execute()  – run the skill and return a voice-friendly string
+Matching is whole-word by default ("note" no longer matches "notepad").
 """
 
-from abc import ABC, abstractmethod
+from __future__ import annotations
+
+from core.text import has_word
 
 
-class BaseSkill(ABC):
-    """
-    Abstract base class for every Jarvis skill.
-
-    Provides a default keyword-matching ``can_handle()`` that most skills
-    can use as-is.  Skills with more nuanced matching (e.g. the calculator)
-    should override ``can_handle()`` directly.
-    """
-
-    # ── Required properties ────────────────────
-
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """Human-readable name of this skill (e.g. 'System Control')."""
-        ...
-
-    @property
-    @abstractmethod
-    def keywords(self) -> list[str]:
-        """Trigger words/phrases that indicate this skill should handle the query."""
-        ...
-
-    # ── Matching ───────────────────────────────
+class BaseSkill:
+    name: str = "Skill"
+    keywords: list[str] = []
 
     def can_handle(self, query: str) -> bool:
-        """
-        Return True if this skill should handle the given query.
+        return has_word(query, *self.keywords)
 
-        Default implementation: checks if ANY keyword appears in the
-        lowercased query.  Override for smarter matching.
-        """
-        query_lower = query.lower()
-        return any(kw in query_lower for kw in self.keywords)
-
-    # ── Execution ──────────────────────────────
-
-    @abstractmethod
-    def execute(self, query: str) -> str:
-        """
-        Process the query and return a voice-friendly response string.
-
-        Must be implemented by every concrete skill.
-        No markdown, no bullets — plain conversational text only.
-        """
-        ...
-
-    # ── Repr ───────────────────────────────────
+    def execute(self, query: str) -> str | None:
+        raise NotImplementedError
 
     def __repr__(self) -> str:
         return f"<Skill: {self.name}>"
