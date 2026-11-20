@@ -24,6 +24,8 @@ const STATUS_COLORS: Record<JarvisStatus, { primary: string; glow: string }> = {
   thinking:      { primary: "rgba(255,170,0,0.40)", glow: "rgba(255,170,0,0.35)" },
   speaking:      { primary: "rgba(0,255,136,0.40)", glow: "rgba(0,255,136,0.35)" },
   wake_detected: { primary: "rgba(0,212,255,0.70)", glow: "rgba(0,212,255,0.60)" },
+  transcribing:  { primary: "rgba(120,160,255,0.45)", glow: "rgba(120,160,255,0.40)" },
+  offline:       { primary: "rgba(255,60,80,0.18)", glow: "rgba(255,60,80,0.12)" },
 };
 
 const STATUS_LABELS: Record<JarvisStatus, string> = {
@@ -32,6 +34,8 @@ const STATUS_LABELS: Record<JarvisStatus, string> = {
   thinking: "PROCESSING",
   speaking: "SPEAKING",
   wake_detected: "ACTIVATED",
+  transcribing: "UNDERSTANDING",
+  offline: "CORE OFFLINE",
 };
 
 const STATUS_BORDER: Record<JarvisStatus, string> = {
@@ -40,6 +44,8 @@ const STATUS_BORDER: Record<JarvisStatus, string> = {
   thinking:      "rgba(255,170,0,0.50)",
   speaking:      "rgba(0,255,136,0.50)",
   wake_detected: "rgba(0,212,255,0.80)",
+  transcribing:  "rgba(120,160,255,0.60)",
+  offline:       "rgba(255,60,80,0.35)",
 };
 
 export function Orb({ status }: OrbProps) {

@@ -114,13 +114,21 @@ class Assistant:
         t = time.perf_counter()
         for name, fn in (("stt", lambda: self.stt and self.stt.transcribe(np.zeros(16000, np.float32))),
                          ("tts", lambda: self.tts and self.tts.warm_up()),
-                         ("gemini", lambda: services.gemini.available and log.info("Gemini probe: %s", services.gemini.probe()))):
+                         ("gemini", self._probe_gemini_async)):
             try:
                 fn()
             except Exception as e:
                 log.warning("Warm-up %s failed: %s", name, e)
         log.info("Warm-up done in %.1fs (Gemini model in use: %s)", time.perf_counter() - t,
                  services.gemini.last_model_used if services.gemini else "-")
+
+    @staticmethod
+    def _probe_gemini_async() -> None:
+        """Rank Gemini models by latency in the background; startup doesn't wait for slow ones."""
+        g = services.gemini
+        if g is None or not g.available:
+            return
+        threading.Thread(target=lambda: log.info("Gemini probe: %s", g.probe()), name="gemini-probe", daemon=True).start()
 
     # ── text entry point (voice + API) ────────
 

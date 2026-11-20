@@ -9,6 +9,7 @@ server/app.py — FastAPI + WebSocket server (runs in a daemon thread).
     GET  /screenshots/{name}      serve a screenshot to the HUD
     WS   /ws                      live events; client may send {"type":"command","text":...}
                                   or {"type":"activate"} (start listening without the wake word)
+                                  or {"type":"stop"} (stop speaking now)
 
 Bound to 127.0.0.1 by default: /command can control the PC.
 """
@@ -198,6 +199,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")))
             elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
                 _assistant.detector.external_trigger.set()
+            elif kind == "stop" and _assistant is not None and _assistant.tts is not None:
+                _assistant.tts.stop()  # barge-in from the HUD (the mic is deliberately deaf while speaking)
     except WebSocketDisconnect:
         manager.disconnect(ws)
     except Exception:

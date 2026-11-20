@@ -19,9 +19,12 @@ from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_
 
 
 class FastMiniLM(ONNXMiniLM_L6_V2):
-    def __init__(self, threads: int = 2, **kw) -> None:
+    def __init__(self, threads: int = 2, low_memory: bool = False, **kw) -> None:
         super().__init__(**kw)
         self._threads = threads
+        # low_memory: no ONNX arena. The arena keeps the largest batch's buffers forever
+        # (+380 MB after indexing 219 files in testing); fine for tiny queries, bad for bulk indexing.
+        self._low_memory = low_memory
 
     @cached_property
     def tokenizer(self):
@@ -31,6 +34,8 @@ class FastMiniLM(ONNXMiniLM_L6_V2):
         return tok
 
     def _forward(self, documents, batch_size: int = 32):
+        if self._low_memory:
+            batch_size = 2
         import numpy as np
         out = []
         for i in range(0, len(documents), batch_size):
@@ -50,6 +55,9 @@ class FastMiniLM(ONNXMiniLM_L6_V2):
         so.log_severity_level = 3
         so.intra_op_num_threads = self._threads
         so.inter_op_num_threads = 1
+        if self._low_memory:
+            so.enable_cpu_mem_arena = False
+            so.enable_mem_pattern = False
         so.graph_optimization_level = self.ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         return self.ort.InferenceSession(os.path.join(self.DOWNLOAD_PATH, self.EXTRACTED_FOLDER_NAME, "model.onnx"),
                                          providers=["CPUExecutionProvider"], sess_options=so)

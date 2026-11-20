@@ -59,7 +59,8 @@ def setup_logging(level: int = logging.INFO) -> None:
     tools.propagate = False
 
     # Quiet noisy libraries
-    for noisy in ("httpx", "httpcore", "urllib3", "chromadb", "google_genai", "uvicorn.access", "asyncio"):
+    for noisy in ("httpx", "httpcore", "urllib3", "chromadb", "google_genai", "uvicorn.access", "asyncio",
+                  "faster_whisper", "pypdf", "comtypes"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     # Never let an exception in a background thread vanish silently

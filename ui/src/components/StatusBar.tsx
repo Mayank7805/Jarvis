@@ -1,40 +1,20 @@
 /**
- * components/StatusBar.tsx — Top HUD Status Bar + Proactive Alert Banner
- *
- * Left:   J.A.R.V.I.S logo in cyan
- * Center: connection indicator + skill badge
- * Right:  live clock (HH:MM:SS)
- *
- * Below the bar: slide-down alert banner for proactive system alerts
- * (battery, RAM, CPU, break reminders, etc.)
+ * components/StatusBar.tsx — Top HUD bar: logo, core link, mode badges, clock.
+ * (Alert banners live in HudParts.AlertStack.)
  */
 
-import React, { useState, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import type { ProactiveAlert } from "../hooks/useJarvis";
-
-/** Map alert types to emoji icons */
-const ALERT_ICONS: Record<string, string> = {
-  battery_critical: "🔋",
-  battery_low: "🔋",
-  battery_full: "🔌",
-  ram_high: "💾",
-  ram_critical: "💾",
-  cpu_high: "🔥",
-  break_reminder: "☕",
-  midnight_alert: "🌙",
-  morning_checkin: "🌅",
-  afternoon_checkin: "☀️",
-  evening_checkin: "🌆",
-};
+import React, { useEffect, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 
 interface StatusBarProps {
   isConnected: boolean;
   skillMatched: string;
-  proactiveAlert: ProactiveAlert | null;
+  codingMode: boolean;
+  voiceEnabled: boolean;
+  jarvisMb?: number;
 }
 
-export function StatusBar({ isConnected, skillMatched, proactiveAlert }: StatusBarProps) {
+export function StatusBar({ isConnected, skillMatched, codingMode, voiceEnabled, jarvisMb }: StatusBarProps) {
   const [time, setTime] = useState(formatTime());
 
   useEffect(() => {
@@ -43,70 +23,28 @@ export function StatusBar({ isConnected, skillMatched, proactiveAlert }: StatusB
   }, []);
 
   return (
-    <>
-      <div className="status-bar">
-        {/* Left: Logo */}
-        <div className="status-bar__logo">J.A.R.V.I.S</div>
-
-        {/* Center: Connection + Skill */}
-        <div className="status-bar__center">
-          <div
-            className={`connection-dot ${
-              isConnected ? "connected" : "disconnected"
-            }`}
-          />
-          <span className="connection-label">
-            {isConnected ? "ONLINE" : "OFFLINE"}
-          </span>
-
-          <AnimatePresence>
-            {skillMatched && (
-              <motion.span
-                className="skill-badge"
-                initial={{ opacity: 0, x: -10 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 10 }}
-                transition={{ duration: 0.3 }}
-              >
-                {skillMatched}
-              </motion.span>
-            )}
-          </AnimatePresence>
-        </div>
-
-        {/* Right: Clock */}
-        <div className="status-bar__time">{time}</div>
+    <div className="status-bar">
+      <div className="status-bar__logo">J.A.R.V.I.S</div>
+      <div className="status-bar__center">
+        <div className={`connection-dot ${isConnected ? "connected" : "disconnected"}`} />
+        <span className="connection-label">{isConnected ? "CORE ONLINE" : "CORE OFFLINE"}</span>
+        {isConnected && !voiceEnabled && <span className="skill-badge skill-badge--warn">MIC OFF · TEXT ONLY</span>}
+        {codingMode && <span className="skill-badge skill-badge--mode">CODING MODE</span>}
+        {jarvisMb ? <span className="status-bar__mem" title="Jarvis backend memory">{jarvisMb} MB</span> : null}
+        <AnimatePresence>
+          {skillMatched && (
+            <motion.span className="skill-badge" initial={{ opacity: 0, x: -10 }} animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: 10 }} transition={{ duration: 0.3 }}>
+              {skillMatched}
+            </motion.span>
+          )}
+        </AnimatePresence>
       </div>
-
-      {/* ── Proactive Alert Banner ── */}
-      <AnimatePresence>
-        {proactiveAlert && (
-          <motion.div
-            className={`proactive-alert proactive-alert--${proactiveAlert.severity}`}
-            initial={{ height: 0, opacity: 0, y: -10 }}
-            animate={{ height: "auto", opacity: 1, y: 0 }}
-            exit={{ height: 0, opacity: 0, y: -10 }}
-            transition={{ duration: 0.35, ease: "easeOut" }}
-          >
-            <span className="proactive-alert__icon">
-              {ALERT_ICONS[proactiveAlert.type] || "🔔"}
-            </span>
-            <span className="proactive-alert__message">
-              {proactiveAlert.message}
-            </span>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </>
+      <div className="status-bar__time">{time}</div>
+    </div>
   );
 }
 
 function formatTime(): string {
-  const now = new Date();
-  return now.toLocaleTimeString("en-US", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }

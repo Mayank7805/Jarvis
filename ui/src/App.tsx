@@ -1,23 +1,21 @@
 /**
- * App.tsx — Main Application Layout
+ * App.tsx — HUD layout.
  *
- * Assembles the full HUD: titlebar, status bar, orb + waveform,
- * response panel, and the full-height World Monitor dashboard.
- *
- * Layout: 45/55 horizontal split between main content and World Monitor.
- * System stats are now embedded inside WorldMonitor (no bottom bar).
+ * normal  : orb + transcript + context on the left, World Monitor on the right
+ * dark    : same, dimmer palette
+ * minimal : compact orb + transcript only (coding mode)
+ * hidden  : window hides to tray (voice still works)
  */
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useEffect } from "react";
 import { useJarvis } from "./hooks/useJarvis";
 import { StatusBar } from "./components/StatusBar";
 import { Orb } from "./components/Orb";
 import { Waveform } from "./components/Waveform";
-import { ResponsePanel } from "./components/ResponsePanel";
 import { WorldMonitor } from "./components/WorldMonitor";
 import { WorldDashboard } from "./screens/WorldDashboard";
+import { AlertStack, BootSequence, CommandBar, ContextCard, Transcript } from "./components/HudParts";
 
-// Type for the electronAPI exposed via preload
 declare global {
   interface Window {
     electronAPI?: {
@@ -27,110 +25,82 @@ declare global {
       onAlwaysOnTopChanged: (cb: (value: boolean) => void) => void;
       openDashboard: () => void;
       closeDashboard: () => void;
+      setMode: (mode: string) => void;
     };
   }
 }
 
 export function App() {
-  const jarvis = useJarvis();
-  const [pinned, setPinned] = useState(false);
+  const j = useJarvis();
+  const [pinned, setPinned] = React.useState(false);
 
   useEffect(() => {
-    window.electronAPI?.onAlwaysOnTopChanged?.((value: boolean) => {
-      setPinned(value);
-    });
+    window.electronAPI?.onAlwaysOnTopChanged?.((v: boolean) => setPinned(v));
   }, []);
 
-  // Handle dashboard open/close with Electron fullscreen
   useEffect(() => {
-    if (jarvis.dashboardOpen) {
-      window.electronAPI?.openDashboard?.();
-    } else {
-      window.electronAPI?.closeDashboard?.();
-    }
-  }, [jarvis.dashboardOpen]);
+    if (j.dashboardOpen) window.electronAPI?.openDashboard?.();
+    else window.electronAPI?.closeDashboard?.();
+  }, [j.dashboardOpen]);
 
-  const handleCloseDashboard = useCallback(() => {
-    // Send close event back to Python via WebSocket or direct state update
-    // The WebSocket handler in useJarvis will pick up the close_dashboard event
-    window.electronAPI?.closeDashboard?.();
-    // Also send via the REST API to broadcast the event
-    fetch("http://localhost:8765/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "close dashboard" }),
-    }).catch(() => {});
-  }, []);
+  useEffect(() => {
+    window.electronAPI?.setMode?.(j.uiMode);
+  }, [j.uiMode]);
+
+  const minimal = j.uiMode === "minimal";
+
+  // Esc while Jarvis is talking = stop speaking (the dashboard handles its own Esc)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && j.status === "speaking" && !j.dashboardOpen) j.stopSpeaking();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [j.status, j.dashboardOpen]);
 
   return (
-    <div className="app-container">
-      {/* Full-Screen World Dashboard Overlay */}
-      <WorldDashboard
-        isOpen={jarvis.dashboardOpen}
-        expandedIndex={jarvis.expandedNewsIndex}
-        onClose={handleCloseDashboard}
-      />
+    <div className={`app-container mode-${j.uiMode}${j.codingMode ? " coding" : ""}`}>
+      <BootSequence stage={j.bootStage} connected={j.isConnected} />
 
-      {/* Custom frameless titlebar */}
+      <WorldDashboard isOpen={j.dashboardOpen} expandedIndex={j.expandedNewsIndex}
+        expandedSummary={j.expandedSummary} onClose={j.closeDashboard} />
+
       <div className="titlebar">
         <div className="titlebar-drag" />
         <div className="titlebar-controls">
-          <button
-            className={`titlebar-btn pin ${pinned ? "active" : ""}`}
-            onClick={() => window.electronAPI?.toggleAlwaysOnTop()}
-            title={pinned ? "Unpin from top" : "Pin on top"}
-          >
-            📌
-          </button>
-          <button
-            className="titlebar-btn minimize"
-            onClick={() => window.electronAPI?.minimize()}
-            title="Minimize"
-          >
-            ─
-          </button>
-          <button
-            className="titlebar-btn close"
-            onClick={() => window.electronAPI?.close()}
-            title="Hide to tray"
-          >
-            ✕
-          </button>
+          <button className={`titlebar-btn pin ${pinned ? "active" : ""}`} onClick={() => window.electronAPI?.toggleAlwaysOnTop()}
+            title={pinned ? "Unpin from top" : "Pin on top"}>📌</button>
+          <button className="titlebar-btn minimize" onClick={() => window.electronAPI?.minimize()} title="Minimize">─</button>
+          <button className="titlebar-btn close" onClick={() => window.electronAPI?.close()} title="Hide to tray">✕</button>
         </div>
       </div>
 
-      <StatusBar
-        isConnected={jarvis.isConnected}
-        skillMatched={jarvis.skillMatched}
-        proactiveAlert={jarvis.proactiveAlert}
-      />
+      <StatusBar isConnected={j.isConnected} skillMatched={j.skillMatched} codingMode={j.codingMode}
+        voiceEnabled={j.voiceEnabled} jarvisMb={j.systemInfo.jarvis_mb} />
+      <AlertStack alerts={j.alerts} toasts={j.toasts} onDismissAlert={j.dismissAlert} onDismissToast={j.dismissToast} />
 
-      {/* ── 45/55 Split Layout (no bottom bar) ── */}
       <div className="hud-split">
-        {/* Left panel: Orb, Waveform, Response */}
         <div className="left-panel">
-          <div className="main-content">
-            <Orb status={jarvis.status} />
-            <Waveform status={jarvis.status} />
+          <div className="main-content" onDoubleClick={j.activate}
+            onClick={() => j.status === "speaking" && j.stopSpeaking()}
+            title="Click while speaking to stop · double-click to start listening">
+            <Orb status={j.status} />
+            {!minimal && <Waveform status={j.status} />}
           </div>
-
-          <ResponsePanel
-            lastQuery={jarvis.lastQuery}
-            lastResponse={jarvis.lastResponse}
-          />
+          <Transcript lines={j.transcript} confirmPrompt={j.confirmPrompt} agentStep={j.agentStep} />
+          {!minimal && <ContextCard data={j.worldMonitor} />}
+          <CommandBar onSend={(t) => j.sendCommand(t, true)} onListen={j.activate} connected={j.isConnected}
+            voiceEnabled={j.voiceEnabled} />
         </div>
 
-        {/* Thin cyan vertical divider */}
-        <div className="hud-divider" />
-
-        {/* Right panel: World Monitor full dashboard */}
-        <div className="right-panel">
-          <WorldMonitor
-            data={jarvis.worldMonitor}
-            systemInfo={jarvis.systemInfo}
-            status={jarvis.status}
-          />
-        </div>
+        {!minimal && (
+          <>
+            <div className="hud-divider" />
+            <div className="right-panel">
+              <WorldMonitor data={j.worldMonitor} systemInfo={j.systemInfo} status={j.status} />
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

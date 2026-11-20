@@ -47,7 +47,7 @@ def extract_text(path: Path) -> str:
         if ext == ".pdf":
             from pypdf import PdfReader  # small pure-python PDF text extractor
             reader = PdfReader(str(path))
-            return "\n".join((p.extract_text() or "") for p in reader.pages[:10])
+            return "\n".join((p.extract_text() or "") for p in reader.pages[:5])
         if ext == ".docx":
             with zipfile.ZipFile(path) as z:
                 xml = z.read("word/document.xml").decode("utf-8", errors="ignore")
@@ -60,7 +60,7 @@ def extract_text(path: Path) -> str:
 
 def chunk_text(text: str, size: int = CHUNK) -> list[str]:
     text = re.sub(r"\s+", " ", text).strip()
-    return [text[i:i + size] for i in range(0, min(len(text), size * 8), size)] or []
+    return [text[i:i + size] for i in range(0, min(len(text), size * 4), size)] or []  # first ~4000 chars identify a doc
 
 
 class FileIndex:
@@ -102,7 +102,7 @@ class FileIndex:
         from core.audio_state import audio_state
         from core.embeddings import FastMiniLM
         col = self._collection()
-        embed = self._index_embedder or FastMiniLM(threads=1)
+        embed = self._index_embedder or FastMiniLM(threads=1, low_memory=True)
         self._index_embedder = embed
         with self._lock:
             existing = col.get(include=["metadatas"])

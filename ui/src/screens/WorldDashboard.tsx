@@ -15,7 +15,8 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef, Component } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { MapContainer, TileLayer, CircleMarker, Popup, Tooltip, useMap } from "react-leaflet";
+import { MapContainer, TileLayer, CircleMarker, Tooltip, useMap } from "react-leaflet";
+import { API } from "../hooks/useJarvis";
 
 // ── Types ────────────────────────────────────────
 
@@ -58,7 +59,23 @@ interface WorldData {
 interface WorldDashboardProps {
   isOpen: boolean;
   expandedIndex: number | null;
+  expandedSummary?: string;   // spoken summary pushed by the backend ("tell me more about the second news")
   onClose: () => void;
+}
+
+// ── Per-widget error boundary: one broken widget never blanks the dashboard ──
+
+class WidgetBoundary extends Component<{ label: string; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(e: Error) {
+    console.error(`[WorldDashboard] ${this.props.label} widget failed:`, e);
+  }
+  render() {
+    return this.state.failed ? <div className="wd-unavailable">{this.props.label} UNAVAILABLE</div> : this.props.children;
+  }
 }
 
 // ── Map Error Boundary ───────────────────────────
@@ -274,29 +291,31 @@ function NewsCard({
 
 function ExpandedNews({
   article,
+  index,
+  voiceSummary,
   onClose,
 }: {
   article: Article;
+  index: number;
+  voiceSummary?: string;
   onClose: () => void;
 }) {
-  const [summary, setSummary] = useState<string>(article.description || "Loading summary...");
+  const [summary, setSummary] = useState<string>(voiceSummary || "");
 
-  // Attempt async Gemini summary
+  // Gemini summary: pushed by the backend for voice requests, fetched for clicks.
   useEffect(() => {
-    if (!article.url) return;
-    let cancelled = false;
-    fetch(`http://localhost:8765/command`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: `summarize this news article in 2 sentences: ${article.url}` }),
-    }).catch(() => {/* non-critical */});
-
-    // For now, use the description from NewsAPI
-    if (article.description && !cancelled) {
-      setSummary(article.description);
+    if (voiceSummary) {
+      setSummary(voiceSummary);
+      return;
     }
+    let cancelled = false;
+    setSummary("");
+    fetch(`${API}/news-summary?index=${index}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
+      .then((d) => !cancelled && setSummary(d.summary || article.description || ""))
+      .catch(() => !cancelled && setSummary(article.description || "Summary unavailable."));
     return () => { cancelled = true; };
-  }, [article.url, article.description]);
+  }, [index, voiceSummary, article.description]);
 
   return (
     <motion.div
@@ -318,7 +337,7 @@ function ExpandedNews({
         <div className="wd-expanded__body">
           <span className="wd-expanded__source">{article.source}</span>
           <h2 className="wd-expanded__title">{article.title}</h2>
-          <p className="wd-expanded__summary">{summary}</p>
+          <p className="wd-expanded__summary">{summary || "Summarizing…"}</p>
           <div className="wd-expanded__footer">
             <a
               className="wd-expanded__link"
@@ -369,31 +388,32 @@ function MarketRow({ market }: { market: MarketItem }) {
 //  MAIN DASHBOARD COMPONENT
 // ══════════════════════════════════════════════════
 
-export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboardProps) {
+export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose }: WorldDashboardProps) {
   const [data, setData] = useState<WorldData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
   const [localExpanded, setLocalExpanded] = useState<number | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const marketTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Sync expanded index from voice commands
   useEffect(() => {
-    if (expandedIndex !== null) {
-      setLocalExpanded(expandedIndex);
-    }
-  }, [expandedIndex]);
+    setLocalExpanded(expandedIndex);
+  }, [expandedIndex, expandedSummary]);
 
   // Fetch world data
   const fetchData = useCallback(async () => {
     try {
-      const resp = await fetch("http://localhost:8765/world-data");
-      if (resp.ok) {
-        const json: WorldData = await resp.json();
-        setData(json);
-        setLoading(false);
-      }
+      const resp = await fetch(`${API}/world-data`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json: WorldData = await resp.json();
+      setData(json);
+      setFailed(false);
     } catch (e) {
       console.error("[WorldDashboard] Fetch error:", e);
+      setFailed(true);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -417,7 +437,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
 
     marketTimerRef.current = setInterval(async () => {
       try {
-        const resp = await fetch("http://localhost:8765/world-data");
+        const resp = await fetch(`${API}/world-data`);
         if (resp.ok) {
           const json: WorldData = await resp.json();
           setData((prev) => prev ? { ...prev, markets: json.markets } : json);
@@ -532,7 +552,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
               >
                 <DashMapDefaults />
                 <TileLayer
-                  url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+                  url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}" /* keyless dark tiles (CARTO now requires an API key) */
                   attribution=""
                 />
                 {markers.map((m) => (
@@ -588,8 +608,11 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                 <span className="wd-section-label">◆ TOP HEADLINES</span>
                 <span className="wd-section-count">{news.length} STORIES</span>
               </div>
+              <WidgetBoundary label="HEADLINES">
               <div className="wd-cards-row">
-                {loading ? (
+                {!loading && news.length === 0 ? (
+                  <div className="wd-unavailable">{failed ? "NEWS FEED OFFLINE" : "NO HEADLINES RIGHT NOW"}</div>
+                ) : loading ? (
                   <div className="wd-loading">
                     <motion.span
                       animate={{ opacity: [0.3, 1, 0.3] }}
@@ -609,6 +632,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                   ))
                 )}
               </div>
+              </WidgetBoundary>
             </div>
 
             {/* Bottom Row: Markets + Sports */}
@@ -625,14 +649,18 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                     ● LIVE
                   </motion.span>
                 </div>
-                <div className="wd-markets__list">
-                  {["nifty", "sensex", "btc"].map((key) => {
-                    const m = markets[key];
-                    return m ? (
-                      <MarketRow key={key} market={m} />
-                    ) : null;
-                  })}
-                </div>
+                <WidgetBoundary label="MARKETS">
+                  <div className="wd-markets__list">
+                    {["nifty", "sensex", "btc"].map((key) => {
+                      const m = markets[key];
+                      return m && m.value ? (
+                        <MarketRow key={key} market={m} />
+                      ) : (
+                        <div key={key} className="wd-unavailable wd-unavailable--row">{key.toUpperCase()} · NO DATA</div>
+                      );
+                    })}
+                  </div>
+                </WidgetBoundary>
               </div>
 
               {/* Sports */}
@@ -641,7 +669,9 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                   <span className="wd-section-label">◆ SPORTS</span>
                   <span className="wd-section-count">{sports.length} ITEMS</span>
                 </div>
+                <WidgetBoundary label="SPORTS">
                 <div className="wd-sports__list">
+                  {sports.length === 0 && !loading && <div className="wd-unavailable">SPORTS FEED UNAVAILABLE</div>}
                   {sports.slice(0, 4).map((article, i) => (
                     <motion.div
                       key={`sport-${i}`}
@@ -655,6 +685,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                     </motion.div>
                   ))}
                 </div>
+                </WidgetBoundary>
               </div>
             </div>
           </div>
@@ -675,11 +706,15 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
 
         {/* ── Expanded News Overlay ── */}
         <AnimatePresence>
-          {localExpanded !== null && news[localExpanded] && (
-            <ExpandedNews
-              article={news[localExpanded]}
-              onClose={() => setLocalExpanded(null)}
-            />
+          {localExpanded !== null && news.at(localExpanded) && (
+            <WidgetBoundary label="STORY">
+              <ExpandedNews
+                article={news.at(localExpanded)!}
+                index={localExpanded}
+                voiceSummary={localExpanded === expandedIndex ? expandedSummary : undefined}
+                onClose={() => setLocalExpanded(null)}
+              />
+            </WidgetBoundary>
           )}
         </AnimatePresence>
       </motion.div>

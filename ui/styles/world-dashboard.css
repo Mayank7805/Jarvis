@@ -698,3 +698,9 @@
   background: rgba(255, 51, 102, 0.2);
   box-shadow: 0 0 12px rgba(255, 51, 102, 0.3);
 }
+
+
+/* Per-widget unavailable state */
+.wd-unavailable { display: flex; align-items: center; justify-content: center; min-height: 60px; font-size: 10px;
+  letter-spacing: 3px; color: rgba(255,255,255,0.3); border: 1px dashed rgba(0,212,255,0.12); }
+.wd-unavailable--row { min-height: 34px; margin-bottom: 6px; }

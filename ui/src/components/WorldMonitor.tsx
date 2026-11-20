@@ -4,11 +4,12 @@
  * Dense 3-section information panel:
  *   Section 1 (45%) — Interactive dark world map with geo markers
  *   Section 2 (30%) — Live news feed grid + scrolling ticker
- *   Section 3 (25%) — Live YouTube feed + system metrics
+ *   Section 3 (25%) — Top-story thumbnails (replaces the YouTube embed, error 153) + system metrics
  */
 
 import React, { useEffect, useRef, useState, useMemo, useCallback, Component } from "react";
 import { motion } from "framer-motion";
+import { API } from "../hooks/useJarvis";
 import type { WorldMonitorData, SystemInfo, JarvisStatus } from "../hooks/useJarvis";
 // Leaflet CSS is loaded via <link> tag in index.html
 
@@ -64,6 +65,8 @@ interface NewsHeadline {
   title: string;
   source: string;
   timestamp?: string;
+  image?: string;
+  url?: string;
 }
 
 // ── Static Base Markers ──────────────────────────
@@ -91,6 +94,8 @@ const STATUS_COLORS: Record<JarvisStatus, string> = {
   thinking: "#ffaa00",
   speaking: "#00ff88",
   wake_detected: "#00d4ff",
+  transcribing: "#7aa0ff",
+  offline: "#ff3c50",
 };
 
 // ── Clock Component ──────────────────────────────
@@ -193,7 +198,7 @@ function MapSection({ markers, flashSection }: { markers: GeoMarker[]; flashSect
         >
           <MapDefaults />
           <TileLayer
-            url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+            url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}" /* keyless dark tiles (CARTO now requires an API key) */
             attribution=""
           />
           {markers.map((marker: GeoMarker) => (
@@ -268,6 +273,31 @@ export function WorldMonitor({ data, systemInfo, status }: WorldMonitorProps) {
   const [dynamicMarkers, setDynamicMarkers] = useState<GeoMarker[]>([]);
   const [headlines, setHeadlines] = useState<NewsHeadline[]>([]);
   const [flashSection, setFlashSection] = useState<string | null>(null);
+
+  // Headlines with thumbnails come from /world-data (refreshed every 5 min). If it fails,
+  // only this widget falls back to placeholders.
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const r = await fetch(`${API}/world-data`);
+        if (!r.ok) throw new Error(String(r.status));
+        const d = await r.json();
+        if (!alive || !Array.isArray(d.news) || d.news.length === 0) return;
+        const list: NewsHeadline[] = d.news.map((a: any) => ({
+          title: a.title || "", source: a.source || "WIRE", image: a.urlToImage || "", url: a.url || "",
+          timestamp: a.publishedAt ? new Date(a.publishedAt).toLocaleTimeString("en-IN", { hour12: false, hour: "2-digit", minute: "2-digit" }) : "",
+        }));
+        setHeadlines((prev) => (prev.length && !prev[0].image ? prev : list));
+        setDynamicMarkers(generateNewsMarkers(list));
+      } catch {
+        /* keep placeholders */
+      }
+    };
+    load();
+    const t = setInterval(load, 5 * 60 * 1000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
 
   // Process incoming content updates
   useEffect(() => {
@@ -358,27 +388,22 @@ export function WorldMonitor({ data, systemInfo, status }: WorldMonitorProps) {
 
       {/* ── Section 3: Live Stream + Stats ── */}
       <div className={`wm2-bottom ${flashSection === "stats" ? "wm2-flash" : ""}`}>
-        {/* Left: YouTube Live */}
+        {/* Left: top-story thumbnails (the YouTube live embed failed with error 153 under file://) */}
         <div className="wm2-live">
           <div className="wm2-live__header">
-            <motion.span
-              className="wm2-live__dot"
-              animate={{ opacity: [1, 0.2, 1] }}
-              transition={{ duration: 1.5, repeat: Infinity }}
-            >
-              ●
-            </motion.span>
-            <span className="wm2-live__label">LIVE FEED</span>
+            <span className="wm2-live__dot">●</span>
+            <span className="wm2-live__label">TOP STORIES</span>
           </div>
-          <div className="wm2-live__frame-wrapper">
-            <iframe
-              className="wm2-live__iframe"
-              src="https://www.youtube.com/embed/live_stream?channel=UCBi2mrWuNuyYy4gbM6vU7wA&autoplay=1&mute=1"
-              title="Bloomberg Live"
-              allow="autoplay; encrypted-media"
-              allowFullScreen
-              frameBorder="0"
-            />
+          <div className="wm2-thumbs">
+            {headlines.filter((h) => h.image).slice(0, 3).map((h, i) => (
+              <a key={`${h.url}-${i}`} className="wm2-thumb" href={h.url} target="_blank" rel="noreferrer" title={h.title}>
+                <img src={h.image} alt="" loading="lazy" onError={(e) => ((e.target as HTMLImageElement).style.display = "none")} />
+                <span className="wm2-thumb__caption">{h.title}</span>
+              </a>
+            ))}
+            {headlines.filter((h) => h.image).length === 0 && (
+              <div className="wm2-thumbs__empty">News images unavailable</div>
+            )}
           </div>
         </div>
 

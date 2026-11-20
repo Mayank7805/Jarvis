@@ -70,7 +70,7 @@ def read_notes(count: int = 5, path: Path = NOTES_FILE) -> ToolResult:
     lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not lines:
         return ToolResult(True, "You don't have any notes yet.", data=[])
-    recent = [re.sub(r"^\[[^\]]*\]\s*", "", ln) for ln in lines[-count:]]
+    recent = [re.sub(r"^\[[^\]]*\]\s*", "", ln).rstrip(" .") for ln in lines[-count:]]
     if len(recent) == 1:
         return ToolResult(True, f"You have one note: {recent[0]}.", data=recent)
     spoken = "; ".join(recent)
