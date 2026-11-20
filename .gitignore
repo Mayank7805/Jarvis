@@ -26,3 +26,17 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Personal / runtime data (never commit)
+data/memory/
+data/file_index/
+data/screenshots/
+data/notes.txt
+data/last_greeting.json
+data/*.json
+data/logs/*
+!data/logs/.gitkeep
+credentials.json
+token*.json
+data/google/
+.pytest_cache/

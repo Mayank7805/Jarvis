@@ -35,11 +35,11 @@ if (-not (Test-Path "main.py")) {
 # Start the Python backend in a new window using venv python directly
 # (avoids relying on PATH / activate inheritance across Start-Process boundaries)
 Write-Host "  [1/2] Launching Python backend..."
-Start-Process -FilePath $venvPython -ArgumentList "main.py" -WorkingDirectory $projectRoot -WindowStyle Normal
+Start-Process cmd.exe -ArgumentList "/k `"cd /d `"$projectRoot`" && set PYTHONUNBUFFERED=1 && `"$venvPython`" main.py || (echo. & echo [ERROR] Backend crashed. & pause)`"" -WorkingDirectory $projectRoot
 
 # Give the backend time to initialise (STT model, server, etc.)
 Write-Host "  [...]  Waiting for backend to initialise..."
-Start-Sleep -Seconds 8
+Start-Sleep -Seconds 10
 
 # Start the UI (Electron / React)
 Write-Host "  [2/2] Launching UI..."
@@ -48,9 +48,8 @@ if (-not (Test-Path (Join-Path $uiDir "node_modules"))) {
     Write-Host "  [WARN] node_modules not found — running npm install first..."
     Set-Location $uiDir
     & npm install
-} else {
-    Set-Location $uiDir
-Start-Process npm -ArgumentList "start" -WorkingDirectory $uiDir
+}
+Start-Process cmd.exe -ArgumentList "/k `"cd /d `"$uiDir`" && npm start || (echo. & echo [ERROR] UI failed to start. & pause)`"" -WorkingDirectory $uiDir
 
 Write-Host ""
 Write-Host "  Jarvis is starting..."

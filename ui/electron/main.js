@@ -43,8 +43,19 @@ function createWindow() {
   // Show when ready to avoid white flash
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
-    mainWindow.webContents.openDevTools({ mode: "detach" });
+    mainWindow.focus();
+    if (process.argv.includes("--dev")) {
+      mainWindow.webContents.openDevTools({ mode: "detach" });
+    }
   });
+
+  // Fallback: force show if ready-to-show is delayed
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isVisible()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  }, 1500);
 
   mainWindow.on("close", (e) => {
     // Hide to tray instead of closing

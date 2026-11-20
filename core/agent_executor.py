@@ -455,6 +455,6 @@ class AgentExecutor:
             )
             with open(config_path, "r", encoding="utf-8") as f:
                 config = yaml.safe_load(f)
-            return config.get("llm", {}).get("api_model", "gemini-2.5-flash")
+            return config.get("llm", {}).get("api_model", "gemini-2.0-flash")
         except Exception:
-            return "gemini-2.5-flash"
+            return "gemini-2.0-flash"

@@ -134,8 +134,12 @@ class LLMRouter:
 
         # Initialize both LLM backends
         print("🧠  Initializing Ollama (local) client...")
-        self._ollama = OllamaClient(model=ollama_model)
-        print(f"✅  Ollama ready — model: {ollama_model}")
+        try:
+            self._ollama = OllamaClient(model=ollama_model)
+            print(f"✅  Ollama ready — model: {ollama_model}")
+        except Exception as e:
+            print(f"⚠️  Ollama initialization failed: {e}. Local fallback disabled.")
+            self._ollama = None
 
         print("☁️   Initializing Gemini (cloud) client...")
         self._gemini = GeminiClient(model=gemini_model)
@@ -276,12 +280,16 @@ class LLMRouter:
                 reply = self._gemini.chat(text, history=working_history, memory_context=memory_context)
             else:
                 print("🏠  Routing to Ollama (offline fallback)...")
+                if self._ollama is None:
+                    raise ConnectionError("Ollama local client is not running.")
                 reply = self._ollama.chat(text, history=working_history, memory_context=memory_context)
         except Exception as e:
             print(f"⚠️  {backend.title()} failed, trying fallback...")
             # If primary fails, try the other backend
             try:
                 if backend == "gemini":
+                    if self._ollama is None:
+                        raise ConnectionError("Ollama local client is not running.")
                     reply = self._ollama.chat(text, history=working_history, memory_context=memory_context)
                     print("↩️   Fell back to Ollama.")
                 else:
@@ -430,6 +438,8 @@ class LLMRouter:
                 stream = self._gemini.stream_chat(text, history=working_history, memory_context=memory_context)
             else:
                 print("🏠  Streaming from Ollama (offline fallback)...")
+                if self._ollama is None:
+                    raise ConnectionError("Ollama local client is not running.")
                 stream = self._ollama.stream_chat(text, history=working_history, memory_context=memory_context)
 
             for sentence in stream:
@@ -440,6 +450,8 @@ class LLMRouter:
             print(f"⚠️  {backend.title()} streaming failed, trying fallback...")
             try:
                 if backend == "gemini":
+                    if self._ollama is None:
+                        raise ConnectionError("Ollama local client is not running.")
                     reply = self._ollama.chat(text, history=working_history, memory_context=memory_context)
                     print("↩️   Fell back to Ollama (non-streaming).")
                 else:
@@ -464,7 +476,8 @@ class LLMRouter:
     def reset_history(self) -> None:
         """Clear conversation history across all backends."""
         self._history.clear()
-        self._ollama.reset_history()
+        if self._ollama is not None:
+            self._ollama.reset_history()
         self._gemini.reset_history()
 
     @property

@@ -14,8 +14,11 @@ import json
 import logging
 
 import psutil
+from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from server.jarvis_state import JarvisState
@@ -229,6 +232,20 @@ async def get_world_data() -> dict:
     """
     from skills.world_briefing import get_world_data as fetch_world_data
     return fetch_world_data()
+
+
+# ──────────────────────────────────────────────
+#  Web UI Serving (open in browser)
+# ──────────────────────────────────────────────
+
+_ui_dir = Path(__file__).resolve().parent.parent / "ui"
+if _ui_dir.exists():
+    app.mount("/ui", StaticFiles(directory=str(_ui_dir)), name="ui")
+
+    @app.get("/")
+    async def get_index():
+        return RedirectResponse(url="/ui/src/index.html")
+
 
 
 # ──────────────────────────────────────────────

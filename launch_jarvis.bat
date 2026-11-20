@@ -40,7 +40,7 @@ start "Jarvis Backend" cmd /k "cd /d "%PROJECT_ROOT%" && set PYTHONUNBUFFERED=1 
 
 REM Give the backend time to initialise (STT model, server, etc.)
 echo  [...]  Waiting for backend to initialise...
-timeout /t 8 /nobreak >nul
+ping -n 9 127.0.0.1 >nul
 
 REM Start the UI (Electron / React)
 echo  [2/2] Launching UI...

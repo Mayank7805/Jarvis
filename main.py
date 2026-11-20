@@ -81,11 +81,18 @@ def _ensure_desktop_shortcut() -> None:
     packages are needed.
     """
     try:
-        desktop = Path.home() / "Desktop"
-        if not desktop.exists():
-            # Some locales use a different path; try the shell folder
-            desktop = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
-        if not desktop.exists():
+        desktop = None
+        for candidate in [
+            Path.home() / "Desktop",
+            Path.home() / "OneDrive" / "Desktop",
+            Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+            Path(os.environ.get("USERPROFILE", "")) / "OneDrive" / "Desktop",
+        ]:
+            if candidate.exists():
+                desktop = candidate
+                break
+
+        if not desktop:
             print("   [!] Could not locate Desktop folder — skipping shortcut.")
             return
 
@@ -269,8 +276,8 @@ def main() -> None:
     print(f"🎚️  Mic calibrated. Threshold: {calibrated_threshold:.4f}")
 
     # ── Start FastAPI/WebSocket server in background ──
-    jarvis_state = JarvisState()
-    jarvis_state.update(skills=router._skill_manager.loaded_skills)
+    app_state = JarvisState()
+    app_state.update(skills=router._skill_manager.loaded_skills)
     server_thread = threading.Thread(
         target=start_server,
         kwargs={"host": "0.0.0.0", "port": 8765},
