@@ -175,6 +175,6 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
 | Calendar "isn't connected" | Do setup step 4 once. |
 | Ctrl+Shift+J does nothing | Another app owns it; the HUD falls back to **Ctrl+Alt+J** (see the HUD console). |
 | HUD blank window | `cd ui && npm run dev` opens DevTools; renderer errors are also printed to the console. |
-| High RAM | Ollama keeps `phi3.5` (about 2.5 GB) loaded for 2 minutes after use. File indexing runs at idle priority about 1 minute after startup. The backend uses about 550 MB at steady state. |
+| High RAM | Ollama keeps `phi3.5` (about 2.5 GB) loaded for 2 minutes after use. File indexing runs at idle priority about 1 minute after startup. The backend measured about 550 MB after startup and about 750 MB after the first full file index. To skip indexing, set `skills.file_search_folders: []`. |
 
 See `docs/MANUAL_TEST.md` for the hardware test checklist.
