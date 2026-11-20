@@ -268,6 +268,12 @@ def _misc(c: str, lang: str) -> Step | None:
             not re.search(r"\b(remember|in your memory|from memory)\b", c):
         kind = next((k for k in ("battery", "cpu", "ram", "disk") if k in c or (k == "ram" and "memory" in c)), "all")
         return {"tool": "system_info", "args": {"kind": kind}}
+    # Current events must come from the news API, not the LLM's memory
+    m = re.match(r"^(?:what(?:'s| is) the )?(?:latest |today'?s |top |breaking )?(?:news|headlines)(?:\s+(?:on|about|regarding|for|in)\s+(.+))?$"
+                 r"|^(?:any|latest|what'?s the latest) (?:news|updates?) (?:on|about) (.+)$|^(.+?) (?:ki|ke) (?:news|khabar)(?: batao)?$", c)
+    if m:
+        topic = next((g for g in m.groups() if g), "")
+        return {"tool": "news", "args": {"topic": topic} if topic else {}}
     if re.search(r"\b(clipboard)\b", c) and re.search(r"\b(what|read|show)\b", c):
         return {"tool": "clipboard", "args": {"action": "read"}}
     m = re.match(r"^(?:what'?s|what is|how'?s|how is)\s+the\s+weather(?:\s+(?:in|at|like in)\s+(.+?))?(?:\s+(?:today|now|right now))?$"

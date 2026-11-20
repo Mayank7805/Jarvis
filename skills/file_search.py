@@ -142,6 +142,9 @@ class FileIndex:
                 col.delete(ids=known[gone][1])
         self.last_indexed = time.time()
         self.ready.set()
+        self._index_embedder = None  # free the indexing-only ONNX session until the next refresh
+        import gc
+        gc.collect()
         log.info("File index updated: %d files changed, %d total", changed, len(seen))
         return changed
 

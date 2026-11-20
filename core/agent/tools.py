@@ -126,7 +126,14 @@ def weather(city: str = "") -> ToolResult:
 
 def news(topic: str = "") -> ToolResult:
     from skills.news import get_news_data
-    reply, headlines = get_news_data(topic or "top news")
+    if topic:
+        reply, headlines = get_news_data(f"news about {topic}")
+    else:  # top stories: reuse the dashboard's cached fetcher (falls back to US when India is empty)
+        from skills.world_briefing import _fetch_news
+        arts = _fetch_news(category="general", count=10)
+        headlines = [{"title": a["title"], "source": a["source"]} for a in arts]
+        reply = (f"Top headlines: {arts[0]['title'].rstrip('.')}." + (f" Also, {arts[1]['title'].rstrip('.')}." if len(arts) > 1 else "")
+                 if arts else "I couldn't reach the news service right now.")
     if headlines:
         try:
             from server.event_bus import event_bus

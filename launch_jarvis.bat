@@ -32,7 +32,7 @@ if not %errorlevel%==0 echo  [WARN] Core not answering yet - the HUD will keep r
 :ui
 echo  [3/3] Launching HUD...
 if not exist "ui\node_modules" (
-    echo  Installing UI dependencies (first run only)...
+    echo  Installing UI dependencies, first run only...
     pushd ui & call npm install & popd
 )
 pushd ui
@@ -45,5 +45,5 @@ popd
 echo.
 echo  Jarvis is up. Say "Hey Jarvis", double-clap, or press Ctrl+Shift+J for the HUD.
 echo  Logs: data\logs\   Health: http://127.0.0.1:8765/health
-timeout /t 5 /nobreak >nul
+ping -n 6 127.0.0.1 >nul
 endlocal
