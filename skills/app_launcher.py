@@ -110,6 +110,8 @@ def open_app(name: str, wait_for_window: bool = True) -> ToolResult:
         target, label, hint = name.strip() + ("" if name.endswith(".exe") else ".exe"), name, name
     else:
         label, target, hint = resolved
+        if label in APP_MAP:
+            label = hint  # properly cased display name: "Notepad", "Visual Studio Code"
     try:
         if target == "code":
             subprocess.Popen("code", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fixed literal

@@ -164,6 +164,8 @@ class Assistant:
         self.state.update(last_response=reply, status="idle")
         self.state.add_message("assistant", reply)
         self.bus.broadcast("responding", {"text": reply, "route": route})
+        if not audio_state.in_conversation:   # typed command: back to idle (voice loop sets its own states)
+            self.bus.broadcast("idle", {})
         timer.finish(f"route={route}")
 
     def _set_status(self, status: str, **data) -> None:

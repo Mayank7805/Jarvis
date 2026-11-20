@@ -135,6 +135,25 @@ const COUNTRY_COORDS: Record<string, [number, number]> = {
   "new york": [40.71, -74.01], london: [51.51, -0.13], tokyo: [35.68, 139.69],
   beijing: [39.9, 116.4], moscow: [55.76, 37.62], paris: [48.86, 2.35],
   dubai: [25.2, 55.27], singapore: [1.35, 103.82], washington: [38.91, -77.04],
+
+  // more places (headlines rarely name the big countries directly)
+  myanmar: [21.91, 95.96], bangladesh: [23.68, 90.36], nepal: [28.39, 84.12], "sri lanka": [7.87, 80.77],
+  indonesia: [-0.79, 113.92], philippines: [12.88, 121.77], vietnam: [14.06, 108.28], thailand: [15.87, 100.99],
+  malaysia: [4.21, 101.98], "north korea": [40.34, 127.51], "south korea": [35.91, 127.77], qatar: [25.35, 51.18],
+  uae: [23.42, 53.85], lebanon: [33.85, 35.86], yemen: [15.55, 48.52], sudan: [12.86, 30.22], ethiopia: [9.15, 40.49],
+  nigeria: [9.08, 8.68], kenya: [-0.02, 37.91], "south africa": [-30.56, 22.94], argentina: [-38.42, -63.62],
+  chile: [-35.68, -71.54], colombia: [4.57, -74.3], venezuela: [6.42, -66.59], poland: [51.92, 19.15],
+  netherlands: [52.13, 5.29], sweden: [60.13, 18.64], norway: [60.47, 8.47], switzerland: [46.82, 8.23],
+  greece: [39.07, 21.82], "new zealand": [-40.9, 174.89], "hong kong": [22.32, 114.17], shanghai: [31.23, 121.47],
+  bengaluru: [12.97, 77.59], bangalore: [12.97, 77.59], chennai: [13.08, 80.27], kolkata: [22.57, 88.36],
+  hyderabad: [17.39, 78.49], kashmir: [34.08, 74.8], "wall street": [40.71, -74.01], nasdaq: [40.76, -73.98],
+  "silicon valley": [37.39, -122.06], "san francisco": [37.77, -122.42], "los angeles": [34.05, -118.24],
+  california: [36.78, -119.42], texas: [31.97, -99.9], florida: [27.66, -81.52], pennsylvania: [41.2, -77.19],
+  chicago: [41.88, -87.63], "white house": [38.9, -77.04], congress: [38.89, -77.01], pentagon: [38.87, -77.06],
+  "u.s.": [37.09, -95.71], "united states": [37.09, -95.71], american: [37.09, -95.71], brussels: [50.85, 4.35],
+  "european union": [50.85, 4.35], nato: [50.88, 4.42], "united nations": [40.75, -73.97], geneva: [46.2, 6.14],
+  "the hague": [52.07, 4.3], icj: [52.09, 4.29], kyiv: [50.45, 30.52], jerusalem: [31.77, 35.21], tehran: [35.69, 51.39],
+  riyadh: [24.71, 46.68], seoul: [37.57, 126.98], taipei: [25.03, 121.57], sydney: [-33.87, 151.21],
 };
 
 const CONFLICT_KW = ["war", "attack", "bomb", "conflict", "military", "strike", "tension", "crisis", "threat", "missile", "killed", "death"];
@@ -473,7 +492,7 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
     if (!data?.news) return [];
     return data.news
       .map((article, i) => {
-        const coords = getMarkerCoords(article.title);
+        const coords = getMarkerCoords(`${article.title} ${article.description || ""}`);
         if (!coords) return null;
         const type = getMarkerType(article.title);
         return {

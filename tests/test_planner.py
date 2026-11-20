@@ -68,6 +68,8 @@ def test_and_inside_free_text_is_not_split(text, tool, args):
     ("open youtube", "open_url"),
     ("what's the weather in Mumbai", "weather"),
     ("battery kitni hai", "system_info"),
+    ("how much ram is free", "system_info"),
+    ("what's my cpu usage", "system_info"),
     ("pause music", "music_control"),
     ("remember that my locker code is 4521", "remember_fact"),
 ])

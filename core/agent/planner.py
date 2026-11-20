@@ -262,8 +262,10 @@ def _misc(c: str, lang: str) -> Step | None:
     m = re.match(r"^wait( for)? (\d+) (seconds?|secs?)$", c)
     if m:
         return {"tool": "wait", "args": {"seconds": int(m.group(2))}}
-    if re.search(r"\b(battery|cpu usage|ram usage|memory usage|disk space|system status)\b", c) and \
-            re.search(r"\b(what|how|check|status|kitna|kitni|batao|level)\b", c):
+    # Live numbers must come from the tool, never from the LLM (it once invented "9.4 GB free").
+    if re.search(r"\b(battery|cpu|ram|memory|disk|storage|system status)\b", c) and \
+            re.search(r"\b(what|how|check|status|kitna|kitni|batao|level|free|left|available|usage|used|much)\b", c) and \
+            not re.search(r"\b(remember|in your memory|from memory)\b", c):
         kind = next((k for k in ("battery", "cpu", "ram", "disk") if k in c or (k == "ram" and "memory" in c)), "all")
         return {"tool": "system_info", "args": {"kind": kind}}
     if re.search(r"\b(clipboard)\b", c) and re.search(r"\b(what|read|show)\b", c):

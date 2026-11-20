@@ -18,6 +18,8 @@ let mode = "normal";
 // Used for automated UI checks without showing a window over the user's work.
 const arg = (name) => (process.argv.find((a) => a.startsWith(`--${name}=`)) || "").split("=").slice(1).join("=");
 const SHOT = arg("screenshot");
+// --headless: render off-screen and stay running (soak tests without covering the user's screen)
+const HEADLESS = process.argv.includes("--headless");
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -46,13 +48,13 @@ function createWindow() {
     backgroundColor: "#0a0a0f",
     show: false,
     title: "J.A.R.V.I.S HUD",
-    ...(SHOT ? { skipTaskbar: true, focusable: false } : {}),
+    ...(SHOT || HEADLESS ? { skipTaskbar: true, focusable: false } : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
-      ...(SHOT ? { offscreen: true, backgroundThrottling: false } : {}),
+      ...(SHOT || HEADLESS ? { offscreen: true, backgroundThrottling: false } : {}),
     },
   });
 
@@ -63,6 +65,7 @@ function createWindow() {
     if (level >= 2) console.log(`[renderer] ${message} (${source}:${line})`);
   });
 
+  if (HEADLESS) return;
   if (SHOT) {
     mainWindow.webContents.once("did-finish-load", () => {
       const cmd = arg("shot-cmd");
@@ -175,7 +178,7 @@ app.on("second-instance", showWindow);
 app.whenReady().then(() => {
   createWindow();
   setupIPC();
-  if (SHOT) return;
+  if (SHOT || HEADLESS) return;
   createTray();
   // Ctrl+Shift+J is the documented toggle; if another app already owns it, fall back to Ctrl+Alt+J.
   const keys = ["Control+Shift+J", "Control+Alt+J"];
