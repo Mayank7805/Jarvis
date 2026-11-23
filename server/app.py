@@ -213,8 +213,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")))
             elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
                 _assistant.detector.external_trigger.set()
-            elif kind == "stop" and _assistant is not None and _assistant.tts is not None:
-                _assistant.tts.stop()  # barge-in from the HUD (the mic is deliberately deaf while speaking)
+            elif kind == "stop" and _assistant is not None:
+                if getattr(_assistant, "router", None) is not None:
+                    _assistant.router.cancel()   # stop a running agent task at its next step
+                if _assistant.tts is not None:
+                    _assistant.tts.stop()  # barge-in from the HUD (the mic is deliberately deaf while speaking)
     except WebSocketDisconnect:
         manager.disconnect(ws)
     except Exception:

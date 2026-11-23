@@ -105,6 +105,15 @@ class LLMCfg(_Section):
         return v
 
 
+class AgentCfg(_Section):
+    # Think → act → observe loop with Gemini function calling. Off = old one-shot planner.
+    enabled: bool = True
+    max_steps: int = Field(12, ge=1, le=50)          # tool calls per request
+    max_seconds: float = Field(90, gt=5, le=600)     # wall-clock budget per request
+    # Gemini 2.5 thinking tokens per turn: 0 = fastest; ~512 = smarter multi-step planning.
+    thinking_budget: int | None = Field(0, ge=0, le=8192)
+
+
 class ProjectCfg(_Section):
     path: str
     start_command: str | None = None
@@ -173,6 +182,7 @@ class JarvisConfig(_Section):
     tts: TTSCfg = TTSCfg()
     beep: dict = {"frequency": 880, "duration": 0.1, "volume": 0.5}
     llm: LLMCfg = LLMCfg()
+    agent: AgentCfg = AgentCfg()
     skills: SkillsCfg = SkillsCfg()
     proactive: ProactiveCfg = ProactiveCfg()
     market: MarketCfg = MarketCfg()

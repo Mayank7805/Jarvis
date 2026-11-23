@@ -159,6 +159,12 @@ def recall_fact(query: str) -> ToolResult:
     return ToolResult(bool(hit), f"You told me {hit}." if hit else "I don't have anything saved about that.")
 
 
+def web_lookup(query: str) -> ToolResult:
+    from core.services import services
+    answer = services.get_gemini().search_and_answer(query)
+    return ToolResult(bool(answer), answer or "The search returned nothing.")
+
+
 # ── registry ─────────────────────────────────────────────────────────────
 
 def build_registry() -> ToolRegistry:
@@ -208,7 +214,9 @@ def build_registry() -> ToolRegistry:
     add(Tool("play_music", "Play a song/artist/genre from YouTube.", _s(query=STR), player.play))
     add(Tool("music_control", "Pause, resume, stop, louder or quieter music.",
              _s(action={"type": "string", "enum": ["pause", "resume", "stop", "louder", "quieter"]}), player.control))
-    add(Tool("weather", "Current weather for a city (default: home city).", _s(**{"city?": OPT_STR}), weather))
+    add(Tool("web_lookup", "Answer a question with a live Google search (scores, prices, recent events, facts "
+             "that may have changed). Returns a short answer.", _s(query=STR), web_lookup))
+    add(Tool("weather","Current weather for a city (default: home city).", _s(**{"city?": OPT_STR}), weather))
     add(Tool("news", "Latest headlines, optionally on a topic.", _s(**{"topic?": OPT_STR}), news))
     add(Tool("clipboard", "Read the clipboard or copy text to it.",
              _s(action={"type": "string", "enum": ["read", "copy"]}, **{"text?": OPT_STR}), clipboard))

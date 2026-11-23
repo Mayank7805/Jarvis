@@ -70,7 +70,8 @@ class Assistant:
         registry = build_registry()
         skills = SkillManager()
         from llm.router import Router
-        self.router = Router(registry, gemini, services.ollama, services.memory, skills, self.bus, self.cfg.user.name)
+        self.router = Router(registry, gemini, services.ollama, services.memory, skills, self.bus, self.cfg.user.name,
+                             agent_cfg=self.cfg.agent)
         self.state.update(skills=sorted(registry.names() + skills.loaded_skills))
         # Background: semantic file index (never blocks startup)
         try:

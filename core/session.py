@@ -20,6 +20,7 @@ class PendingConfirmation:
     steps: list[dict]            # remaining plan steps, first one needs confirmation
     results: list[str]           # what has already been done
     lang: str = "en"
+    agent_state: Any = None      # paused AgentLoop state (core/agent/loop.py), if the agent asked
     created: float = field(default_factory=time.monotonic)
     ttl: float = 45.0
 

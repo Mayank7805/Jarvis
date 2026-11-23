@@ -15,6 +15,7 @@ import { Waveform } from "./components/Waveform";
 import { WorldMonitor } from "./components/WorldMonitor";
 import { WorldDashboard } from "./screens/WorldDashboard";
 import { AlertStack, BootSequence, CommandBar, ContextCard, Transcript } from "./components/HudParts";
+import { AgentPanel } from "./components/AgentPanel";
 
 declare global {
   interface Window {
@@ -88,6 +89,7 @@ export function App() {
             {!minimal && <Waveform status={j.status} />}
           </div>
           <Transcript lines={j.transcript} confirmPrompt={j.confirmPrompt} agentStep={j.agentStep} />
+          <AgentPanel run={j.agent} onStop={j.stopAgent} compact={minimal} />
           {!minimal && <ContextCard data={j.worldMonitor} />}
           <CommandBar onSend={(t) => j.sendCommand(t, true)} onListen={j.activate} connected={j.isConnected}
             voiceEnabled={j.voiceEnabled} />

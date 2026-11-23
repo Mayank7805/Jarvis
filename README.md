@@ -32,10 +32,10 @@ flowchart LR
         C --> UI[UI commands<br/>dashboard, modes]
         C --> LP[Local planner<br/>regex, offline]
         C --> SK[Keyword skills]
-        C --> GP[Gemini planner<br/>JSON tool plan]
+        C --> AG[Agent loop<br/>think → act → observe]
         C --> CHAT[Chat<br/>Gemini chain to Ollama]
         LP --> EX[Executor + verifier<br/>retry / re-plan]
-        GP --> EX
+        AG --> REG
         EX --> REG[(Tool registry<br/>safe · confirm · blocked)]
     end
     REG --> TOOLS[Apps, typing, volume, screen vision,<br/>music, Gmail, Calendar, files, dev, notes]
@@ -52,8 +52,8 @@ flowchart LR
 | `supervisor.py` | Restarts the backend after a crash or hang; logs to `data/logs/supervisor.log` |
 | `core/assistant.py` | Voice loop (wake → listen → STT → route → speak) and `process_text()` for the HUD/API |
 | `core/audio_state.py` | Single "is Jarvis speaking" flag: the mic is never open while Jarvis talks, plus an echo guard |
-| `core/agent/` | **Agent v2**: `registry.py` (JSON-schema tools with safety levels, every call logged), `planner.py` (local and Gemini planners), `executor.py` (ordered execution, confirmation, retry, re-plan, verification) |
-| `llm/router.py` | Decides how each utterance is handled; chat goes Gemini first, then Ollama, then an apology |
+| `core/agent/` | **Agent v3**: `loop.py` is the thinking loop: Gemini function calling decides whether to chat or act, says its plan, calls one tool at a time, reads each result and adapts, until done, cancelled from the HUD or out of steps or time (`agent:` in the config). `registry.py` holds the JSON-schema tools with safety levels and logs every call. `planner.py` is the instant regex path for simple commands, with the old one-shot Gemini planner kept for when the agent is disabled. `executor.py` runs regex plans |
+| `llm/router.py` | Decides how each utterance is handled. Simple single commands run instantly; everything else goes to the agent loop. If Gemini is down, it falls back to Ollama chat, then an apology |
 | `llm/gemini_client.py` | Model fallback chain with timeouts, dead-model detection, quota cooldown and latency-based ordering |
 | `core/memory.py`, `core/embeddings.py` | ChromaDB long-term memory, routine learning, fast ONNX MiniLM embeddings |
 | `core/proactive_monitor.py`, `core/briefing.py` | Battery/RAM/CPU alerts, break reminders, once-a-day briefing, routine suggestions |
@@ -147,6 +147,7 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
 
 ## How it behaves
 
+- **Thinking:** for a task with several steps Jarvis first says its plan in one sentence, then works step by step. The HUD's AGENT panel shows the plan, each step with its result, and a STOP button. Live facts (scores, prices, news) come from a Google search, not from memory. Simple commands ("volume 30", "open notepad") skip the model and run instantly.
 - **Replies:** at most 2 spoken sentences unless you ask for detail ("explain … in detail"). Plain
   speech, no markdown. Same language as you: English, Hindi or Hinglish.
 - **Latency:** each turn's stage timings go to `data/logs/timings.log`. Measured on the target laptop:

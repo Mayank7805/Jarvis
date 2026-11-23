@@ -7,7 +7,9 @@ Order (cheapest first):
   3. UI commands (world dashboard, expand story, close, dark/minimal, coding mode)
   4. local planner (regex, offline, instant)    -> executor
   5. keyword skills (calculator, user skills)
-  6. Gemini planner, only if the text looks actionable -> executor
+  6. agent loop (core/agent/loop.py): Gemini decides itself whether to chat or act, plans,
+     calls tools one step at a time, reads each result and adapts. Falls back to Ollama chat.
+     (With the agent disabled: Gemini one-shot planner for actionable text -> executor.)
   7. conversation: Gemini stream -> Ollama stream -> apology
 After every turn: session history, long-term memory, routine log.
 """
@@ -22,6 +24,7 @@ import time
 from typing import Iterator
 
 from core.agent.executor import Executor, Outcome, classify_confirmation
+from core.agent.loop import AgentLoop, AgentResult
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
 from core.session import PendingConfirmation, Session
 from core.text import detect_language, language_instruction, limit_sentences, parse_ordinal, split_sentences
@@ -40,6 +43,15 @@ _EXPAND = re.compile(r"\b(tell me more|more about|expand|details?|elaborate|expl
 _UI_MODE = re.compile(r"\b(dark|minimal|normal|full|compact|focus) (mode|hud|view)\b|\b(hide|show) (the )?hud\b", re.I)
 _CODING = re.compile(r"\b(coding|focus|do not disturb|dnd) mode\b|\bi'?m (going to )?cod(e|ing)\b", re.I)
 _DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell me more|long answer|vistar se|detail mein)\b", re.I)
+
+
+# Tools whose arguments need understanding, not regex slicing ("write a poem" ≠ type "a poem")
+_NEEDS_THINKING = {"type_text", "new_document", "email_draft", "draft_message", "web_search"}
+_COMPOUND = re.compile(r"\b(and|then|after that|also|aur|phir|fir|uske baad)\b", re.I)
+
+
+def _is_simple_command(steps: list[dict], low: str) -> bool:
+    return len(steps) == 1 and steps[0]["tool"] not in _NEEDS_THINKING and not _COMPOUND.search(low)
 
 
 class Connectivity:
@@ -67,7 +79,7 @@ class Connectivity:
 
 class Router:
     def __init__(self, registry, gemini, ollama=None, memory=None, skills=None, event_bus=None,
-                 user_name: str = "Mayank") -> None:
+                 user_name: str = "Mayank", agent_cfg=None) -> None:
         self.registry = registry
         self.gemini = gemini
         self.ollama = ollama
@@ -78,7 +90,18 @@ class Router:
         self.net = Connectivity()
         self.gemini_planner = GeminiPlanner(registry, gemini) if gemini is not None and gemini.available else None
         self.executor = Executor(registry, planner=self.gemini_planner, event_cb=self._emit)
+        self.agent: AgentLoop | None = None
+        if (gemini is not None and gemini.available and callable(getattr(gemini, "stream_turn", None))
+                and (agent_cfg is None or agent_cfg.enabled)):
+            kw = {} if agent_cfg is None else {"max_steps": agent_cfg.max_steps, "max_seconds": agent_cfg.max_seconds,
+                                               "thinking_budget": agent_cfg.thinking_budget}
+            self.agent = AgentLoop(registry, gemini, event_cb=self._emit, **kw)
         self.last_route = ""
+
+    def cancel(self) -> None:
+        """Stop a running agent task at the next step (HUD STOP button)."""
+        if self.agent is not None:
+            self.agent.cancel()
 
     # ── helpers ───────────────────────────────
 
@@ -128,7 +151,7 @@ class Router:
         def work():
             try:
                 self.memory.save_turn(text, reply)
-                if self.last_route in ("local_plan", "gemini_plan", "ui"):
+                if self.last_route in ("local_plan", "gemini_plan", "agent_task", "ui"):
                     self.memory.log_command(text)
             except Exception as e:
                 log.debug("memory save failed: %s", e)
@@ -143,6 +166,11 @@ class Router:
             session.pending = None
             if not pending.expired:
                 answer = classify_confirmation(low)
+                if pending.agent_state is not None and self.agent is not None and answer in ("yes", "no"):
+                    self.last_route = "agent"
+                    yield from self._drive_agent(self.agent.resume(pending.agent_state, approved=answer == "yes"),
+                                                 session, pending.lang)
+                    return
                 if answer == "yes":
                     self.last_route = "confirm"
                     yield from self._speak_outcome(self.executor.run(pending.steps, goal="", lang=pending.lang,
@@ -169,9 +197,10 @@ class Router:
             yield from ui
             return
 
-        # 4. local planner
+        # 4. local planner — instant path for simple commands. With the agent online, compound or
+        # open-ended requests ("open notepad and write a poem") go to the agent so it can think.
         steps = parse_local(text, lang)
-        if steps:
+        if steps and (self.agent is None or _is_simple_command(steps, low) or not self._gemini_ok()):
             self.last_route = "local_plan"
             log.info("Local plan: %s", steps)
             yield from self._run_plan(steps, text, session, lang)
@@ -186,7 +215,26 @@ class Router:
                 yield self.localize(hit[1], lang)
                 return
 
-        # 6. Gemini planner for actionable requests
+        # 6a. agent loop: the model decides whether to talk or act
+        if self.agent is not None and self._gemini_ok():
+            spoke: list[str] = []
+            try:
+                for s in self._drive_agent(self._start_agent(text, session, lang), session, lang):
+                    spoke.append(s)
+                    yield s
+                return
+            except GeminiUnavailable as e:
+                log.warning("Agent loop lost Gemini: %s", e)
+                if "getaddrinfo" in str(e) or "connect" in str(e).lower():
+                    self.net.mark_offline()
+                if spoke:
+                    yield self.localize("Sorry, I lost my connection to the cloud midway.", lang)
+                    return
+            self.last_route = "chat"
+            yield from self._chat(text, session, lang, use_gemini=False)
+            return
+
+        # 6b. Gemini one-shot planner for actionable requests (agent disabled)
         if self.gemini_planner is not None and looks_actionable(text) and self._gemini_ok():
             try:
                 steps, is_chat = self.gemini_planner.plan(text, lang=lang, context=self._context_hint(session))
@@ -202,6 +250,35 @@ class Router:
         # 7. conversation
         self.last_route = "chat"
         yield from self._chat(text, session, lang)
+
+    # ── agent ─────────────────────────────────
+
+    def _start_agent(self, text: str, session: Session, lang: str):
+        detail = bool(_DETAIL.search(text))
+        extra = (language_instruction(lang) + (" The user asked for detail: up to 6 sentences is fine." if detail else "")
+                 + "\n" + self._context_hint(session, with_history=False))
+        system = self.gemini._system(self._memory_context(text), extra)
+        return self.agent.run(text, lang=lang, history=session.get_history(), system=system,
+                              max_sentences=6 if detail else 2)
+
+    def _drive_agent(self, gen, session: Session, lang: str) -> Iterator[str]:
+        """Speak an agent run's sentences, then record its outcome (pause for a yes, routes)."""
+        result: AgentResult = yield from gen
+        self.last_route = "agent_task" if result.used_tools else "agent_chat"
+        self._emit("agent_result", {"status": result.status})
+        if result.status == "needs_confirmation":
+            session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
+                                                  agent_state=result.state)
+            self._emit("confirm_request", {"prompt": result.prompt})
+
+    def _memory_context(self, text: str) -> str:
+        if self.memory is None:
+            return ""
+        try:
+            return self.memory.get_context(text)
+        except Exception as e:
+            log.debug("memory context failed: %s", e)
+            return ""
 
     # ── plans ─────────────────────────────────
 
@@ -222,15 +299,18 @@ class Router:
         for s in split_sentences(speech) or [speech]:
             yield s
 
-    def _context_hint(self, session: Session) -> str:
+    def _context_hint(self, session: Session, with_history: bool = True) -> str:
         try:
             from skills.system_control import _foreground_title
             title = _foreground_title()
         except Exception:
             title = ""
-        hist = session.get_history()[-4:]
-        recent = " | ".join(f"{m['role']}: {m['content'][:80]}" for m in hist)
-        return f"Foreground window: {title or 'unknown'}. Recent conversation: {recent or 'none'}"
+        hint = f"Now: {time.strftime('%A %d %B %Y, %H:%M')}. Foreground window: {title or 'unknown'}."
+        if with_history:
+            hist = session.get_history()[-4:]
+            recent = " | ".join(f"{m['role']}: {m['content'][:80]}" for m in hist)
+            hint += f" Recent conversation: {recent or 'none'}"
+        return hint
 
     # ── UI ────────────────────────────────────
 
@@ -294,19 +374,14 @@ class Router:
 
     # ── conversation ──────────────────────────
 
-    def _chat(self, text: str, session: Session, lang: str) -> Iterator[str]:
+    def _chat(self, text: str, session: Session, lang: str, use_gemini: bool = True) -> Iterator[str]:
         history = session.get_history()
-        memory_context = ""
-        if self.memory is not None:
-            try:
-                memory_context = self.memory.get_context(text)
-            except Exception as e:
-                log.debug("memory context failed: %s", e)
+        memory_context = self._memory_context(text)
         detail = bool(_DETAIL.search(text))
         extra = language_instruction(lang) + (" The user asked for detail: up to 6 sentences is fine." if detail else "")
         max_sentences = 6 if detail else 2
 
-        if self._gemini_ok():
+        if use_gemini and self._gemini_ok():
             try:
                 n = 0
                 for s in self.gemini.stream_chat(text, history=history, memory_context=memory_context, extra_system=extra):

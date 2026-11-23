@@ -1374,6 +1374,35 @@ body::before {
 .transcript__confirm { font-size: 11px; color: var(--accent-yellow); border-left: 2px solid var(--accent-yellow); padding-left: 8px; }
 @keyframes blink { 50% { opacity: 0 } }
 
+/* Agent panel (plan + live steps) */
+.agent { margin: 8px 16px 0; padding: 8px 10px; border: 1px solid var(--border-glow); background: var(--bg-panel);
+  max-height: 30%; overflow-y: auto; font-size: 11px; }
+.agent.is-active { border-color: rgba(0,212,255,0.45); box-shadow: 0 0 14px rgba(0,212,255,0.12); }
+.agent__head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.agent__label { font-size: 9px; letter-spacing: 3px; color: var(--accent-cyan); }
+.agent__state { font-size: 9px; letter-spacing: 2px; color: var(--text-secondary); }
+.agent__state--active { color: var(--accent-cyan); animation: boot-flicker 1.6s infinite; }
+.agent__state--done { color: var(--accent-green); }
+.agent__state--cancelled, .agent__state--limit { color: var(--accent-red); }
+.agent__state--needs_confirmation { color: var(--accent-yellow); }
+.agent__stop { margin-left: auto; background: rgba(255,51,102,0.1); border: 1px solid var(--accent-red); color: var(--accent-red);
+  font-family: var(--font-mono); font-size: 9px; letter-spacing: 2px; padding: 2px 8px; cursor: pointer; }
+.agent__stop:hover { background: rgba(255,51,102,0.25); }
+.agent__goal { color: var(--text-secondary); font-style: italic; margin-bottom: 4px; }
+.agent__plan { color: var(--text-primary); border-left: 2px solid var(--accent-cyan); padding-left: 8px; margin-bottom: 6px; }
+.agent__steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.agent__step { display: grid; grid-template-columns: 14px auto 1fr; gap: 8px; align-items: baseline; }
+.agent__mark { text-align: center; }
+.agent__what { color: var(--text-primary); white-space: nowrap; }
+.agent__msg { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent__step--running .agent__mark { color: var(--accent-cyan); display: inline-block; animation: spin 1.2s linear infinite; }
+.agent__step--ok .agent__mark { color: var(--accent-green); }
+.agent__step--failed .agent__mark, .agent__step--failed .agent__msg { color: var(--accent-red); }
+.agent__step--confirm .agent__mark { color: var(--accent-yellow); }
+.agent__thought { margin-top: 6px; color: var(--accent-cyan); opacity: 0.8; }
+.agent--compact { max-height: 22%; }
+@keyframes spin { to { transform: rotate(360deg) } }
+
 /* Alerts (top-right) and toasts (bottom-right) */
 .alerts { position: fixed; top: 64px; right: 16px; z-index: 900; display: flex; flex-direction: column; gap: 8px; width: 340px; }
 .alert { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; font-size: 12px;

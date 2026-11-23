@@ -18,6 +18,15 @@ export interface WorldMonitorData { type: string; payload: Record<string, any> }
 export interface ProactiveAlert { id: number; type: string; message: string; severity: "info" | "warning" | "critical" }
 export interface Toast { id: number; message: string; kind: "error" | "info" }
 export interface TranscriptLine { id: number; role: "user" | "jarvis"; text: string; partial?: boolean }
+export interface AgentStep { index: number; tool: string; args: Record<string, any>; status: "running" | "ok" | "failed" | "confirm"; message: string }
+export interface AgentRun {
+  active: boolean;
+  goal: string;
+  plan: string;
+  thoughts: string[];
+  steps: AgentStep[];
+  outcome: string;               // "", done | cancelled | limit | needs_confirmation
+}
 
 export interface JarvisState {
   status: JarvisStatus;
@@ -39,6 +48,19 @@ export interface JarvisState {
   codingMode: boolean;
   confirmPrompt: string;
   agentStep: string;
+  agent: AgentRun;
+}
+
+const NO_AGENT: AgentRun = { active: false, goal: "", plan: "", thoughts: [], steps: [], outcome: "" };
+
+function upsertStep(steps: AgentStep[], d: Record<string, any>, patch: Partial<AgentStep>): AgentStep[] {
+  const i = steps.findIndex((s) => s.index === d.index);
+  if (i === -1) {
+    return [...steps, { index: d.index ?? steps.length, tool: d.tool || "", args: d.args || {}, status: "running", message: "", ...patch }];
+  }
+  const next = steps.slice();
+  next[i] = { ...next[i], ...patch };
+  return next;
 }
 
 const INITIAL: JarvisState = {
@@ -46,7 +68,7 @@ const INITIAL: JarvisState = {
   transcript: [], lastQuery: "", lastResponse: "",
   systemInfo: { cpu: 0, ram: 0, battery: -1 }, skillMatched: "",
   worldMonitor: { type: "idle", payload: {} }, dashboardOpen: false, expandedNewsIndex: null, expandedSummary: "",
-  alerts: [], toasts: [], uiMode: "normal", codingMode: false, confirmPrompt: "", agentStep: "",
+  alerts: [], toasts: [], uiMode: "normal", codingMode: false, confirmPrompt: "", agentStep: "", agent: NO_AGENT,
 };
 
 export const API = "http://127.0.0.1:8765";
@@ -57,6 +79,7 @@ export interface JarvisApi extends JarvisState {
   sendCommand: (text: string, speak?: boolean) => void;
   activate: () => void;
   stopSpeaking: () => void;
+  stopAgent: () => void;
   dismissAlert: (id: number) => void;
   dismissToast: (id: number) => void;
   closeDashboard: () => void;
@@ -155,8 +178,26 @@ export function useJarvis(): JarvisApi {
                      confirmPrompt: s.confirmPrompt && d.text !== s.confirmPrompt ? "" : s.confirmPrompt };
           case "confirm_request":
             return { ...s, confirmPrompt: d.prompt || "" };
-          case "agent_step":
-            return { ...s, agentStep: `${(d.index ?? 0) + 1}/${d.total ?? 1} · ${String(d.tool || "").replace(/_/g, " ")}` };
+          case "agent_start":
+            return { ...s, agent: { ...NO_AGENT, active: true, goal: d.goal || "" } };
+          case "agent_plan":
+            return { ...s, agent: { ...s.agent, plan: d.text || "" } };
+          case "agent_thought":
+            return { ...s, agent: { ...s.agent, thoughts: [...s.agent.thoughts.slice(-4), d.text || ""] } };
+          case "agent_step": {
+            if (d.total !== undefined) {  // one-shot executor (agent loop disabled)
+              return { ...s, agentStep: `${(d.index ?? 0) + 1}/${d.total} · ${String(d.tool || "").replace(/_/g, " ")}` };
+            }
+            const status = d.status === "confirm" ? "confirm" : "running";
+            return { ...s, agent: { ...s.agent, active: true, steps: upsertStep(s.agent.steps, d, { status, tool: d.tool, args: d.args || {} }) } };
+          }
+          case "agent_step_done":
+            return { ...s, agent: { ...s.agent, steps: upsertStep(s.agent.steps, d, { status: d.ok ? "ok" : "failed", message: d.message || "" }) } };
+          case "agent_done":
+            return { ...s, agent: { ...s.agent, active: false, outcome: d.status || "done" } };
+          case "agent_result":
+            return d.status === "needs_confirmation"
+              ? { ...s, agent: { ...s.agent, active: false, outcome: "needs_confirmation" } } : s;
           case "skill_matched":
             return { ...s, skillMatched: d.skill || "" };
           case "system_info":
@@ -201,6 +242,7 @@ export function useJarvis(): JarvisApi {
     sendCommand: (text, speak = true) => { if (text.trim()) send({ type: "command", text: text.trim(), speak }); },
     activate: () => { send({ type: "activate" }); },
     stopSpeaking: () => { send({ type: "stop" }); },
+    stopAgent: () => { send({ type: "stop" }); },
     dismissAlert: (id) => setState((s) => ({ ...s, alerts: s.alerts.filter((a) => a.id !== id) })),
     dismissToast: (id) => setState((s) => ({ ...s, toasts: s.toasts.filter((t) => t.id !== id) })),
     closeDashboard: () => { setState((s) => ({ ...s, dashboardOpen: false })); send({ type: "command", text: "close dashboard", speak: false }); },

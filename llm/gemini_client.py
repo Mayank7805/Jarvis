@@ -206,6 +206,79 @@ class GeminiClient:
                 errors.append(f"{model}: {str(e)[:120]}")
         raise GeminiUnavailable("; ".join(errors) or "no Gemini models available")
 
+    def stream_turn(self, contents: list, system: str, tools: list, thinking_budget: int | None = None,
+                    prefer: str | None = None) -> Iterator[tuple]:
+        """One agent turn with native function calling, streamed.
+
+        Yields ("text", sentence) as speakable sentences arrive, ("call", FunctionCall) for each
+        tool call, and finally ("done", Content) — the model's full turn to append to `contents`
+        (it carries any thought signatures the API needs back). Falls through the model chain
+        only if a model fails before producing anything.
+
+        `prefer` pins a multi-turn task to the model that started it: models disagree about
+        tool-call history (some require thought signatures others never produce), so switching
+        mid-task gets a 400. The model used is left in `last_model_used`."""
+        from google.genai import types
+        client = self._get_client()
+        extra: dict = {"tools": tools,
+                       "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True)}
+        errors = []
+        order = self._candidates(self.models)
+        if prefer and prefer in self.models and prefer not in self._dead:
+            order = [prefer] + [m for m in order if m != prefer]
+        for model in order:
+            if thinking_budget is not None and "2.5" in model:
+                extra["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+            else:
+                extra.pop("thinking_config", None)
+            yielded = False
+            parts: list = []
+            t0 = time.monotonic()
+            try:
+                stream = client.models.generate_content_stream(
+                    model=model, contents=contents, config=self._gen_config(model, system, **extra))
+                splitter = SentenceSplitter()
+                for chunk in stream:
+                    cand = (chunk.candidates or [None])[0]
+                    content = getattr(cand, "content", None)
+                    for part in (getattr(content, "parts", None) or []):
+                        if not (part.text or part.function_call or part.thought_signature):
+                            continue
+                        parts.append(part)
+                        if not yielded:
+                            self._record_latency(model, time.monotonic() - t0)
+                        if part.function_call:
+                            for s in splitter.flush():
+                                yielded = True
+                                yield ("text", s)
+                            yielded = True
+                            yield ("call", part.function_call)
+                        elif part.text and not part.thought:
+                            for s in splitter.feed(part.text):
+                                yielded = True
+                                yield ("text", s)
+                for s in splitter.flush():
+                    yielded = True
+                    yield ("text", s)
+                self.last_model_used = model
+                if not parts:
+                    errors.append(f"{model}: empty turn")
+                    continue
+                yield ("done", types.Content(role="model", parts=parts))
+                return
+            except GeneratorExit:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if yielded:
+                    raise GeminiUnavailable(f"{model} broke mid-turn: {str(e)[:120]}") from e
+                if "thought_signature" in str(e):
+                    # history from another model, not this model's fault: no cooldown
+                    log.info("Gemini model %s can't continue another model's tool history", model)
+                else:
+                    self._note_failure(model, e)
+                errors.append(f"{model}: {str(e)[:120]}")
+        raise GeminiUnavailable("; ".join(errors) or "no Gemini models available")
+
     def generate_json(self, prompt: str, system: str | None = None, schema: dict | None = None):
         """Ask for a JSON response and parse it. Raises ValueError if unparsable."""
         extra = {"response_mime_type": "application/json"}
