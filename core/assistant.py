@@ -95,7 +95,9 @@ class Assistant:
             self.stt = STT(model_size=c.stt.model, device=c.stt.device, compute_type=c.stt.compute_type,
                            beam_size=c.stt.beam_size, no_speech_threshold=c.stt.no_speech_threshold,
                            language=c.stt.language, initial_prompt=c.stt.initial_prompt,
-                           cpu_threads=c.stt.cpu_threads)
+                           cpu_threads=c.stt.cpu_threads, engine=c.stt.engine,
+                           cloud_models=c.stt.cloud_models, cloud_timeout_s=c.stt.cloud_timeout_s,
+                           vocabulary=c.stt.vocabulary)
             self.detector = WakeWordDetector(model_name=c.wake_word.model_name, threshold=c.wake_word.threshold,
                                              chunk_size=c.wake_word.chunk_size, sample_rate=c.audio.sample_rate,
                                              clap_threshold=c.activation.clap_spike_threshold,
@@ -112,7 +114,7 @@ class Assistant:
 
     def warm_up(self) -> None:
         t = time.perf_counter()
-        for name, fn in (("stt", lambda: self.stt and self.stt.transcribe(np.zeros(16000, np.float32))),
+        for name, fn in (("stt", lambda: self.stt and self.stt.warm_up()),
                          ("tts", lambda: self.tts and self.tts.warm_up()),
                          ("gemini", self._probe_gemini_async)):
             try:

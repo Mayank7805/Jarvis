@@ -34,8 +34,16 @@ audio:
   no_speech_timeout: 6           # give up if you don't start talking within this many seconds
   echo_guard_ms: 500             # ignore the mic this long after Jarvis stops speaking
 
-# ── Speech-to-Text (faster-whisper) ─────────
+# ── Speech-to-Text ──────────────────────────
 stt:
+  # "cloud": Gemini transcribes each command (English + Hinglish, Hindi written in Roman script),
+  #          falling back to local Whisper below when offline / out of quota.
+  # "local": local Whisper only (offline, faster, less accurate).
+  engine: "cloud"
+  cloud_models: ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-2.5-flash"]   # fastest measured is used first
+  cloud_timeout_s: 10            # Gemini's minimum allowed deadline
+  vocabulary: "Jarvis, Mayank, Bitcoin, BTC, ETH, USDT, EUR/USD, GBP/USD, USD/JPY, XAU/USD, gold, forex, crypto, bullish, bearish, candle, timeframe, stop loss, take profit, Binance, MetaTrader, Intel Core i7, VS Code, Chrome, Spotify, YouTube, WhatsApp"
+  # Local Whisper (offline fallback, or the only engine when engine is "local")
   model: "tiny.en"               # fastest; transcribes Hindi speech as romanized Hinglish (tested).
                                  # multilingual "base" was 3x slower and wrote Hindi in Urdu script.
   device: "cpu"
@@ -97,6 +105,27 @@ proactive:
   break_reminder_minutes: 90
   briefing_after_hour: 5         # first launch after this hour each day gets the morning briefing
   routine_suggestions: true
+
+# ── Markets (forex + crypto predictions) ────
+market:
+  enabled: true
+  predictor_url: "http://127.0.0.1:8800"   # your prediction service; contract in docs/PREDICTOR_API.md
+  timeout_s: 15
+  default_timeframe: "1h"        # used when you don't say one
+  watch_interval_min: 15         # how often the watchlist is re-checked in the background
+  alert_confidence: 0.7          # alert when a signal is at least this confident (or when it flips)
+  watchlist_file: "data/watchlist.json"
+  # Orders ("buy bitcoin", "take this trade") always ask for a "yes" first. Keep this false until your
+  # service's /order endpoint is tested on a demo account. The stand-in service only paper-trades.
+  trading_enabled: false
+
+# ── Telegram (Jarvis on your phone) ─────────
+# Needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env; setup: python -m skills.telegram_bot --setup
+telegram:
+  enabled: true
+  allow_commands: true           # message the bot like you talk to Jarvis; confirmations are answered with "yes"
+  forward_alerts: ["market", "battery_critical"]   # proactive alerts also sent to your phone
+  daily_report_hour: 21          # market report every day after this hour (null to turn off)
 
 server:
   host: "127.0.0.1"              # local only; the API can control your PC

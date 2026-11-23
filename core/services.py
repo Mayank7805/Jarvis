@@ -18,6 +18,7 @@ class Services:
         self.ollama = None        # llm.ollama_client.OllamaClient
         self.memory = None        # core.memory.JarvisMemory (lazy)
         self.tts = None           # core.tts.TTS
+        self.telegram = None      # skills.telegram_bot.TelegramBot (None = not configured)
         self.state: dict[str, Any] = {"coding_mode": False, "ui_mode": "normal"}
 
     def get_gemini(self):

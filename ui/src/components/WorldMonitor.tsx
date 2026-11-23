@@ -10,6 +10,7 @@
 import React, { useEffect, useRef, useState, useMemo, useCallback, Component } from "react";
 import { motion } from "framer-motion";
 import { API } from "../hooks/useJarvis";
+import { MarketPanel } from "./MarketPanel";
 import type { WorldMonitorData, SystemInfo, JarvisStatus } from "../hooks/useJarvis";
 // Leaflet CSS is loaded via <link> tag in index.html
 
@@ -50,6 +51,7 @@ interface WorldMonitorProps {
   data: WorldMonitorData;
   systemInfo: SystemInfo;
   status: JarvisStatus;
+  marketKey?: unknown;   // changes after each turn / alert so the market panel refreshes
 }
 
 interface GeoMarker {
@@ -268,7 +270,7 @@ function MetricBar({ label, value, unit = "%" }: { label: string; value: number;
 //  MAIN COMPONENT
 // ══════════════════════════════════════════════════
 
-export function WorldMonitor({ data, systemInfo, status }: WorldMonitorProps) {
+export function WorldMonitor({ data, systemInfo, status, marketKey }: WorldMonitorProps) {
   const { type, payload } = data;
   const [dynamicMarkers, setDynamicMarkers] = useState<GeoMarker[]>([]);
   const [headlines, setHeadlines] = useState<NewsHeadline[]>([]);
@@ -406,6 +408,9 @@ export function WorldMonitor({ data, systemInfo, status }: WorldMonitorProps) {
             )}
           </div>
         </div>
+
+        {/* Middle: market watchlist signals */}
+        <MarketPanel refreshKey={marketKey} />
 
         {/* Right: System Metrics */}
         <div className="wm2-stats">

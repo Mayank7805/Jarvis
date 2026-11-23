@@ -53,6 +53,21 @@ def _ensure_desktop_shortcut() -> None:
         log.debug("shortcut creation skipped: %s", e)
 
 
+def _start_telegram(cfg, assistant) -> None:
+    """Phone alerts + remote commands, when TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are set."""
+    if not cfg.telegram.enabled:
+        return
+    from core.services import services
+    from skills.telegram_bot import TelegramBot
+    bot = TelegramBot.from_env()
+    if bot is None:
+        log.info("Telegram not configured (python -m skills.telegram_bot --setup)")
+        return
+    services.telegram = bot
+    if cfg.telegram.allow_commands:
+        bot.start(lambda text: assistant.process_text(text, speak=False))
+
+
 def _text_console(assistant) -> None:
     print("Text mode. Type a command (Ctrl+C to quit).")
     while True:
@@ -104,6 +119,8 @@ def main() -> int:
     log.info("Startup complete in %.1fs", time.perf_counter() - t0)
     event_bus.broadcast("boot", {"stage": "ready", "voice": assistant.voice_enabled})
     _ensure_desktop_shortcut()
+
+    _start_telegram(cfg, assistant)
 
     if cfg.proactive.enabled and not text_mode:
         ProactiveMonitor(cfg.proactive, assistant.tts, event_bus, cfg.user.name, cfg.user.city,

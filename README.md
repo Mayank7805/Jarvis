@@ -22,7 +22,7 @@ flowchart LR
     subgraph Voice["Voice loop (core/assistant.py)"]
         MIC[Mic] --> WW[Wake word + clap<br/>openWakeWord]
         WW --> REC[Record until silence<br/>auto-calibrated]
-        REC --> STT[faster-whisper<br/>tiny.en int8]
+        REC --> STT[Gemini transcription<br/>local Whisper fallback]
     end
     STT --> R
     HUD[Electron HUD<br/>typed commands] -- WebSocket / REST --> API[FastAPI server<br/>/health /command /ws]
@@ -58,6 +58,10 @@ flowchart LR
 | `core/memory.py`, `core/embeddings.py` | ChromaDB long-term memory, routine learning, fast ONNX MiniLM embeddings |
 | `core/proactive_monitor.py`, `core/briefing.py` | Battery/RAM/CPU alerts, break reminders, once-a-day briefing, routine suggestions |
 | `skills/` | Tool implementations (apps, system, screenshot/vision, music, email, calendar, file search, dev tools, notes, timer) plus simple keyword skills such as the calculator |
+| `core/stt.py` | Speech-to-text: Gemini transcribes English and Hinglish (Hindi in Roman script); local Whisper `tiny.en` takes over offline or out of quota |
+| `skills/market.py` | Forex/crypto predictions from your prediction service ([contract](docs/PREDICTOR_API.md)), the watchlist and background signal alerts |
+| `skills/telegram_bot.py` | Telegram: phone alerts, daily report, and commands from your chat only (confirmations answered with "yes") |
+| `predictor_stub/server.py` | Stand-in prediction service (indicator vote, live Binance/Yahoo data) until the real algorithm replaces it |
 | `server/app.py` | FastAPI: `/health`, `/command`, `/world-data`, `/news-summary`, `/ws` |
 | `ui/` | Electron + React HUD: orb, live transcript, alerts, World Monitor, full-screen World Dashboard |
 
@@ -86,7 +90,15 @@ cd ui && npm install && cd ..
    - Save the client JSON as `data/google/credentials.json`.
    - Run `venv\Scripts\python -m skills.google_calendar --auth` and approve in the browser.
 5. **Contacts for email (optional):** create `data/contacts.json`, e.g. `{"rahul": "rahul@example.com"}`.
-6. **Your folders for file search:** set `skills.file_search_folders` in `config/jarvis.yaml`.
+6. **Telegram (optional):** create a bot with [@BotFather](https://t.me/BotFather) and put the token in
+   `.env` as `TELEGRAM_BOT_TOKEN`. Message your bot once, then run
+   `venv\Scripts\python -m skills.telegram_bot --setup` and copy the printed `TELEGRAM_CHAT_ID` into `.env`.
+   Jarvis then sends market alerts and a daily report (21:00) to your phone, and you can message it
+   commands. It only obeys your own chat ID.
+7. **Markets:** run your prediction service (or the stand-in `python -m predictor_stub.server`);
+   see [docs/PREDICTOR_API.md](docs/PREDICTOR_API.md). Orders stay off until you set
+   `market.trading_enabled: true`, and every order asks for a "yes".
+8. **Your folders for file search:** set `skills.file_search_folders` in `config/jarvis.yaml`.
    OneDrive files that are cloud-only are skipped, so indexing never triggers downloads.
 
 **Run:** double-click **`launch_jarvis.bat`**. It starts the supervised backend, waits for
@@ -95,6 +107,7 @@ cd ui && npm install && cd ..
 Other ways to run:
 
 ```bat
+venv\Scripts\python -m predictor_stub.server  &REM stand-in prediction service on :8800 (until yours is ready)
 venv\Scripts\python main.py --text       &REM no microphone: type commands in the console
 venv\Scripts\python -m pytest            &REM run the test suite
 cd ui && npm run dev                     &REM HUD with DevTools
@@ -121,6 +134,9 @@ backend with a message naming the exact key.
 | "Shutdown the computer", then "no" | Confirmation required, then cancelled |
 | "Coding mode on" | Minimal HUD; non-critical alerts become silent banners |
 | "Git status" / "open jarvis project in VS Code" | Developer tools |
+| "Bitcoin ka 4 hour prediction batao" | Asks the prediction service; speaks the signal, confidence, price and reason |
+| "Watch gold on the daily chart" | Added to the watchlist and shown in the HUD's Market Signals panel; Jarvis alerts you (and your phone) when the signal flips or turns strong |
+| "Take this trade", then "yes" | Order in the direction of the last prediction with its stop loss and target (needs `market.trading_enabled`) |
 | "Goodbye" | Low beep; back to waiting for the wake word |
 
 More commands: "check my emails", "draft an email to rahul about tomorrow's meeting" (then "send it"),
@@ -134,9 +150,9 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
 - **Replies:** at most 2 spoken sentences unless you ask for detail ("explain … in detail"). Plain
   speech, no markdown. Same language as you: English, Hindi or Hinglish.
 - **Latency:** each turn's stage timings go to `data/logs/timings.log`. Measured on the target laptop:
-  STT about 0.35 s, first spoken audio about 1.1 s after the first sentence is ready, and Gemini's
-  first sentence 0.7–1.2 s when the service isn't overloaded. Under good conditions that's
-  2.4–2.9 s from the end of your speech to Jarvis's first word.
+  STT about 1.7–2.3 s with cloud transcription (0.35 s with `stt.engine: local`, which is less accurate), first spoken audio about 1.1 s after the first sentence is ready, and Gemini's
+  first sentence 0.7–1.2 s when the service isn't overloaded. With local STT that's 2.4–2.9 s from
+  the end of your speech to Jarvis's first word; cloud STT adds about 1.5 s.
 - **Conversation:** after the wake word you can keep talking without repeating it. About 12 s of
   silence or "goodbye" ends it. History lasts across turns (15 min idle reset; "reset" clears it).
 - **Never interrupts:** proactive alerts wait until you're not talking and Jarvis isn't speaking.

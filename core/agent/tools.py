@@ -242,6 +242,34 @@ def build_registry() -> ToolRegistry:
     add(Tool("remember_fact", "Remember a personal fact for later.", _s(fact=STR), remember_fact))
     add(Tool("recall_fact", "Recall a fact the user asked me to remember.", _s(query=STR), recall_fact))
 
+    # Markets: predictions come from the user's external prediction service (docs/PREDICTOR_API.md)
+    from skills import market
+    sym = {"type": "string", "minLength": 1,
+           "description": "Asset as spoken or as a ticker: 'bitcoin', 'BTC', 'EUR/USD', 'gold', 'ETHUSDT'"}
+    tf = {"type": "string", "description": "Chart timeframe, e.g. '15m', '1h', '4h', '1d'. Omit for the default."}
+    add(Tool("market_predict", "Bullish/bearish prediction with confidence for a forex pair, crypto or metal "
+             "('BTC ka 4 hour prediction', 'is EUR/USD bullish', 'gold ka trend kya hai'). Also gives the price.",
+             _s(symbol=sym, **{"timeframe?": tf}), market.predict))
+    add(Tool("market_watch_add", "Add an asset to the market watchlist; Jarvis re-checks it in the background and "
+             "alerts on a signal flip or a strong signal.", _s(symbol=sym, **{"timeframe?": tf}), market.watch_add))
+    add(Tool("market_watch_remove", "Remove an asset from the market watchlist.", _s(symbol=sym), market.watch_remove))
+    add(Tool("market_watchlist", "List the assets on the market watchlist.", _s(), market.watch_show))
+    add(Tool("market_report", "Fresh predictions for every asset on the watchlist (market report / summary).",
+             _s(), market.market_report))
+    # Orders always need a "yes". When trading is off the call runs straight away and just says so,
+    # rather than asking for a confirmation that can't lead anywhere.
+    trade_safety = lambda _args: Safety.CONFIRM if market.trading_enabled() else Safety.SAFE  # noqa: E731
+    price = {"type": "number", "exclusiveMinimum": 0}
+    add(Tool("market_order", "Place a buy or sell order through the user's trading service.",
+             _s(symbol=sym, side={"type": "string", "enum": ["buy", "sell"]},
+                **{"size?": price, "stop_loss?": price, "take_profit?": price}),
+             market.place_order, safety=Safety.CONFIRM, safety_fn=trade_safety, confirm_text=market.describe_order))
+    add(Tool("market_positions", "Open trading positions and their profit/loss.", _s(), market.positions))
+    add(Tool("market_close", "Close the open position on an asset.", _s(symbol=sym), market.close_position,
+             safety=Safety.CONFIRM, safety_fn=trade_safety,
+             confirm_text=lambda a: f"Close your {market._say_symbol(market.normalize_symbol(a['symbol']))} position? "
+                                    "Say yes to confirm."))
+
     # Deliberately blocked — present so attempts are refused and logged.
     add(Tool("run_shell", "Run an arbitrary shell command.", _s(command=STR), None, safety=Safety.BLOCKED))
     add(Tool("run_python", "Execute generated Python code.", _s(code=STR), None, safety=Safety.BLOCKED))

@@ -97,7 +97,8 @@ export function App() {
           <>
             <div className="hud-divider" />
             <div className="right-panel">
-              <WorldMonitor data={j.worldMonitor} systemInfo={j.systemInfo} status={j.status} />
+              <WorldMonitor data={j.worldMonitor} systemInfo={j.systemInfo} status={j.status}
+                marketKey={`${j.transcript.length}-${j.alerts.length}`} />
             </div>
           </>
         )}

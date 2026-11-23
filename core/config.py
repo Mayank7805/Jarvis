@@ -71,6 +71,12 @@ class STTCfg(_Section):
     language: str | None = None
     initial_prompt: str | None = None
     cpu_threads: int = Field(8, ge=1, le=32)   # 8 threads ~0.5 s vs ~0.8 s with 4 on an i7-1360P
+    # "cloud" = Gemini transcription with local Whisper fallback; "local" = Whisper only
+    engine: Literal["cloud", "local"] = "cloud"
+    cloud_models: list[str] = ["gemini-flash-lite-latest", "gemini-2.5-flash"]
+    cloud_timeout_s: float = Field(10, ge=10, le=30)   # Gemini rejects deadlines under 10 s
+    # Names and terms the cloud transcriber should expect (spelling hints)
+    vocabulary: str | None = None
 
 
 class TTSCfg(_Section):
@@ -128,6 +134,30 @@ class ProactiveCfg(_Section):
     routine_suggestions: bool = True
 
 
+class MarketCfg(_Section):
+    enabled: bool = True
+    # Your prediction service (see docs/PREDICTOR_API.md). The stand-in is predictor_stub/server.py.
+    predictor_url: str = "http://127.0.0.1:8800"
+    timeout_s: float = Field(15, gt=1, le=120)
+    default_timeframe: str = "1h"
+    # Background watchlist check (spoken + HUD alert on a signal flip or a strong signal)
+    watch_interval_min: int = Field(15, ge=1, le=1440)
+    alert_confidence: float = Field(0.7, ge=0, le=1)
+    watchlist_file: str = "data/watchlist.json"
+    # Orders go to the service's /order endpoint and ALWAYS need a spoken/typed "yes".
+    # Off by default: turn on only once your service's order endpoint is tested (start on a demo account).
+    trading_enabled: bool = False
+
+
+class TelegramCfg(_Section):
+    # Active only when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set in .env
+    enabled: bool = True
+    allow_commands: bool = True          # obey commands from your chat (confirmations still apply)
+    # Proactive alert kinds also pushed to the phone
+    forward_alerts: list[str] = ["market", "battery_critical"]
+    daily_report_hour: int | None = Field(21, ge=0, le=23)   # null = no daily report
+
+
 class ServerCfg(_Section):
     host: str = "127.0.0.1"
     port: int = Field(8765, ge=1024, le=65535)
@@ -145,6 +175,8 @@ class JarvisConfig(_Section):
     llm: LLMCfg = LLMCfg()
     skills: SkillsCfg = SkillsCfg()
     proactive: ProactiveCfg = ProactiveCfg()
+    market: MarketCfg = MarketCfg()
+    telegram: TelegramCfg = TelegramCfg()
     server: ServerCfg = ServerCfg()
 
     @property

@@ -284,7 +284,64 @@ def _misc(c: str, lang: str) -> Step | None:
     return None
 
 
-_CLAUSE_PARSERS = (_misc, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
+_MKT_SHOW = re.compile(r"\b(watch ?list)\b")
+_MKT_REPORT = re.compile(r"\b(market|trading|crypto|forex) (report|summary|update|status)\b|\bmarket (kaisa|ka haal)\b")
+_MKT_REMOVE = re.compile(r"\b(remove|delete|stop (watching|tracking|monitoring)|unwatch|hatao|hata do|nikalo)\b")
+_MKT_ADD = re.compile(r"\b(watch|track|monitor|keep an eye|nazar rakho|nazar rakhna|alert me|add)\b")
+_MKT_PREDICT = re.compile(r"\b(predict(ion)?s?|signal|bullish|bearish|trend|outlook|forecast|analy[sz]e|analysis|chart|"
+                          r"price|rate|buy or sell|long or short|direction|kya lag raha|kaisa (lag raha|hai)|kidhar)\b")
+
+
+_MKT_POSITIONS = re.compile(r"\b(open|my|trading|current|running)\s+(positions?|trades?)\b|\bpositions?\s+(dikhao|batao)\b"
+                            r"|\b(p ?& ?l|pnl)\b")
+_MKT_TAKE = re.compile(r"\b(take|place|execute|enter)\s+(this|the|that|it|ye|yeh)\s+trade\b"
+                       r"|\btrade\s+(le lo|lelo|lagao|laga do|kar do|karo)\b")
+_MKT_QUESTION = re.compile(r"\b(buy or sell|long or short|should i|is it (a )?good|good time|kya .*(lena|lu|loon|kharid))")
+_MKT_BUY = re.compile(r"\b(buy|long|kharido|khareedo|khareed lo|le lo)\b")
+_MKT_SELL = re.compile(r"\b(sell|short|becho|bech do)\b")
+_MKT_CLOSE = re.compile(r"\b(close|exit|square off|band karo|kaat do)\b")
+_MKT_SIZE = re.compile(r"\b(?:size|qty|quantity)\s*(\d+(?:\.\d+)?)|\b(\d+(?:\.\d+)?)\s*(?:lots?|units?)\b"
+                       r"|\b(?:buy|sell|long|short)\s+(\d*\.\d+|\d+)\s+[a-z]")
+
+
+def _market(c: str) -> Step | None:
+    """Forex/crypto commands -> market tools. Live prices/signals must never come from the chat model."""
+    from skills.market import find_asset, find_timeframe, take_last_trade
+    asset = find_asset(c)
+    if _MKT_SHOW.search(c) and not asset and re.search(r"\b(show|what|which|list|read|kya|batao|dikhao|my)\b", c):
+        return {"tool": "market_watchlist", "args": {}}
+    if _MKT_REPORT.search(c) and not asset:
+        return {"tool": "market_report", "args": {}}
+    if _MKT_POSITIONS.search(c) and not _MKT_CLOSE.search(c):
+        return {"tool": "market_positions", "args": {}}
+    if _MKT_TAKE.search(c):
+        args = take_last_trade()
+        return {"tool": "market_order", "args": args} if args else None
+    if not asset:
+        return None
+    args = {"symbol": asset}
+    tf = find_timeframe(c)
+    if _MKT_REMOVE.search(c) and (_MKT_SHOW.search(c) or re.search(r"\b(watching|tracking|monitoring)\b", c)):
+        return {"tool": "market_watch_remove", "args": args}
+    if _MKT_CLOSE.search(c) and not _MKT_SHOW.search(c):
+        return {"tool": "market_close", "args": args}
+    side = "buy" if _MKT_BUY.search(c) else "sell" if _MKT_SELL.search(c) else None
+    if side and not _MKT_QUESTION.search(c) and not _MKT_PREDICT.search(c):
+        order = {"symbol": asset, "side": side}
+        m = _MKT_SIZE.search(c)
+        if m:
+            order["size"] = float(next(g for g in m.groups() if g))
+        return {"tool": "market_order", "args": order}
+    if tf:
+        args["timeframe"] = tf
+    if _MKT_ADD.search(c) and (_MKT_SHOW.search(c) or not re.search(r"\badd\b", c)):
+        return {"tool": "market_watch_add", "args": args}
+    if _MKT_PREDICT.search(c) or _MKT_QUESTION.search(c):   # "should I buy BTC?" is a question, not an order
+        return {"tool": "market_predict", "args": args}
+    return None
+
+
+_CLAUSE_PARSERS = (_misc, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
                    _music, _files, _keys, _search)
 
 
@@ -302,6 +359,9 @@ def parse_clause(clause: str, lang: str = "en") -> Step | None:
 
 _CONTINUATION_TOOLS = {"type_text", "add_note", "draft_message", "email_draft", "email_send", "web_search", "remember_fact",
                        "read_screen"}
+# If a fragment can't be parsed on its own, a whole-sentence match on these is trusted
+# ("Bitcoin ka 4h prediction batao, bullish hai ya bearish?").
+_WHOLE_WINS = {"play_music", "find_files", "market_predict", "market_watch_add", "market_order"}
 
 
 def parse_local(text: str, lang: str = "en") -> list[Step] | None:
@@ -325,7 +385,7 @@ def parse_local(text: str, lang: str = "en") -> list[Step] | None:
                 steps[-1]["args"][key] += (sep if sep.strip() in (",", ";") else " " + sep.strip() + " ") + clause.strip()
                 steps[-1]["args"][key] = re.sub(r"\s+", " ", steps[-1]["args"][key]).replace(" ,", ",")
                 continue
-            return [whole] if whole and whole["tool"] in _CONTINUATION_TOOLS | {"play_music", "find_files"} else None
+            return [whole] if whole and whole["tool"] in _CONTINUATION_TOOLS | _WHOLE_WINS else None
         steps.append(step)
     # "press enter" right after typing -> fold into the type step
     merged: list[Step] = []
@@ -351,7 +411,8 @@ def parse_local(text: str, lang: str = "en") -> list[Step] | None:
 _ACTION_HINT = re.compile(
     r"\b(open|launch|start|close|type|write|press|click|search|play|pause|stop|set|turn|increase|decrease|mute|"
     r"send|draft|email|mail|message|schedule|add|create|delete|remove|save|copy|paste|screenshot|lock|shutdown|"
-    r"restart|remind|timer|find|pull up|show me|kholo|chalao|bajao|likho|bhejo|band|lagao|dikhao|bhejna|karo)\b", re.I)
+    r"restart|remind|timer|find|pull up|show me|kholo|chalao|bajao|likho|bhejo|band|lagao|dikhao|bhejna|karo|"
+    r"predict|prediction|bullish|bearish|watchlist|watch|track|monitor|signal|forex|crypto)\b", re.I)
 
 
 def looks_actionable(text: str) -> bool:
@@ -367,6 +428,8 @@ Rules:
 - To type into an editor you just opened (notepad, word, vs code), put new_document between open_app and type_text.
 - Never invent tools or arguments. Never use run_shell or run_python.
 - For questions about what is on screen, use read_screen with the user's question.
+- Any question about the direction, signal, trend or price of a currency pair, crypto coin or metal uses
+  market_predict (one step per asset). Never answer market questions from your own knowledge.
 - If a needed value is missing (e.g. email address), still plan the step with what the user said."""
 
 

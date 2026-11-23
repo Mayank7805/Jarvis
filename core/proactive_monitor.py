@@ -54,6 +54,9 @@ class ProactiveMonitor:
         self._cpu_streak = 0
         self._active_since = time.time()
         self._last_input_check = time.time()
+        self._market_last = 0.0
+        self._market_busy = False
+        self._report_busy = False
 
     # ── lifecycle ─────────────────────────────
 
@@ -87,8 +90,37 @@ class ProactiveMonitor:
         self.check_cpu()
         self.check_break()
         self.check_routine(now)
+        self.check_market()
+        self.check_daily_report(now)
         if 1 <= now.hour < 4:
             self.queue("late_night", f"It's {now:%I:%M %p}, {self.name}. Don't forget to sleep.")
+
+    def check_market(self) -> None:
+        """Re-check the market watchlist every market.watch_interval_min, off the monitor thread
+        so a slow prediction service never delays battery/RAM alerts."""
+        from core.config import get_config
+        mcfg = get_config().market
+        if not mcfg.enabled or self._market_busy:
+            return
+        if time.time() - self._market_last < mcfg.watch_interval_min * 60:
+            return
+        self._market_last = time.time()
+        self._market_busy = True
+
+        def run() -> None:
+            try:
+                from skills import market
+                client, wl, _ = market._get()
+                if not wl.items():
+                    return
+                msgs = market.check_watchlist(client, wl, mcfg.alert_confidence)
+                if msgs:  # one combined alert: the queue keeps only the latest alert per kind
+                    self.queue("market", " ".join(msgs), "warning", ttl=1800, force=True)
+            except Exception:
+                log.exception("Market watch failed")
+            finally:
+                self._market_busy = False
+        threading.Thread(target=run, name="market-watch", daemon=True).start()
 
     def check_briefing(self, now: datetime) -> None:
         from core import briefing
@@ -161,12 +193,42 @@ class ProactiveMonitor:
         log.info("Alert [%s/%s]: %s", kind, severity, message)
         self.bus.broadcast("proactive_alert", {"type": kind, "message": message, "severity": severity})
         from core.services import services
+        self._to_phone(kind, message)
         if services.state.get("coding_mode") and severity != "critical" and kind != "briefing":
             return True  # banner only
         with self._qlock:
             self._queue = [a for a in self._queue if a.kind != kind]
             self._queue.append(Alert(kind, message, severity, now, ttl))
         return True
+
+    @staticmethod
+    def _to_phone(kind: str, message: str) -> None:
+        from core.config import get_config
+        from core.services import services
+        bot = services.telegram
+        if bot is not None and kind in get_config().telegram.forward_alerts:
+            threading.Thread(target=bot.send, args=(message,), name="telegram-send", daemon=True).start()
+
+    def check_daily_report(self, now: datetime) -> None:
+        from core.config import get_config
+        from core.services import services
+        hour = get_config().telegram.daily_report_hour
+        if services.telegram is None or hour is None or self._report_busy:
+            return
+        from skills import telegram_bot
+        if not telegram_bot.daily_report_due(hour, now):
+            return
+        telegram_bot.mark_daily_report(now.date())
+        self._report_busy = True
+
+        def run() -> None:
+            try:
+                services.telegram.send(telegram_bot.build_daily_report())
+            except Exception:
+                log.exception("Daily report failed")
+            finally:
+                self._report_busy = False
+        threading.Thread(target=run, name="daily-report", daemon=True).start()
 
     def flush(self) -> None:
         with self._qlock:

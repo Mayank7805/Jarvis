@@ -161,6 +161,20 @@ def world_data() -> dict:
     return get_world_data()
 
 
+@app.get("/market")
+def market_state() -> dict:
+    """Watchlist with the last signal seen for each item (from background checks / reports).
+    Cheap: reads the watchlist file only, never calls the prediction service."""
+    from core.config import get_config
+    from skills import market
+    _, wl, cfg = market._get()
+    items = [{"symbol": i["symbol"], "name": market._say_symbol(i["symbol"]), "timeframe": i["timeframe"],
+              "signal": i.get("last_signal"), "confidence": i.get("last_confidence"),
+              "checked": i.get("last_checked")} for i in wl.items()]
+    return {"items": items, "trading_enabled": cfg.trading_enabled,
+            "watch_interval_min": cfg.watch_interval_min, "enabled": get_config().market.enabled}
+
+
 @app.get("/news-summary")
 def news_summary(index: int = 0, lang: str = "en") -> dict:
     from skills.world_briefing import summarize_article
