@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -159,6 +160,33 @@ def recall_fact(query: str) -> ToolResult:
     return ToolResult(bool(hit), f"You told me {hit}." if hit else "I don't have anything saved about that.")
 
 
+def top_processes(sort: str = "memory", count: int = 5) -> ToolResult:
+    """Group processes by name (Chrome has dozens) and rank by memory or CPU."""
+    import psutil
+    procs = list(psutil.process_iter(["name", "memory_info"]))
+    if sort == "cpu":
+        for p in procs:
+            try:
+                p.cpu_percent(None)
+            except Exception:
+                pass
+        time.sleep(0.5)
+    totals: dict[str, float] = {}
+    for p in procs:
+        try:
+            name = (p.info.get("name") or "?").removesuffix(".exe")
+            if name in ("System Idle Process", "Idle"):
+                continue
+            val = p.cpu_percent(None) / (psutil.cpu_count() or 1) if sort == "cpu" else \
+                (p.info["memory_info"].rss / 2**20 if p.info.get("memory_info") else 0)
+            totals[name] = totals.get(name, 0) + val
+        except Exception:
+            continue
+    top = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:count]
+    unit = (lambda v: f"{v:.0f} percent CPU") if sort == "cpu" else (lambda v: f"{v / 1024:.1f} GB" if v >= 1024 else f"{v:.0f} MB")
+    return ToolResult(True, "; ".join(f"{n}: {unit(v)}" for n, v in top), data=top)
+
+
 def web_lookup(query: str) -> ToolResult:
     from core.services import services
     answer = services.get_gemini().search_and_answer(query)
@@ -277,6 +305,54 @@ def build_registry() -> ToolRegistry:
              safety=Safety.CONFIRM, safety_fn=trade_safety,
              confirm_text=lambda a: f"Close your {market._say_symbol(market.normalize_symbol(a['symbol']))} position? "
                                     "Say yes to confirm."))
+
+    # ── Operate any Windows app (UI Automation) ──
+    from skills import browser, shell, ui_automation as ui
+    win = {"type": "string", "description": "Part of the window title; omit for the focused window"}
+    target = {"type": "string", "minLength": 1,
+              "description": "Element number from the last read (e.g. '7') or its visible name"}
+    add(Tool("list_windows", "List the titles of all open windows.", _s(), ui.list_windows))
+    add(Tool("window_action", "Focus, minimize, maximize, restore or close a window by (part of) its title.",
+             _s(title=STR, **{"action?": {"type": "string",
+                                         "enum": ["focus", "minimize", "maximize", "restore", "close"]}}),
+             ui.window_action))
+    add(Tool("read_window", "See inside a desktop app: returns a numbered list of its buttons, fields, menus, tabs, "
+             "links and their values. Use before click_element / set_text.", _s(**{"window?": win}), ui.read_window))
+    add(Tool("click_element", "Click a control in a desktop app by its number from read_window or by name.",
+             _s(target=target, **{"window?": win, "double?": {"type": "boolean"}}), ui.click_element,
+             safety_fn=ui.risky_target, confirm_text=ui.describe_click))
+    add(Tool("set_text", "Put text into a field of a desktop app (by number from read_window or by name).",
+             _s(target=target, text=OPT_STR, **{"window?": win, "press_enter?": {"type": "boolean"}}), ui.set_text))
+    add(Tool("click_on_screen", "Vision fallback: find something described in words on the screen and click it. "
+             "Use only when read_window doesn't list it.",
+             _s(description=STR, **{"double?": {"type": "boolean"}}), ui.click_on_screen,
+             safety_fn=ui.risky_target, confirm_text=ui.describe_click))
+
+    # ── Jarvis's own browser (Playwright + Edge) ──
+    add(Tool("browser_open", "Open a URL (or search words) in Jarvis's own browser, which it can read and operate. "
+             "Prefer this over open_url whenever you need to read or interact with the site.",
+             _s(url=STR), browser.browser_open))
+    add(Tool("browser_read", "Read the current page in Jarvis's browser: its text plus a numbered list of links, "
+             "buttons and fields.", _s(), browser.browser_read))
+    add(Tool("browser_click", "Click a link/button in Jarvis's browser by number from browser_read or visible text.",
+             _s(target=target), browser.browser_click, safety_fn=browser.risky_click, confirm_text=browser.describe_click))
+    add(Tool("browser_type", "Fill a field in Jarvis's browser (by number or label); submit=true presses Enter.",
+             _s(target=target, text=OPT_STR, **{"submit?": {"type": "boolean"}}), browser.browser_type))
+    add(Tool("browser_key", "Press a key in Jarvis's browser, e.g. 'Enter', 'Escape', 'Ctrl+F'.",
+             _s(keys=STR), browser.browser_key))
+    add(Tool("browser_nav", "Back, forward, reload, scroll or tab actions in Jarvis's browser.",
+             _s(action={"type": "string", "enum": ["back", "forward", "reload", "scroll_down", "scroll_up",
+                                                   "new_tab", "close_tab"]}), browser.browser_nav))
+
+    add(Tool("top_processes", "Apps/processes using the most memory or CPU right now.",
+             _s(**{"sort?": {"type": "string", "enum": ["memory", "cpu"]},
+                   "count?": {"type": "integer", "minimum": 1, "maximum": 20}}), top_processes))
+
+    # ── Commands ──
+    add(Tool("run_command", "Run a Windows command (cmd) and get its output. Read-only commands (tasklist, ipconfig, "
+             "git status, pip list...) run directly; anything else asks the user first.",
+             _s(command=STR, **{"cwd?": OPT_STR}), shell.run_command,
+             safety_fn=lambda a: shell.classify(str(a.get("command", ""))), confirm_text=shell.describe))
 
     # Deliberately blocked — present so attempts are refused and logged.
     add(Tool("run_shell", "Run an arbitrary shell command.", _s(command=STR), None, safety=Safety.BLOCKED))

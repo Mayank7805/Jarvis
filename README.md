@@ -11,7 +11,8 @@ world dashboard, and keep an eye on battery, RAM and your work breaks.
   configurable model chain. If Gemini is offline or out of quota, Ollama (`phi3.5`) takes over.
   If the edge-tts voice is unreachable, the built-in Windows voice is used.
 - **Safe by design.** Every action is a registered tool marked *safe*, *confirm* or *blocked*.
-  Deleting files, shutting down and sending email need a spoken "yes". Model-generated code is never executed.
+  Deleting files, shutting down, sending email, non-read-only commands, and clicking anything labelled
+  buy / pay / send / delete / submit need a spoken "yes". Destructive system commands and model-generated code never run.
 
 ---
 
@@ -38,7 +39,7 @@ flowchart LR
         AG --> REG
         EX --> REG[(Tool registry<br/>safe · confirm · blocked)]
     end
-    REG --> TOOLS[Apps, typing, volume, screen vision,<br/>music, Gmail, Calendar, files, dev, notes]
+    REG --> TOOLS[Any app via UI Automation, own browser,<br/>commands, vision click, music, Gmail,<br/>Calendar, files, dev, notes]
     R --> MEM[(ChromaDB memory<br/>facts, routines, file index)]
     R --> TTS[edge-tts streaming<br/>SAPI fallback]
     PRO[Proactive monitor<br/>alerts, briefing, routines] --> TTS
@@ -59,6 +60,9 @@ flowchart LR
 | `core/proactive_monitor.py`, `core/briefing.py` | Battery/RAM/CPU alerts, break reminders, once-a-day briefing, routine suggestions |
 | `skills/` | Tool implementations (apps, system, screenshot/vision, music, email, calendar, file search, dev tools, notes, timer) plus simple keyword skills such as the calculator |
 | `core/stt.py` | Speech-to-text: Gemini transcribes English and Hinglish (Hindi in Roman script); local Whisper `tiny.en` takes over offline or out of quota |
+| `skills/ui_automation.py` | Operates any Windows app through UI Automation: lists windows, reads a window's controls as a numbered list, clicks or types by number or name. `click_on_screen` is a vision fallback for apps without accessible controls |
+| `skills/browser.py` | Jarvis's own browser (Playwright driving your installed Edge, separate profile in `data/browser_profile`): open, read the page as text with numbered elements, click, type |
+| `skills/shell.py` | `run_command`: read-only commands run directly, anything else needs a "yes", destructive system commands are blocked |
 | `skills/market.py` | Forex/crypto predictions from your prediction service ([contract](docs/PREDICTOR_API.md)), the watchlist and background signal alerts |
 | `skills/telegram_bot.py` | Telegram: phone alerts, daily report, and commands from your chat only (confirmations answered with "yes") |
 | `predictor_stub/server.py` | Stand-in prediction service (indicator vote, live Binance/Yahoo data) until the real algorithm replaces it |
@@ -137,6 +141,9 @@ backend with a message naming the exact key.
 | "Bitcoin ka 4 hour prediction batao" | Asks the prediction service; speaks the signal, confidence, price and reason |
 | "Watch gold on the daily chart" | Added to the watchlist and shown in the HUD's Market Signals panel; Jarvis alerts you (and your phone) when the signal flips or turns strong |
 | "Take this trade", then "yes" | Order in the direction of the last prediction with its stop loss and target (needs `market.trading_enabled`) |
+| "Open the calculator and work out 37 times 12" | Opens Calculator, reads its buttons, clicks them, reads the display back |
+| "Which app is eating my RAM?" | Ranks processes by memory |
+| "In your browser, find who created Tony Stark on Wikipedia" | Opens Jarvis's browser, reads the page, answers |
 | "Goodbye" | Low beep; back to waiting for the wake word |
 
 More commands: "check my emails", "draft an email to rahul about tomorrow's meeting" (then "send it"),

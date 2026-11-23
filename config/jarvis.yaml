@@ -86,8 +86,8 @@ llm:
 # ── Agent (think → act → observe loop) ──────
 agent:
   enabled: true                  # false = old one-shot planner
-  max_steps: 12                  # tool calls per request
-  max_seconds: 90                # time budget per request
+  max_steps: 25                  # tool calls per request (UI tasks read + click a lot)
+  max_seconds: 180               # time budget per request
   thinking_budget: 0             # Gemini 2.5 thinking tokens per turn (0 fastest; 512 smarter planning)
 
 # ── Skills ──────────────────────────────────

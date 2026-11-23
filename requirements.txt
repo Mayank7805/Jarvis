@@ -38,6 +38,8 @@ mss==10.2.0                 # fast screenshots
 pillow==12.2.0              # image encode for Gemini Vision
 yt-dlp==2026.10.26          # find YouTube audio streams for music
 python-vlc==3.0.21203       # stream music via installed VLC; independent of TTS, supports ducking
+pywinauto==0.6.9           # operate any Windows app via UI Automation (read controls, click, type)
+playwright==1.65.2          # Jarvis's own browser (drives installed Edge/Chrome; no browser download)
 pypdf==7.1.1                # PDF text for semantic file search (small, pure Python)
 google-auth==2.53.0         # Google Calendar REST calls
 google-auth-oauthlib==1.5.0 # one-time browser consent for Google Calendar

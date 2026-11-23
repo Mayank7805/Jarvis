@@ -108,8 +108,8 @@ class LLMCfg(_Section):
 class AgentCfg(_Section):
     # Think → act → observe loop with Gemini function calling. Off = old one-shot planner.
     enabled: bool = True
-    max_steps: int = Field(12, ge=1, le=50)          # tool calls per request
-    max_seconds: float = Field(90, gt=5, le=600)     # wall-clock budget per request
+    max_steps: int = Field(25, ge=1, le=60)          # tool calls per request
+    max_seconds: float = Field(180, gt=5, le=900)    # wall-clock budget per request
     # Gemini 2.5 thinking tokens per turn: 0 = fastest; ~512 = smarter multi-step planning.
     thinking_budget: int | None = Field(0, ge=0, le=8192)
 

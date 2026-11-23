@@ -224,9 +224,15 @@ class GeminiClient:
                        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True)}
         errors = []
         order = self._candidates(self.models)
-        if prefer and prefer in self.models and prefer not in self._dead:
+        if prefer and prefer in order:   # not dead and not cooling down
             order = [prefer] + [m for m in order if m != prefer]
-        for model in order:
+        if prefer and order and order[0] != prefer:
+            contents = flatten_tool_history(contents)
+        for attempt, model in enumerate(order):
+            if attempt and prefer and model != prefer:
+                # Switching model mid-task (quota, outage): other models reject tool-call history
+                # they didn't produce, so hand them the history as plain text.
+                contents = flatten_tool_history(contents)
             if thinking_budget is not None and "2.5" in model:
                 extra["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
             else:
@@ -323,6 +329,27 @@ class GeminiClient:
 
     def reset_history(self) -> None:  # history is owned by the session now
         pass
+
+
+def flatten_tool_history(contents: list) -> list:
+    """Rewrite function-call / function-response parts as plain text so a different model can
+    continue a task (models reject tool history whose thought signatures they didn't produce)."""
+    from google.genai import types
+    out = []
+    for c in contents:
+        parts = []
+        for p in (getattr(c, "parts", None) or []):
+            if p.function_call:
+                args = json.dumps(dict(p.function_call.args or {}), ensure_ascii=False, default=str)
+                parts.append(types.Part.from_text(text=f"[I called tool {p.function_call.name} with {args}]"))
+            elif p.function_response:
+                res = json.dumps(p.function_response.response, ensure_ascii=False, default=str)
+                parts.append(types.Part.from_text(text=f"[Result of {p.function_response.name}: {res}]"))
+            elif p.text and not p.thought:
+                parts.append(types.Part.from_text(text=p.text))
+        if parts:
+            out.append(types.Content(role=c.role, parts=parts))
+    return out
 
 
 def parse_json_loose(text: str):

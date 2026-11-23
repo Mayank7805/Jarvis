@@ -18,6 +18,7 @@ function calling:
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -37,7 +38,27 @@ AGENT_RULES = """You can act on the user's Windows PC through the tools provided
 - Never claim you did something a tool did not confirm. Never invent tool names or arguments.
 - Some tools ask the user for a spoken yes first; that is handled for you, just call them.
 - When finished, give a short spoken report of what you did or found (no step-by-step narration, no markdown).
-- To type into an editor you just opened (notepad, word, vs code), call new_document between open_app and type_text."""
+- To type into an editor you just opened (notepad, word, vs code), call new_document between open_app and type_text.
+Operating the PC:
+- Desktop apps: open_app or window_action(focus), then read_window to see its numbered controls, then
+  click_element / set_text by number. Read again after actions that change the window. If a control isn't
+  listed, use click_on_screen with a clear description. read_screen answers questions about what is visible.
+- Websites you need to read or use: browser_open, then browser_read, then browser_click / browser_type by
+  number; read again after navigating. Use open_url / web_search only to simply show a page to the user.
+- Never say you are doing something without calling the tool for it in the same reply.
+- When the user wants a result from an app or page, read it back (read_window / browser_read / read_screen)
+  and report what it actually shows, not what you expect it to show.
+- Processes: top_processes. Commands: run_command for other system info or developer tasks; prefer simple
+  read-only commands (tasklist, ipconfig, git status) over PowerShell one-liners.
+- Never buy, pay, send, post, delete or submit anything unless the user clearly asked for exactly that.
+- Don't stop to ask what to do next when the next step is obvious; finish the task."""
+
+
+# "Opening the calculator…", "I'll check…", "Let me look…" — an announced action, not an answer
+_ANNOUNCES_ACTION = re.compile(r"^\s*(\w+,\s*)?(opening|launching|starting|checking|searching|looking|reading|"
+                               r"clicking|typing|running|fetching|getting|finding|closing|navigating|going to|"
+                               r"i'?ll|i will|i'?m going to|let me|one moment|on it|sure,? (i'?ll|let me|opening))\b",
+                               re.I)
 
 
 @dataclass
@@ -57,6 +78,7 @@ class AgentState:
     steps: int = 0
     turn: int = 0
     model: str | None = None        # pinned after the first turn (see GeminiClient.stream_turn)
+    nudged: bool = False            # already told once to stop narrating and call the tools
     started: float = field(default_factory=time.monotonic)
     pending: list = field(default_factory=list)       # remaining FunctionCalls; first awaits a yes
     responses: list = field(default_factory=list)     # function-response parts already produced this turn
@@ -145,11 +167,24 @@ class AgentLoop:
                 elif kind == "call":
                     calls.append(val)
                 elif kind == "done":
+                    used = getattr(self.gemini, "last_model_used", None)
+                    if st.model and used and used != st.model:
+                        # the task moved to another model: keep the history portable from now on
+                        from llm.gemini_client import flatten_tool_history
+                        st.contents[:] = flatten_tool_history(st.contents)
                     st.contents.append(val)
-                    st.model = st.model or getattr(self.gemini, "last_model_used", None)
+                    st.model = used or st.model
 
             if spoken and calls:
                 self.event_cb("agent_plan" if st.turn == 0 else "agent_thought", {"text": " ".join(spoken)})
+            if not calls and not st.nudged and _ANNOUNCES_ACTION.search(" ".join(spoken)):
+                # Lighter models sometimes say "Opening the calculator" and stop without calling a tool.
+                from google.genai import types
+                st.nudged = True
+                st.contents.append(types.Content(role="user", parts=[types.Part.from_text(
+                    text="You described an action but didn't call any tool. Call the tools now to actually do it; "
+                         "don't repeat what you already said.")]))
+                continue
             if not calls:
                 self.event_cb("agent_done", {"status": "done", "steps": st.steps})
                 return AgentResult("done", used_tools)
@@ -203,7 +238,7 @@ class AgentLoop:
     @staticmethod
     def _response_part(fc, res: ToolResult):
         from google.genai import types
-        payload: dict[str, Any] = {"ok": res.ok, "result": (res.message or "")[:2000]}
+        payload: dict[str, Any] = {"ok": res.ok, "result": (res.message or "")[:8000]}
         return types.Part(function_response=types.FunctionResponse(id=getattr(fc, "id", None), name=fc.name,
                                                                    response=payload))
 

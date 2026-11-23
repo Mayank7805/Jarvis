@@ -39,4 +39,6 @@ data/logs/*
 credentials.json
 token*.json
 data/google/
+# Jarvis browser logins/cookies
+data/browser_profile/
 .pytest_cache/
