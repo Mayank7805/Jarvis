@@ -341,7 +341,28 @@ def _market(c: str) -> Step | None:
     return None
 
 
-_CLAUSE_PARSERS = (_misc, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
+_PRICE_Q = re.compile(r"\b(price|prices|rate|kitna|kitne|kitni|value|trading at|quote|bhav|bhaav|daam|worth|"
+                      r"kya chal raha)\b")
+_PRICE_NOT = re.compile(r"\b(trend|bullish|bearish|chart|analy[sz]e|analysis|predict|prediction|forecast|should|signal|"
+                        r"petrol|diesel|cng|lpg|gas cylinder|onion|tomato|house|flat|flight|ticket|interest|repo|"
+                        r"inflation|gst|tax|salary|hotel)\b")
+
+
+def _price(c: str) -> Step | None:
+    """'dollar rate', 'bitcoin price', 'nifty kitna hai' -> live_price (exact feed, no language model)."""
+    if not _PRICE_Q.search(c) or _PRICE_NOT.search(c):
+        return None
+    from skills.live_data import _YAHOO_NAMES
+    from skills.market import find_asset
+    asset = find_asset(c)
+    if not asset:
+        names = sorted(_YAHOO_NAMES, key=len, reverse=True)
+        m = re.search(r"\b(" + "|".join(re.escape(n) for n in names) + r")\b", c)
+        asset = m.group(1) if m else None
+    return {"tool": "live_price", "args": {"asset": asset}} if asset else None
+
+
+_CLAUSE_PARSERS = (_misc, _price, _market,_volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
                    _music, _files, _keys, _search)
 
 

@@ -303,9 +303,38 @@ class GeminiClient:
         return (resp.text or "").strip()
 
     def search_and_answer(self, query: str) -> str:
-        """Grounded Google Search answer (for live facts)."""
-        resp = self.generate(query, system=self.system_prompt, tools=[{"google_search": {}}])
-        return (resp.text or "").strip()
+        """Grounded Google Search answer (for live facts).
+
+        Only accepts answers that actually used Google Search (grounding metadata present). Models
+        sometimes skip the search and answer from training memory, which gives confidently stale
+        numbers (e.g. a 2024 exchange rate "as of today"); those answers are rejected and the next
+        model is tried. Raises GeminiUnavailable if no model produced a searched answer."""
+        system = (f"Today is {time.strftime('%A %d %B %Y')}. Answer the question using Google Search results only. "
+                  "State the specific figure or fact first, the date it applies to, and the source. If sources "
+                  "disagree, give both values with their sources. One or two short plain sentences, no greeting.")
+        errors = []
+        for model in self._candidates(self.models):
+            try:
+                resp = self.generate(query, system=system, chain=[model], tools=[{"google_search": {}}])
+            except GeminiUnavailable as e:
+                errors.append(str(e)[:120])
+                continue
+            cand = (resp.candidates or [None])[0]
+            gm = getattr(cand, "grounding_metadata", None)
+            if not (gm and (gm.web_search_queries or gm.grounding_chunks)):
+                log.warning("Gemini model %s answered '%s' without searching - rejected", model, query[:60])
+                errors.append(f"{model}: answered without searching")
+                continue
+            text = (resp.text or "").strip()
+            sources = []
+            for ch in gm.grounding_chunks or []:
+                title = getattr(getattr(ch, "web", None), "title", None)
+                if title and title not in sources:
+                    sources.append(title)
+            if sources:
+                text += f" (Sources: {', '.join(sources[:3])})"
+            return text
+        raise GeminiUnavailable("no searched answer: " + "; ".join(errors))
 
     def probe(self) -> dict[str, float | str]:
         """Ping every model in the chain in parallel (startup warm-up). Seeds the latency

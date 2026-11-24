@@ -54,7 +54,7 @@ class AudioCfg(_Section):
     silence_threshold: float | Literal["auto"] = "auto"
     silence_multiplier: float = Field(3.5, gt=1, le=20)
     silence_duration: float = Field(0.7, gt=0.1, le=5)
-    max_record_seconds: float = Field(15, gt=1, le=120)
+    max_record_seconds: float = Field(40, gt=1, le=120)
     # Seconds to wait for the user to START speaking before giving up
     no_speech_timeout: float = Field(6, gt=1, le=60)
     # Mic is ignored this long after TTS ends (speaker echo decay)

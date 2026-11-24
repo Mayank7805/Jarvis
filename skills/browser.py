@@ -98,7 +98,7 @@ class _BrowserWorker:
             self.pw = sync_playwright().start()
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         last_err = None
-        for channel in ("msedge", "chrome", None):
+        for channel in ("chrome", "msedge", None):   # Chrome if installed (users ask for it by name), else Edge
             try:
                 kw = {"channel": channel} if channel else {}
                 self.ctx = self.pw.chromium.launch_persistent_context(
@@ -154,7 +154,7 @@ def browser_open(url: str) -> ToolResult:
     u = url.strip()
     if not re.match(r"^[a-z]+://", u, re.I):
         u = f"https://{u}" if re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", u) else \
-            f"https://www.google.com/search?q={quote_plus(u)}"
+            f"https://www.bing.com/search?q={quote_plus(u)}"   # Google serves automated browsers a captcha
 
     def work(b):
         page = b.page()
@@ -182,6 +182,25 @@ def browser_read() -> ToolResult:
             lines.append(f"[{e['i']}] {e['type']} '{e['label']}'{extra}")
         return ToolResult(True, "\n".join(lines), data={"url": page.url})
     return _b.call(work)
+
+
+def browser_look(question: str) -> ToolResult:
+    """Screenshot the page and let the vision model look at it: for charts, images, canvases and layouts
+    that page text can't describe (a TradingView chart is a picture, not text)."""
+    from core.services import services
+
+    def shot(b):
+        page = b.page()
+        _settle(page)
+        page.wait_for_timeout(1500)   # let charts/canvases finish drawing
+        return page.screenshot(type="jpeg", quality=85), page.title(), page.url
+    img, title, url = _b.call(shot)
+    prompt = (f"This is a screenshot of the web page '{title}' ({url}). {question}\n"
+              "Describe only what is actually visible: read numbers, labels and axis values from the image. "
+              "For a price chart, give the timeframe shown, the current price, the recent direction, the visible "
+              "swing highs and lows, and where price sits relative to them. If something can't be seen, say so.")
+    answer = services.get_gemini().vision(img, prompt, mime_type="image/jpeg")
+    return ToolResult(bool(answer), answer or "The vision model returned nothing.")
 
 
 def browser_click(target: str) -> ToolResult:

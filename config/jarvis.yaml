@@ -30,7 +30,7 @@ audio:
   silence_threshold: auto        # "auto" = calibrate from room noise at startup, or a number like 0.01
   silence_multiplier: 3.5        # auto threshold = ambient noise x this
   silence_duration: 0.7          # seconds of silence that ends your sentence
-  max_record_seconds: 15
+  max_record_seconds: 40         # long explanations were being cut off at 15 s
   no_speech_timeout: 6           # give up if you don't start talking within this many seconds
   echo_guard_ms: 500             # ignore the mic this long after Jarvis stops speaking
 

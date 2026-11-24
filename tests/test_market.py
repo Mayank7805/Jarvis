@@ -38,7 +38,7 @@ def test_find_asset_and_timeframe():
      {"symbol": "BTCUSDT", "timeframe": "4h"}),
     ("Is EUR/USD bullish?", "market_predict", {"symbol": "EURUSD"}),
     ("gold ka trend kya hai", "market_predict", {"symbol": "XAUUSD"}),
-    ("what's the price of ethereum", "market_predict", {"symbol": "ETHUSDT"}),
+    ("what's the price of ethereum", "live_price", {"asset": "ETHUSDT"}),   # a price, not a prediction
     ("watch bitcoin on the 4 hour chart", "market_watch_add", {"symbol": "BTCUSDT", "timeframe": "4h"}),
     ("add gold to my watchlist", "market_watch_add", {"symbol": "XAUUSD"}),
     ("remove gold from my watchlist", "market_watch_remove", {"symbol": "XAUUSD"}),

@@ -46,12 +46,18 @@ _DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell
 
 
 # Tools whose arguments need understanding, not regex slicing ("write a poem" ≠ type "a poem")
-_NEEDS_THINKING = {"type_text", "new_document", "email_draft", "draft_message", "web_search"}
-_COMPOUND = re.compile(r"\b(and|then|after that|also|aur|phir|fir|uske baad)\b", re.I)
+# ...and market actions, where a keyword ("bitcoin") says little about intent: "what's the trend on the
+# chart, no prediction" or a correction mentioning Bitcoin must not fire a prediction.
+_NEEDS_THINKING = {"type_text", "new_document", "email_draft", "draft_message", "web_search",
+                   "market_predict", "market_watch_add", "market_watch_remove", "market_order", "market_close",
+                   "market_report"}
+_COMPOUND = re.compile(r"\b(and|then|after that|also|aur|phir|fir|uske baad|but|lekin|not|don'?t|nahi|mat)\b", re.I)
+_MAX_SIMPLE_WORDS = 8   # longer utterances are conversation, not commands
 
 
 def _is_simple_command(steps: list[dict], low: str) -> bool:
-    return len(steps) == 1 and steps[0]["tool"] not in _NEEDS_THINKING and not _COMPOUND.search(low)
+    return (len(steps) == 1 and steps[0]["tool"] not in _NEEDS_THINKING and not _COMPOUND.search(low)
+            and len(low.split()) <= _MAX_SIMPLE_WORDS)
 
 
 class Connectivity:
@@ -397,9 +403,14 @@ class Router:
                     self.net.mark_offline()
 
         if self.ollama is not None:
+            # The offline model's knowledge is years old: never let it state live facts as current.
+            offline_extra = (extra + " You are offline with no internet access. If asked for a current price, rate, "
+                             "score, news or anything that changes over time, say you can't check it right now "
+                             "instead of giving a number from memory.")
             try:
                 n = 0
-                for s in self.ollama.stream_chat(text, history=history, memory_context=memory_context, extra_system=extra):
+                for s in self.ollama.stream_chat(text, history=history, memory_context=memory_context,
+                                                 extra_system=offline_extra):
                     n += 1
                     if n > max_sentences:
                         break

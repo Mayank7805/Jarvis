@@ -189,7 +189,13 @@ def top_processes(sort: str = "memory", count: int = 5) -> ToolResult:
 
 def web_lookup(query: str) -> ToolResult:
     from core.services import services
-    answer = services.get_gemini().search_and_answer(query)
+    from llm.gemini_client import GeminiUnavailable
+    try:
+        answer = services.get_gemini().search_and_answer(query)
+    except GeminiUnavailable as e:
+        return ToolResult(False, "I couldn't verify this with a live search right now "
+                                 f"({str(e)[:150]}). Do not answer from memory; tell the user it couldn't be checked, "
+                                 "or try browser_open on a reliable site.")
     return ToolResult(bool(answer), answer or "The search returned nothing.")
 
 
@@ -242,7 +248,13 @@ def build_registry() -> ToolRegistry:
     add(Tool("play_music", "Play a song/artist/genre from YouTube.", _s(query=STR), player.play))
     add(Tool("music_control", "Pause, resume, stop, louder or quieter music.",
              _s(action={"type": "string", "enum": ["pause", "resume", "stop", "louder", "quieter"]}), player.control))
-    add(Tool("web_lookup", "Answer a question with a live Google search (scores, prices, recent events, facts "
+    from skills.live_data import live_price
+    add(Tool("live_price", "Exact live price from market feeds (Binance / Yahoo Finance) with time and source: "
+             "currencies (USD to INR = 'USDINR'), crypto, gold/silver/crude, indices (Nifty, Sensex), stocks "
+             "('RELIANCE.NS', 'AAPL'). ALWAYS use this for any price or exchange rate it covers.",
+             _s(asset={"type": "string", "minLength": 1,
+                       "description": "e.g. 'USDINR', 'bitcoin', 'gold', 'nifty', 'EURUSD', 'TCS.NS'"}), live_price))
+    add(Tool("web_lookup","Answer a question with a live Google search (scores, prices, recent events, facts "
              "that may have changed). Returns a short answer.", _s(query=STR), web_lookup))
     add(Tool("weather","Current weather for a city (default: home city).", _s(**{"city?": OPT_STR}), weather))
     add(Tool("news", "Latest headlines, optionally on a topic.", _s(**{"topic?": OPT_STR}), news))
@@ -334,7 +346,10 @@ def build_registry() -> ToolRegistry:
              _s(url=STR), browser.browser_open))
     add(Tool("browser_read", "Read the current page in Jarvis's browser: its text plus a numbered list of links, "
              "buttons and fields.", _s(), browser.browser_read))
-    add(Tool("browser_click", "Click a link/button in Jarvis's browser by number from browser_read or visible text.",
+    add(Tool("browser_look", "Look at the current page in Jarvis's browser with vision and answer a question about "
+             "what is visible. Use for charts (TradingView etc.), images and anything drawn rather than written.",
+             _s(question=STR), browser.browser_look))
+    add(Tool("browser_click","Click a link/button in Jarvis's browser by number from browser_read or visible text.",
              _s(target=target), browser.browser_click, safety_fn=browser.risky_click, confirm_text=browser.describe_click))
     add(Tool("browser_type", "Fill a field in Jarvis's browser (by number or label); submit=true presses Enter.",
              _s(target=target, text=OPT_STR, **{"submit?": {"type": "boolean"}}), browser.browser_type))
