@@ -39,7 +39,8 @@ stt:
   # "cloud": Gemini transcribes each command (English + Hinglish, Hindi written in Roman script),
   #          falling back to local Whisper below when offline / out of quota.
   # "local": local Whisper only (offline, faster, less accurate).
-  engine: "cloud"
+  # "groq":  Groq Whisper (fast, big free quota), then Gemini, then local Whisper.  (default)
+  engine: "groq"
   cloud_models: ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-2.5-flash"]   # fastest measured is used first
   cloud_timeout_s: 10            # Gemini's minimum allowed deadline
   vocabulary: "Jarvis, Mayank, Bitcoin, BTC, ETH, USDT, EUR/USD, GBP/USD, USD/JPY, XAU/USD, gold, forex, crypto, bullish, bearish, candle, timeframe, stop loss, take profit, Binance, MetaTrader, Intel Core i7, VS Code, Chrome, Spotify, YouTube, WhatsApp"
@@ -71,7 +72,14 @@ tts:
 
 # ── LLM ─────────────────────────────────────
 llm:
-  local_model: "phi3.5"          # Ollama model used when offline / Gemini quota exhausted
+  local_model: "phi3.5"          # Ollama model used when offline / all cloud models out of quota
+  # Main brain (chat + agent) when GROQ_API_KEY is set: ~1,000 requests/day per model on the free tier.
+  # Tried in order; a model on 429/limits cools down and the next is used. Then Gemini, then Ollama.
+  groq_models:
+    - "qwen/qwen3.8-27b"         # ~1.1 s to first word, says its plan aloud (measured 27 Nov 2026)
+    - "openai/gpt-oss-120b"      # strongest, but ~2.7 s to first word (reasons first)
+    - "openai/gpt-oss-20b"       # fastest (~0.9 s), smallest
+  # Gemini: backup brain + vision ("read my screen", charts) + Google-grounded web_lookup
   gemini_models:                 # tried in order; dead (404) models are skipped automatically
     - "gemini-2.5-flash"
     - "gemini-flash-lite-latest"

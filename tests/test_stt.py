@@ -5,11 +5,26 @@ import numpy as np
 from core import stt as stt_mod
 
 
-def _bare_stt(cloud):
+def _bare_stt(cloud, groq=None):
     s = stt_mod.STT.__new__(stt_mod.STT)
     s._cloud, s._cloud_off_until, s.last_engine = cloud, 0.0, None
+    s._groq, s._groq_off_until = groq, 0.0
     s._transcribe_local = lambda audio: "local text"
     return s
+
+
+def test_groq_first_then_gemini_then_local():
+    s = _bare_stt(FakeCloud(), groq=object())
+    s._transcribe_groq = lambda audio: "groq text"
+    s._transcribe_cloud = lambda audio: "cloud text"
+    assert s.transcribe(_speech()) == "groq text" and s.last_engine == "groq"
+
+    def down(audio):
+        raise RuntimeError("Groq STT 429")
+    s._transcribe_groq = down
+    assert s.transcribe(_speech()) == "cloud text"      # Gemini picks up
+    s._cloud = None
+    assert s.transcribe(_speech()) == "local text"      # then local Whisper
 
 
 class FakeCloud:

@@ -72,7 +72,7 @@ class STTCfg(_Section):
     initial_prompt: str | None = None
     cpu_threads: int = Field(8, ge=1, le=32)   # 8 threads ~0.5 s vs ~0.8 s with 4 on an i7-1360P
     # "cloud" = Gemini transcription with local Whisper fallback; "local" = Whisper only
-    engine: Literal["cloud", "local"] = "cloud"
+    engine: Literal["groq", "cloud", "local"] = "groq"
     cloud_models: list[str] = ["gemini-flash-lite-latest", "gemini-2.5-flash"]
     cloud_timeout_s: float = Field(10, ge=10, le=30)   # Gemini rejects deadlines under 10 s
     # Names and terms the cloud transcriber should expect (spelling hints)
@@ -90,6 +90,8 @@ class TTSCfg(_Section):
 class LLMCfg(_Section):
     local_model: str = "phi3.5"
     # Tried in order; on 404/429/5xx/timeout the next model is used.
+    # Main brain when GROQ_API_KEY is set (free tier ~1,000 requests/day per model); [] = Gemini only.
+    groq_models: list[str] = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
     gemini_models: list[str] = ["gemini-2.5-flash", "gemini-flash-lite-latest"]
     vision_models: list[str] = ["gemini-2.5-flash", "gemini-flash-lite-latest"]
     request_timeout_s: float = Field(12, gt=1, le=120)

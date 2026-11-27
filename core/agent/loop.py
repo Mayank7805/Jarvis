@@ -50,6 +50,8 @@ Facts and honesty (most important):
 - Read every tool result. If something failed, try a different approach once; if it still fails, say what went wrong.
 - Never claim you did something a tool did not confirm. Never invent tool names or arguments.
 - Some tools ask the user for a spoken yes first; that is handled for you, just call them.
+- Before calling tools say at most one short sentence (the plan), never the answer. Give the answer once, after
+  you have the tool results. Never repeat something you already said in this task.
 - When finished, give a short spoken report of what you did or found (no step-by-step narration, no markdown).
 - To type into an editor you just opened (notepad, word, vs code), call new_document between open_app and type_text.
 Operating the PC:
@@ -92,6 +94,7 @@ class AgentState:
     turn: int = 0
     model: str | None = None        # pinned after the first turn (see GeminiClient.stream_turn)
     nudged: bool = False            # already told once to stop narrating and call the tools
+    groups: set | None = None       # tool groups offered (core/agent/toolsets.py); None = all tools
     started: float = field(default_factory=time.monotonic)
     pending: list = field(default_factory=list)       # remaining FunctionCalls; first awaits a yes
     responses: list = field(default_factory=list)     # function-response parts already produced this turn
@@ -107,7 +110,7 @@ class AgentLoop:
         self.max_seconds = max_seconds
         self.thinking_budget = thinking_budget
         self.cancel_event = threading.Event()
-        self._tools = None
+        self._tools: dict = {}
 
     # ── public ────────────────────────────────
 
@@ -117,9 +120,11 @@ class AgentLoop:
     def run(self, text: str, lang: str = "en", history: list[dict] | None = None, system: str = "",
             max_sentences: int = 2) -> Iterator[str]:
         self.cancel_event.clear()
+        from core.agent.toolsets import select_groups
         contents = self.gemini._contents(text, history)
+        recent = " ".join(m["content"] for m in (history or [])[-4:] if m.get("role") == "user")
         st = AgentState(contents=contents, system=f"{system}\n\n{AGENT_RULES}".strip(), lang=lang,
-                        max_sentences=max_sentences)
+                        max_sentences=max_sentences, groups=select_groups(text, recent))
         self.event_cb("agent_start", {"goal": text[:200]})
         return (yield from self._loop(st))
 
@@ -144,16 +149,27 @@ class AgentLoop:
 
     # ── internals ─────────────────────────────
 
-    def _tool_decls(self) -> list:
-        if self._tools is None:
+    def _tool_decls(self, groups: set | None = None) -> list:
+        """Declarations for these tool groups (None = every tool), plus use_tools when some are held back."""
+        key = frozenset(groups) if groups is not None else None
+        if key not in self._tools:
             from google.genai import types
+
+            from core.agent.toolsets import GROUPS, USE_TOOLS, tool_names
+            catalog = self.registry.catalog()
+            names = set(tool_names(set(groups), [t["name"] for t in catalog])) if groups is not None else None
             decls = []
-            for t in self.registry.catalog():
+            for t in catalog:
+                if names is not None and t["name"] not in names:
+                    continue
                 desc = t["description"] + (" (asks the user to confirm first)" if t["needs_confirmation"] else "")
                 decls.append(types.FunctionDeclaration(name=t["name"], description=desc,
                                                        parameters_json_schema=t["parameters"]))
-            self._tools = [types.Tool(function_declarations=decls)]
-        return self._tools
+            if groups is not None and set(GROUPS) - set(groups):
+                decls.append(types.FunctionDeclaration(name=USE_TOOLS["name"], description=USE_TOOLS["description"],
+                                                       parameters_json_schema=USE_TOOLS["parameters"]))
+            self._tools[key] = [types.Tool(function_declarations=decls)]
+        return self._tools[key]
 
     def _loop(self, st: AgentState) -> Iterator[str]:
         used_tools = st.steps > 0
@@ -168,7 +184,7 @@ class AgentLoop:
                 return AgentResult("limit", used_tools)
 
             calls, spoken, n = [], [], 0
-            for kind, val in self.gemini.stream_turn(st.contents, system=st.system, tools=self._tool_decls(),
+            for kind, val in self.gemini.stream_turn(st.contents, system=st.system, tools=self._tool_decls(st.groups),
                                                      thinking_budget=self.thinking_budget, prefer=st.model):
                 if kind == "text":
                     if self.cancel_event.is_set():
@@ -218,8 +234,17 @@ class AgentLoop:
                 res = ToolResult(False, "Cancelled by the user.")
                 st.responses.append(self._response_part(fc, res))
                 continue
-            tool = self.registry.get(fc.name)
             args = dict(fc.args or {})
+            if fc.name == "use_tools":   # the model asked for more tool groups: offer them from the next turn
+                from core.agent.toolsets import GROUPS
+                wanted = [g for g in (args.get("groups") or []) if g in GROUPS]
+                st.groups = None if st.groups is None else st.groups | set(wanted)
+                self.event_cb("agent_thought", {"text": f"Loading tools: {', '.join(wanted) or 'none'}"})
+                st.responses.append(self._response_part(fc, ToolResult(
+                    bool(wanted), f"Loaded: {', '.join(wanted)}. Those tools are available now." if wanted
+                    else "Unknown group.")))
+                continue
+            tool = self.registry.get(fc.name)
             if tool is not None and not self.registry.validate(fc.name, args) \
                     and tool.safety_for(args) == Safety.CONFIRM:
                 prompt = tool.describe_confirmation(args)

@@ -58,9 +58,11 @@ class Assistant:
         from llm.gemini_client import build_system_prompt
         from skills.skill_manager import SkillManager
 
-        gemini = services.get_gemini()
-        if not gemini.available:
-            log.warning("GEMINI_API_KEY missing — running on Ollama only")
+        brain = services.get_brain()
+        if not brain.available:
+            log.warning("No GROQ_API_KEY or GEMINI_API_KEY — running on Ollama only")
+        else:
+            log.info("Brain: %s", brain.models)
         services.ollama = OllamaClient(model=self.cfg.llm.local_model, system_prompt=build_system_prompt(self.cfg.user.name))
         try:
             from core.memory import JarvisMemory
@@ -70,7 +72,7 @@ class Assistant:
         registry = build_registry()
         skills = SkillManager()
         from llm.router import Router
-        self.router = Router(registry, gemini, services.ollama, services.memory, skills, self.bus, self.cfg.user.name,
+        self.router = Router(registry, brain, services.ollama, services.memory, skills, self.bus, self.cfg.user.name,
                              agent_cfg=self.cfg.agent)
         self.state.update(skills=sorted(registry.names() + skills.loaded_skills))
         # Background: semantic file index (never blocks startup)
@@ -129,8 +131,8 @@ class Assistant:
     def _probe_gemini_async() -> None:
         """Rank Gemini models by latency in the background; startup doesn't wait for slow ones."""
         g = services.gemini
-        if g is None or not g.available:
-            return
+        if g is None or not g.available or services.get_groq() is not None:
+            return   # with Groq as the brain, don't spend Gemini's small daily quota on warm-up pings
         threading.Thread(target=lambda: log.info("Gemini probe: %s", g.probe()), name="gemini-probe", daemon=True).start()
 
     # ── text entry point (voice + API) ────────

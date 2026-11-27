@@ -7,8 +7,10 @@ world dashboard, and keep an eye on battery, RAM and your work breaks.
 
 - **Runs on CPU** (tested on an i7-1360P with 16 GB RAM). Speech recognition, wake word,
   memory and file search all run locally.
-- **Cloud brain with offline fallback.** Gemini handles chat, planning and vision through a
-  configurable model chain. If Gemini is offline or out of quota, Ollama (`phi3.5`) takes over.
+- **Cloud brain with fallbacks.** Groq (qwen3.8-27b, gpt-oss-120b, gpt-oss-20b) handles chat, the agent and
+  speech-to-text. Gemini is the backup brain and does vision and Google search. If both are offline or out of
+  quota, Ollama (`phi3.5`) takes over. Each request only carries the tool groups it needs, to stay inside
+  Groq's 8,000 tokens a minute.
   If the edge-tts voice is unreachable, the built-in Windows voice is used.
 - **Safe by design.** Every action is a registered tool marked *safe*, *confirm* or *blocked*.
   Deleting files, shutting down, sending email, non-read-only commands, and clicking anything labelled
@@ -84,7 +86,9 @@ copy .env.example .env          &REM then put your keys in .env
 cd ui && npm install && cd ..
 ```
 
-1. **Keys (`.env`)**: `GEMINI_API_KEY` is needed for the cloud brain. `OPENWEATHER_API_KEY` and
+1. **Keys (`.env`)**: `GROQ_API_KEY` (free at [console.groq.com](https://console.groq.com)) is the main brain and
+   speech-to-text: about 1,000 requests a day per model. `GEMINI_API_KEY` is the backup brain and is needed for
+   vision ("read my screen", charts) and Google-grounded search; its free tier is small (about 20 requests a day on Flash). `OPENWEATHER_API_KEY` and
    `NEWS_API_KEY` power the dashboard. Gmail needs `GMAIL_ADDRESS` plus a 16-character
    [App Password](https://myaccount.google.com/apppasswords).
 2. **Offline brain (optional):** install [Ollama](https://ollama.com), then run `ollama pull phi3.5`.

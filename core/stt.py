@@ -2,7 +2,9 @@
 core/stt.py — Speech-to-text.
 
 Engines (stt.engine in config):
-  "cloud" (default) — Gemini transcribes the clip with a Hinglish-aware prompt (English stays
+  "groq" (default)  — Groq's hosted Whisper large-v3-turbo (~0.5 s, large free quota), prompted
+                      towards Roman-script Hinglish. Falls back to Gemini, then local Whisper.
+  "cloud"           — Gemini transcribes the clip with a Hinglish-aware prompt (English stays
                       English, Hindi is written in Roman script). Much more accurate than a
                       small local model on Indian-accented English and mixed Hindi/English.
                       Falls back to local Whisper if Gemini is offline, out of quota or slow.
@@ -44,6 +46,12 @@ _CLOUD_PROMPT = (
 )
 
 
+# Whisper follows the style of its prompt: Roman-script Hinglish here keeps Hindi words in Latin
+# script (like the Gemini transcriber) instead of Devanagari.
+_GROQ_PROMPT = ("Jarvis, notepad kholo. Aaj ka weather kaisa hai? Bitcoin ka 4 hour chart dikhao. "
+                "Mujhe ek joke sunao yaar. Open Chrome and search for flights.")
+
+
 def _to_wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
     pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
     buf = io.BytesIO()
@@ -81,10 +89,20 @@ class STT:
         log.info("Loading Whisper '%s' (%s/%s)...", model_size, device, compute_type)
         self.model = WhisperModel(model_size, device=device, compute_type=compute_type, cpu_threads=cpu_threads)
 
+        self._groq = None
+        self._groq_off_until = 0.0
+        self._groq_prompt = _GROQ_PROMPT + (f" {vocabulary}." if vocabulary else "")
+        if engine == "groq":
+            from core.services import services
+            self._groq = services.get_groq()
+            if self._groq is not None:
+                log.info("STT: Groq Whisper, then Gemini, then local Whisper")
+            else:
+                log.warning("STT: GROQ_API_KEY not set - trying Gemini, then local Whisper")
         self._cloud = None
         self._cloud_prompt = _CLOUD_PROMPT + (f"\nWords and names that may appear: {vocabulary}" if vocabulary else "")
         self._cloud_off_until = 0.0
-        if engine == "cloud":
+        if engine in ("cloud", "groq"):
             from llm.gemini_client import GeminiClient
             client = GeminiClient(models=cloud_models or ["gemini-flash-lite-latest", "gemini-2.5-flash"],
                                   timeout_s=cloud_timeout_s, system_prompt=self._cloud_prompt)
@@ -104,6 +122,9 @@ class STT:
         ])]
         resp = self._cloud.generate(contents, system=self._cloud_prompt, temperature=0.0)
         return _clean(resp.text)
+
+    def _transcribe_groq(self, audio: np.ndarray) -> str | None:
+        return _clean(self._groq.transcribe(_to_wav_bytes(audio), prompt=self._groq_prompt))
 
     def _transcribe_local(self, audio: np.ndarray) -> str | None:
         segments, _info = self.model.transcribe(
@@ -127,6 +148,17 @@ class STT:
         audio = audio.astype(np.float32, copy=False)
         if float(np.sqrt(np.mean(audio ** 2))) < _SILENCE_RMS:
             return None
+
+        if self._groq is not None and time.time() >= self._groq_off_until:
+            t0 = time.perf_counter()
+            try:
+                text = self._transcribe_groq(audio)
+                self.last_engine = "groq"
+                log.debug("Groq STT %.2fs: %r", time.perf_counter() - t0, text)
+                return text
+            except Exception as e:  # noqa: BLE001 - offline, quota, timeout
+                self._groq_off_until = time.time() + 60
+                log.warning("Groq STT failed (%s) - skipping it for 60s", str(e)[:160])
 
         if self._cloud is not None and time.time() >= self._cloud_off_until:
             t0 = time.perf_counter()

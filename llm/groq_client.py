@@ -1,0 +1,294 @@
+"""
+llm/groq_client.py — Groq (OpenAI-compatible API) with the same interface the router and the
+agent loop use on GeminiClient, so Groq can be the main brain with Gemini as a backup.
+
+* The agent loop keeps its conversation as google.genai `Content` objects; they are converted to
+  OpenAI chat messages here, and Groq's replies are converted back (tool calls → FunctionCall
+  parts), so the loop doesn't care which provider answered.
+* Model chain with per-model cooldown on 429 / 413 / 5xx (Groq's free tier: ~1,000 requests/day
+  and 8,000 tokens/minute per model, so several models spread the load).
+* Raises GeminiUnavailable (the router's "brain unavailable" signal) when every model fails.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from typing import Iterator
+
+import requests
+
+from core.text import SentenceSplitter
+from llm.gemini_client import GeminiClient, GeminiUnavailable, build_system_prompt, parse_json_loose
+
+log = logging.getLogger(__name__)
+
+API = "https://api.groq.com/openai/v1"
+
+# Characters some models emit that TTS reads badly (narrow no-break spaces, math symbols)
+_SPEECH_FIX = str.maketrans({" ": " ", " ": " ", "‑": "-", " ": " ", "×": " x "})
+
+
+class _RetryableError(Exception):
+    def __init__(self, msg: str, cooldown: float) -> None:
+        super().__init__(msg)
+        self.cooldown = cooldown
+
+
+def _model_extras(model: str) -> dict:
+    if "gpt-oss" in model:
+        return {"reasoning_effort": "low", "include_reasoning": False}
+    if "qwen3" in model:
+        return {"reasoning_effort": "none"}
+    return {}
+
+
+def to_openai_messages(contents: list, system: str = "") -> list[dict]:
+    """google.genai Contents → OpenAI chat messages (tool calls and tool results included)."""
+    msgs: list[dict] = [{"role": "system", "content": system}] if system else []
+    pending_ids: list[str] = []
+    for c in contents:
+        parts = getattr(c, "parts", None) or []
+        if c.role == "model":
+            text = "".join(p.text for p in parts if p.text and not p.thought)
+            calls = []
+            for p in parts:
+                if p.function_call:
+                    cid = p.function_call.id or f"call_{uuid.uuid4().hex[:12]}"
+                    pending_ids.append(cid)
+                    calls.append({"id": cid, "type": "function", "function": {
+                        "name": p.function_call.name,
+                        "arguments": json.dumps(dict(p.function_call.args or {}), ensure_ascii=False)}})
+            msg: dict = {"role": "assistant", "content": text or None}
+            if calls:
+                msg["tool_calls"] = calls
+            if text or calls:
+                msgs.append(msg)
+            continue
+        texts = []
+        for p in parts:
+            if p.function_response:
+                fr = p.function_response
+                cid = fr.id or (pending_ids.pop(0) if pending_ids else f"call_{uuid.uuid4().hex[:12]}")
+                if fr.id and fr.id in pending_ids:
+                    pending_ids.remove(fr.id)
+                msgs.append({"role": "tool", "tool_call_id": cid,
+                             "content": json.dumps(fr.response, ensure_ascii=False, default=str)})
+            elif p.text:
+                texts.append(p.text)
+        if texts:
+            msgs.append({"role": "user", "content": "\n".join(texts)})
+    return msgs
+
+
+def to_openai_tools(tools: list) -> list[dict]:
+    out = []
+    for t in tools or []:
+        for d in getattr(t, "function_declarations", None) or []:
+            out.append({"type": "function", "function": {
+                "name": d.name, "description": d.description or "",
+                "parameters": d.parameters_json_schema or {"type": "object", "properties": {}}}})
+    return out
+
+
+class GroqClient:
+    def __init__(self, models: list[str] | None = None, api_key: str | None = None, timeout_s: float = 20.0,
+                 system_prompt: str | None = None) -> None:
+        self.models = list(models or ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"])
+        self.timeout_s = timeout_s
+        self.system_prompt = system_prompt or build_system_prompt()
+        self._api_key = (api_key or os.getenv("GROQ_API_KEY") or "").strip()
+        self._cooldown_until: dict[str, float] = {}
+        self._dead: set[str] = set()
+        self._lock = threading.Lock()
+        self.last_model_used: str | None = None
+
+    # ── plumbing ──────────────────────────────
+
+    @property
+    def available(self) -> bool:
+        return bool(self._api_key)
+
+    _contents = staticmethod(GeminiClient._contents)
+    _system = GeminiClient._system
+
+    def _candidates(self, prefer: str | None = None) -> list[str]:
+        now = time.time()
+        live = [m for m in self.models if m not in self._dead and self._cooldown_until.get(m, 0) <= now]
+        if prefer:
+            p = prefer.removeprefix("groq:")
+            if p in live:
+                live = [p] + [m for m in live if m != p]
+        return live
+
+    def _post(self, model: str, body: dict, stream: bool) -> requests.Response:
+        if not self._api_key:
+            raise GeminiUnavailable("GROQ_API_KEY is not set")
+        r = requests.post(f"{API}/chat/completions", json={"model": model, **_model_extras(model), **body,
+                                                            "stream": stream},
+                          headers={"Authorization": f"Bearer {self._api_key}"}, timeout=self.timeout_s, stream=stream)
+        if r.status_code in (429, 413) or r.status_code >= 500:
+            retry = r.headers.get("retry-after")
+            cooldown = float(retry) if retry and retry.replace(".", "", 1).isdigit() else 30.0
+            if "per day" in r.text or "TPD" in r.text or "RPD" in r.text:
+                cooldown = max(cooldown, 600.0)
+            raise _RetryableError(f"{r.status_code} {r.text[:160]}", min(cooldown, 3600.0))
+        if r.status_code == 404:
+            self._dead.add(model)
+            raise _RetryableError(f"404 model {model} not found", 0)
+        if r.status_code == 400 and "tool_use_failed" in r.text:
+            # the model produced a malformed tool call; another model may do better
+            raise _RetryableError(f"400 tool_use_failed {r.text[:120]}", 0)
+        if not r.ok:
+            raise GeminiUnavailable(f"Groq {model}: {r.status_code} {r.text[:200]}")
+        return r
+
+    def _fail(self, model: str, err: _RetryableError) -> None:
+        if err.cooldown:
+            self._cooldown_until[model] = time.time() + err.cooldown
+        log.warning("Groq model %s failed (%s) - cooling down %.0fs", model, str(err)[:140], err.cooldown)
+
+    @staticmethod
+    def _sse(r: requests.Response) -> Iterator[dict]:
+        # text/event-stream has no charset, so requests would decode it as Latin-1 ("â¯" for U+202F, "â¹" for ₹)
+        r.encoding = "utf-8"
+        for line in r.iter_lines(decode_unicode=True):
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return
+            try:
+                yield json.loads(data)
+            except json.JSONDecodeError:
+                continue
+
+    # ── agent turn (same contract as GeminiClient.stream_turn) ──
+
+    def stream_turn(self, contents: list, system: str, tools: list, thinking_budget: int | None = None,
+                    prefer: str | None = None) -> Iterator[tuple]:
+        from google.genai import types
+        messages = to_openai_messages(contents, system)
+        oa_tools = to_openai_tools(tools)
+        errors = []
+        for model in self._candidates(prefer):
+            yielded = False
+            try:
+                body = {"messages": messages, "max_tokens": 700, "temperature": 0.3}   # replies are spoken: short
+                if oa_tools:
+                    body["tools"] = oa_tools
+                r = self._post(model, body, stream=True)
+                splitter = SentenceSplitter()
+                text_parts: list[str] = []
+                calls: dict[int, dict] = {}
+                for chunk in self._sse(r):
+                    if chunk.get("error"):
+                        raise _RetryableError(str(chunk["error"])[:160], 20)
+                    usage = (chunk.get("x_groq") or {}).get("usage") or chunk.get("usage")
+                    if usage:
+                        log.info("Groq %s tokens: prompt=%s completion=%s", model, usage.get("prompt_tokens"),
+                                 usage.get("completion_tokens"))
+                    delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
+                    piece = (delta.get("content") or "").translate(_SPEECH_FIX)
+                    if piece:
+                        text_parts.append(piece)
+                        for s in splitter.feed(piece):
+                            yielded = True
+                            yield ("text", s)
+                    for tc in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(tc.get("index", 0), {"id": None, "name": "", "args": ""})
+                        slot["id"] = tc.get("id") or slot["id"]
+                        fn = tc.get("function") or {}
+                        slot["name"] += fn.get("name") or ""
+                        slot["args"] += fn.get("arguments") or ""
+                for s in splitter.flush():
+                    yielded = True
+                    yield ("text", s)
+                parts = []
+                if text_parts:
+                    parts.append(types.Part.from_text(text="".join(text_parts)))
+                for i in sorted(calls):
+                    c = calls[i]
+                    try:
+                        args = json.loads(c["args"]) if c["args"].strip() else {}
+                    except json.JSONDecodeError:
+                        args = {}
+                    fc = types.FunctionCall(name=c["name"], args=args if isinstance(args, dict) else {},
+                                            id=c["id"] or f"call_{uuid.uuid4().hex[:12]}")
+                    parts.append(types.Part(function_call=fc))
+                    yielded = True
+                    yield ("call", fc)
+                if not parts:
+                    errors.append(f"{model}: empty turn")
+                    continue
+                self.last_model_used = f"groq:{model}"
+                yield ("done", types.Content(role="model", parts=parts))
+                return
+            except GeneratorExit:
+                raise
+            except _RetryableError as e:
+                if yielded:
+                    raise GeminiUnavailable(f"groq {model} broke mid-turn: {e}") from e
+                self._fail(model, e)
+                errors.append(f"{model}: {str(e)[:100]}")
+            except (requests.RequestException, GeminiUnavailable) as e:
+                if yielded:
+                    raise GeminiUnavailable(f"groq {model} broke mid-turn: {e}") from e
+                self._cooldown_until[model] = time.time() + 20
+                errors.append(f"{model}: {str(e)[:100]}")
+        raise GeminiUnavailable("Groq: " + ("; ".join(errors) or "all models cooling down"))
+
+    # ── chat (same contract as GeminiClient) ──
+
+    def stream_chat(self, prompt: str, history: list[dict] | None = None, memory_context: str = "",
+                    extra_system: str = "") -> Iterator[str]:
+        contents = self._contents(prompt, history)
+        system = self._system(memory_context, extra_system)
+        for kind, val in self.stream_turn(contents, system=system, tools=[]):
+            if kind == "text":
+                yield val
+
+    def chat(self, prompt: str, history: list[dict] | None = None, memory_context: str = "",
+             extra_system: str = "") -> str:
+        text = " ".join(self.stream_chat(prompt, history, memory_context, extra_system)).strip()
+        if not text:
+            raise GeminiUnavailable("Groq returned an empty response")
+        return text
+
+    def generate_json(self, prompt: str, system: str | None = None, schema: dict | None = None):
+        errors = []
+        for model in self._candidates():
+            try:
+                body = {"messages": ([{"role": "system", "content": system}] if system else [])
+                        + [{"role": "user", "content": prompt}],
+                        "response_format": {"type": "json_object"}, "max_tokens": 1024, "temperature": 0}
+                r = self._post(model, body, stream=False)
+                self.last_model_used = f"groq:{model}"
+                return parse_json_loose(r.json()["choices"][0]["message"].get("content") or "")
+            except _RetryableError as e:
+                self._fail(model, e)
+                errors.append(str(e)[:100])
+        raise GeminiUnavailable("Groq: " + "; ".join(errors))
+
+    def transcribe(self, wav: bytes, prompt: str = "", model: str = "whisper-large-v3-turbo",
+                   language: str | None = None, timeout: float = 10.0) -> str:
+        """Speech-to-text with Groq's hosted Whisper."""
+        if not self._api_key:
+            raise GeminiUnavailable("GROQ_API_KEY is not set")
+        data = {"model": model, "response_format": "json", "temperature": "0"}
+        if prompt:
+            data["prompt"] = prompt[:800]
+        if language:
+            data["language"] = language
+        r = requests.post(f"{API}/audio/transcriptions", headers={"Authorization": f"Bearer {self._api_key}"},
+                          files={"file": ("audio.wav", wav, "audio/wav")}, data=data, timeout=timeout)
+        if not r.ok:
+            raise GeminiUnavailable(f"Groq STT {r.status_code}: {r.text[:160]}")
+        return (r.json().get("text") or "").strip()
+
+
+__all__ = ["GroqClient", "to_openai_messages", "to_openai_tools"]
