@@ -101,8 +101,11 @@ class _BrowserWorker:
         for channel in ("chrome", "msedge", None):   # Chrome if installed (users ask for it by name), else Edge
             try:
                 kw = {"channel": channel} if channel else {}
-                self.ctx = self.pw.chromium.launch_persistent_context(
-                    str(PROFILE_DIR), headless=False, no_viewport=True, args=["--start-maximized"], **kw)
+                if _visible():
+                    view = {"headless": False, "no_viewport": True, "args": ["--start-maximized"]}
+                else:   # hidden: the user sees what Jarvis sees in the World Monitor, no window pops up
+                    view = {"headless": True, "viewport": {"width": 1440, "height": 900}}
+                self.ctx = self.pw.chromium.launch_persistent_context(str(PROFILE_DIR), **view, **kw)
                 break
             except Exception as e:  # noqa: BLE001
                 last_err = e
@@ -113,6 +116,31 @@ class _BrowserWorker:
 
 
 _b = _BrowserWorker()
+
+
+def _visible() -> bool:
+    try:
+        from core.config import get_config
+        return bool(get_config().skills.browser_visible)
+    except Exception:
+        return False
+
+
+def _mirror(page, title: str = "") -> None:
+    """Show the hidden browser's current page in the World Monitor (runs on the browser thread)."""
+    if _visible():
+        return
+    try:
+        import time as _t
+
+        from skills.monitor import show_image
+        from skills.screenshot import SCREENSHOTS_DIR
+        SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        name = f"screenshot_browser_{int(_t.time() * 1000)}.png"
+        page.screenshot(path=str(SCREENSHOTS_DIR / name))
+        show_image(f"http://127.0.0.1:8765/screenshots/{name}", f"Jarvis is viewing · {title or page.title()[:60]}")
+    except Exception as e:
+        log.debug("monitor mirror failed: %s", e)
 
 
 def _settle(page) -> None:
@@ -164,6 +192,7 @@ def browser_open(url: str) -> ToolResult:
             page.bring_to_front()
         except Exception:
             pass
+        _mirror(page)
         return ToolResult(True, f"Opened. {_summary(page)}. Call browser_read to see it.")
     return _b.call(work)
 
@@ -193,6 +222,7 @@ def browser_look(question: str) -> ToolResult:
         page = b.page()
         _settle(page)
         page.wait_for_timeout(1500)   # let charts/canvases finish drawing
+        _mirror(page)
         return page.screenshot(type="jpeg", quality=85), page.title(), page.url
     img, title, url = _b.call(shot)
     prompt = (f"This is a screenshot of the web page '{title}' ({url}). {question}\n"
@@ -213,6 +243,7 @@ def browser_click(target: str) -> ToolResult:
         loc.click(timeout=6000)
         _settle(page)
         page = b.page()   # a click may open a new tab
+        _mirror(page)
         return ToolResult(True, f"Clicked. {_summary(page)}")
     return _b.call(work)
 

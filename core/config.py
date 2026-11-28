@@ -131,6 +131,9 @@ class SkillsCfg(_Section):
     # Every sub-folder here is also a project ("open <folder> in VS Code")
     projects_root: str | None = None
     contacts_file: str = "data/contacts.json"
+    # Jarvis's own browser (reading pages, chart analysis). False = hidden; what it sees is shown
+    # in the World Monitor. True = a visible Chrome/Edge window.
+    browser_visible: bool = False
 
 
 class ProactiveCfg(_Section):

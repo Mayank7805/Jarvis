@@ -14,7 +14,8 @@ import re
 GROUPS: dict[str, tuple[str, ...]] = {
     "core": ("live_price", "web_lookup", "system_info", "top_processes", "open_app", "open_url", "web_search",
              "read_screen", "take_screenshot", "remember_fact", "recall_fact", "weather", "news", "set_volume",
-             "play_music", "music_control", "set_timer", "clipboard"),
+             "play_music", "music_control", "set_timer", "clipboard",
+             "my_location", "enable_location", "show_on_map", "show_in_monitor", "close_monitor_view"),
     "desktop": ("list_windows", "window_action", "read_window", "click_element", "set_text", "click_on_screen",
                 "type_text", "new_document", "press_keys", "wait"),
     "browser": ("browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key",

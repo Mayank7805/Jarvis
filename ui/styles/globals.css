@@ -1474,3 +1474,19 @@ body::before {
 .mode-minimal .main-content { flex: 0 0 auto; padding: 10px 0; transform: scale(0.7); }
 .mode-minimal .transcript { flex: 1; }
 .coding .orb-container { opacity: 0.85; }
+
+/* World Monitor: embedded viewer (Google Maps, YouTube, what Jarvis's hidden browser sees) */
+.wm2-viewer { position: absolute; inset: 0; z-index: 800; display: flex; flex-direction: column;
+  background: #05070b; border: 1px solid rgba(0,212,255,0.35); box-shadow: inset 0 0 24px rgba(0,212,255,0.12); }
+.wm2-viewer__bar { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px;
+  border-bottom: 1px solid rgba(0,212,255,0.2); font-size: 10px; letter-spacing: 2px; color: var(--accent-cyan); }
+.wm2-viewer__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wm2-viewer__close { background: rgba(0,212,255,0.08); border: 1px solid rgba(0,212,255,0.4); color: var(--accent-cyan);
+  font-family: var(--font-mono); font-size: 10px; padding: 2px 8px; cursor: pointer; }
+.wm2-viewer__close:hover { background: rgba(0,212,255,0.2); }
+.wm2-viewer__close--map { position: absolute; top: 8px; right: 8px; z-index: 800; }
+.wm2-viewer__frame { flex: 1; width: 100%; border: 0; background: #000; }
+.wm2-viewer__img { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
+.wm2-loc-tip { background: rgba(5,7,11,0.92) !important; color: #e8f9ff !important; border: 1px solid #00d4ff !important;
+  font-family: var(--font-mono); font-size: 11px; letter-spacing: 1px; box-shadow: 0 0 12px rgba(0,212,255,0.35) !important; }
+.wm2-loc-tip::before { border-top-color: #00d4ff !important; }

@@ -18,6 +18,9 @@ export interface WorldMonitorData { type: string; payload: Record<string, any> }
 export interface ProactiveAlert { id: number; type: string; message: string; severity: "info" | "warning" | "critical" }
 export interface Toast { id: number; message: string; kind: "error" | "info" }
 export interface TranscriptLine { id: number; role: "user" | "jarvis"; text: string; partial?: boolean }
+export interface MonitorView { kind: "embed" | "image"; url: string; title: string }
+export interface MonitorLocation { lat: number; lon: number; accuracy_m: number; label: string; approximate: boolean }
+export interface MonitorState { view: MonitorView | null; location: MonitorLocation | null }
 export interface AgentStep { index: number; tool: string; args: Record<string, any>; status: "running" | "ok" | "failed" | "confirm"; message: string }
 export interface AgentRun {
   active: boolean;
@@ -49,6 +52,7 @@ export interface JarvisState {
   confirmPrompt: string;
   agentStep: string;
   agent: AgentRun;
+  monitor: MonitorState;
 }
 
 const NO_AGENT: AgentRun = { active: false, goal: "", plan: "", thoughts: [], steps: [], outcome: "" };
@@ -69,6 +73,7 @@ const INITIAL: JarvisState = {
   systemInfo: { cpu: 0, ram: 0, battery: -1 }, skillMatched: "",
   worldMonitor: { type: "idle", payload: {} }, dashboardOpen: false, expandedNewsIndex: null, expandedSummary: "",
   alerts: [], toasts: [], uiMode: "normal", codingMode: false, confirmPrompt: "", agentStep: "", agent: NO_AGENT,
+  monitor: { view: null, location: null },
 };
 
 export const API = "http://127.0.0.1:8765";
@@ -80,6 +85,7 @@ export interface JarvisApi extends JarvisState {
   activate: () => void;
   stopSpeaking: () => void;
   stopAgent: () => void;
+  closeMonitor: () => void;
   dismissAlert: (id: number) => void;
   dismissToast: (id: number) => void;
   closeDashboard: () => void;
@@ -178,6 +184,12 @@ export function useJarvis(): JarvisApi {
                      confirmPrompt: s.confirmPrompt && d.text !== s.confirmPrompt ? "" : s.confirmPrompt };
           case "confirm_request":
             return { ...s, confirmPrompt: d.prompt || "" };
+          case "monitor_view":
+            return { ...s, monitor: { ...s.monitor, view: { kind: d.kind === "image" ? "image" : "embed", url: d.url || "", title: d.title || "" } } };
+          case "monitor_location":
+            return { ...s, monitor: { view: null, location: { lat: d.lat, lon: d.lon, accuracy_m: d.accuracy_m ?? 0, label: d.label || "", approximate: !!d.approximate } } };
+          case "monitor_close":
+            return { ...s, monitor: { view: null, location: null } };
           case "agent_start":
             return { ...s, agent: { ...NO_AGENT, active: true, goal: d.goal || "" } };
           case "agent_plan":
@@ -243,6 +255,7 @@ export function useJarvis(): JarvisApi {
     activate: () => { send({ type: "activate" }); },
     stopSpeaking: () => { send({ type: "stop" }); },
     stopAgent: () => { send({ type: "stop" }); },
+    closeMonitor: () => setState((s) => ({ ...s, monitor: { view: null, location: null } })),
     dismissAlert: (id) => setState((s) => ({ ...s, alerts: s.alerts.filter((a) => a.id !== id) })),
     dismissToast: (id) => setState((s) => ({ ...s, toasts: s.toasts.filter((t) => t.id !== id) })),
     closeDashboard: () => { setState((s) => ({ ...s, dashboardOpen: false })); send({ type: "command", text: "close dashboard", speak: false }); },

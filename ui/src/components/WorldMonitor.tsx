@@ -11,10 +11,10 @@ import React, { useEffect, useRef, useState, useMemo, useCallback, Component } f
 import { motion } from "framer-motion";
 import { API } from "../hooks/useJarvis";
 import { MarketPanel } from "./MarketPanel";
-import type { WorldMonitorData, SystemInfo, JarvisStatus } from "../hooks/useJarvis";
+import type { WorldMonitorData, SystemInfo, JarvisStatus, MonitorState, MonitorView, MonitorLocation } from "../hooks/useJarvis";
 // Leaflet CSS is loaded via <link> tag in index.html
 
-import { MapContainer, TileLayer, CircleMarker, Popup, useMap } from "react-leaflet";
+import { MapContainer, TileLayer, CircleMarker, Circle, Popup, Tooltip, useMap } from "react-leaflet";
 
 // ── Error Boundary ───────────────────────────────
 
@@ -52,6 +52,8 @@ interface WorldMonitorProps {
   systemInfo: SystemInfo;
   status: JarvisStatus;
   marketKey?: unknown;   // changes after each turn / alert so the market panel refreshes
+  monitor?: MonitorState;
+  onCloseMonitor?: () => void;
 }
 
 interface GeoMarker {
@@ -179,9 +181,62 @@ function PulsingMarker({ marker }: { marker: GeoMarker }) {
   );
 }
 
+// ── Location focus: fly to the user's position, show accuracy ──
+
+function FocusController({ focus }: { focus: MonitorLocation | null }) {
+  const map = useMap();
+  useEffect(() => {
+    if (focus) {
+      map.setMaxZoom(16);
+      map.flyTo([focus.lat, focus.lon], focus.approximate ? 10 : 15, { duration: 2.2 });
+    } else {
+      map.flyTo([20, 0], 2, { duration: 1.2 });
+    }
+  }, [focus, map]);
+  return null;
+}
+
+function LocationMarker({ focus }: { focus: MonitorLocation }) {
+  return (
+    <>
+      {focus.accuracy_m > 0 && (
+        <Circle center={[focus.lat, focus.lon]} radius={focus.accuracy_m}
+          pathOptions={{ color: "#00d4ff", fillColor: "#00d4ff", fillOpacity: 0.12, weight: 1 }} />
+      )}
+      <CircleMarker center={[focus.lat, focus.lon]} radius={7}
+        pathOptions={{ color: "#ffffff", fillColor: "#00d4ff", fillOpacity: 1, weight: 2, className: "wm2-marker-pulse" }}>
+        <Tooltip permanent direction="top" offset={[0, -8]} className="wm2-loc-tip">
+          {focus.approximate ? "≈ " : ""}{focus.label || "YOU ARE HERE"}
+          {focus.accuracy_m > 0 ? ` · ±${Math.round(focus.accuracy_m)} m` : ""}
+        </Tooltip>
+      </CircleMarker>
+    </>
+  );
+}
+
+// ── Embedded viewer (Google Maps, YouTube, what Jarvis's browser sees) ──
+
+function MonitorViewer({ view, onClose }: { view: MonitorView; onClose?: () => void }) {
+  return (
+    <div className="wm2-viewer">
+      <div className="wm2-viewer__bar">
+        <span className="wm2-viewer__title">◆ {view.title || "VIEW"}</span>
+        {onClose && <button className="wm2-viewer__close" onClick={onClose} title="Back to world map">✕</button>}
+      </div>
+      {view.kind === "image"
+        ? <img className="wm2-viewer__img" src={view.url} alt={view.title} />
+        : <iframe className="wm2-viewer__frame" src={view.url} title={view.title}
+            allow="autoplay; encrypted-media; picture-in-picture; fullscreen" referrerPolicy="strict-origin-when-cross-origin" />}
+    </div>
+  );
+}
+
 // ── Map Section ──────────────────────────────────
 
-function MapSection({ markers, flashSection }: { markers: GeoMarker[]; flashSection: string | null }) {
+function MapSection({ markers, flashSection, monitor, onCloseMonitor }: {
+  markers: GeoMarker[]; flashSection: string | null; monitor?: MonitorState; onCloseMonitor?: () => void;
+}) {
+  const focus = monitor?.location ?? null;
   return (
     <div className={`wm2-map ${flashSection === "map" ? "wm2-flash" : ""}`}>
       <MapErrorBoundary>
@@ -195,7 +250,7 @@ function MapSection({ markers, flashSection }: { markers: GeoMarker[]; flashSect
           dragging={true}
           doubleClickZoom={false}
           minZoom={2}
-          maxZoom={6}
+          maxZoom={focus ? 16 : 6}
           style={{ width: "100%", height: "100%", background: "#0a0a0f" }}
         >
           <MapDefaults />
@@ -203,11 +258,22 @@ function MapSection({ markers, flashSection }: { markers: GeoMarker[]; flashSect
             url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}" /* keyless dark tiles (CARTO now requires an API key) */
             attribution=""
           />
-          {markers.map((marker: GeoMarker) => (
+          {focus && (
+            <TileLayer
+              url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}" /* street and place names */
+              attribution=""
+            />
+          )}
+          <FocusController focus={focus} />
+          {focus ? <LocationMarker focus={focus} /> : markers.map((marker: GeoMarker) => (
             <PulsingMarker key={marker.id} marker={marker} />
           ))}
         </MapContainer>
       </MapErrorBoundary>
+      {monitor?.view && <MonitorViewer view={monitor.view} onClose={onCloseMonitor} />}
+      {focus && !monitor?.view && onCloseMonitor && (
+        <button className="wm2-viewer__close wm2-viewer__close--map" onClick={onCloseMonitor} title="Back to world view">✕</button>
+      )}
       <div className="wm2-map__label">GLOBAL INTELLIGENCE OVERLAY</div>
     </div>
   );
@@ -270,7 +336,7 @@ function MetricBar({ label, value, unit = "%" }: { label: string; value: number;
 //  MAIN COMPONENT
 // ══════════════════════════════════════════════════
 
-export function WorldMonitor({ data, systemInfo, status, marketKey }: WorldMonitorProps) {
+export function WorldMonitor({ data, systemInfo, status, marketKey, monitor, onCloseMonitor }: WorldMonitorProps) {
   const { type, payload } = data;
   const [dynamicMarkers, setDynamicMarkers] = useState<GeoMarker[]>([]);
   const [headlines, setHeadlines] = useState<NewsHeadline[]>([]);
@@ -364,7 +430,7 @@ export function WorldMonitor({ data, systemInfo, status, marketKey }: WorldMonit
       </div>
 
       {/* ── Section 1: World Map ── */}
-      <MapSection markers={allMarkers} flashSection={flashSection} />
+      <MapSection markers={allMarkers} flashSection={flashSection} monitor={monitor} onCloseMonitor={onCloseMonitor} />
 
       {/* ── Section 2: News Feed ── */}
       <div className={`wm2-news ${flashSection === "news" ? "wm2-flash" : ""}`}>

@@ -55,7 +55,18 @@ _COMPOUND = re.compile(r"\b(and|then|after that|also|aur|phir|fir|uske baad|but|
 _MAX_SIMPLE_WORDS = 8   # longer utterances are conversation, not commands
 
 
+# Things to look at belong in the HUD's World Monitor, not a browser window, unless the user names a browser.
+_SHOW_IN_HUD = re.compile(r"\b(maps?|google maps|youtube|video|location|street ?view)\b", re.I)
+_NAMES_BROWSER = re.compile(r"\b(chrome|browser|edge|firefox|brave)\b", re.I)
+_OPENS_BROWSER = {"open_url", "open_app", "web_search", "find_files"}
+
+
 def _is_simple_command(steps: list[dict], low: str) -> bool:
+    if (steps and steps[0]["tool"] in _OPENS_BROWSER and _SHOW_IN_HUD.search(low)
+            and not _NAMES_BROWSER.search(low)):
+        return False   # let the agent show it in the World Monitor
+    if steps and steps[0]["tool"] == "open_app" and " in " in str(steps[0]["args"].get("name", "")):
+        return False   # "open youtube in chrome" is a site in a browser, not an app called that
     return (len(steps) == 1 and steps[0]["tool"] not in _NEEDS_THINKING and not _COMPOUND.search(low)
             and len(low.split()) <= _MAX_SIMPLE_WORDS)
 

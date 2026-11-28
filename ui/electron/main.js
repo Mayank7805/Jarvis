@@ -176,6 +176,14 @@ function setupIPC() {
 app.on("second-instance", showWindow);
 
 app.whenReady().then(() => {
+  // YouTube refuses to play embeds without a referring page (error 153); the HUD is a local file,
+  // so give embed requests a referrer.
+  require("electron").session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ["https://www.youtube.com/embed/*", "https://www.youtube-nocookie.com/embed/*"] },
+    (details, callback) => {
+      details.requestHeaders["Referer"] = "https://www.youtube.com/";
+      callback({ requestHeaders: details.requestHeaders });
+    });
   createWindow();
   setupIPC();
   if (SHOT || HEADLESS) return;

@@ -362,7 +362,16 @@ def _price(c: str) -> Step | None:
     return {"tool": "live_price", "args": {"asset": asset}} if asset else None
 
 
-_CLAUSE_PARSERS = (_misc, _price, _market,_volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
+_LOCATION_Q = re.compile(r"\b(my (current |exact |live )?location|where am i|where i am|meri (current )?location|"
+                         r"mera location|main kaha?n? (hu|hoon)|my coordinates|current location)\b")
+
+
+def _location(c: str) -> Step | None:
+    """'where am I', 'show me my location' -> my_location (Windows location, shown on the HUD map)."""
+    return {"tool": "my_location", "args": {}} if _LOCATION_Q.search(c) else None
+
+
+_CLAUSE_PARSERS = (_location, _misc, _price, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
                    _music, _files, _keys, _search)
 
 

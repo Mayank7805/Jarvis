@@ -248,6 +248,26 @@ def build_registry() -> ToolRegistry:
     add(Tool("play_music", "Play a song/artist/genre from YouTube.", _s(query=STR), player.play))
     add(Tool("music_control", "Pause, resume, stop, louder or quieter music.",
              _s(action={"type": "string", "enum": ["pause", "resume", "stop", "louder", "quieter"]}), player.control))
+    # ── Location + showing things in the HUD's World Monitor (not in a browser) ──
+    from skills import location, monitor
+    add(Tool("my_location", "The user's current location from Windows location services (Wi-Fi/GPS, ~10-200 m), "
+             "with the nearby address; marks it on the World Monitor map. Use for 'where am I', 'my location'.",
+             _s(), location.my_location))
+    add(Tool("enable_location", "Turn on Windows location services for Jarvis (user + desktop apps; flips the "
+             "Settings switch if the system-wide one is off). Use when my_location says location is off.",
+             _s(), location.enable_location, safety=Safety.CONFIRM,
+             confirm_text=lambda a: "Location services are off. Shall I turn them on?"))
+    add(Tool("show_on_map", "Show a place or coordinates on a map INSIDE the World Monitor (default Google Maps "
+             "embedded; provider 'hud' = Jarvis's own dark map). Use for 'open Google Maps', 'show X on the map'.",
+             _s(**{"place?": OPT_STR, "lat?": {"type": "number"}, "lon?": {"type": "number"},
+                   "zoom?": {"type": "integer", "minimum": 2, "maximum": 20},
+                   "provider?": {"type": "string", "enum": ["google", "hud"]}}), location.show_on_map))
+    add(Tool("show_in_monitor", "Show a YouTube video (link or youtube_search words), a Google Maps link or an "
+             "image INSIDE the World Monitor. Default way to show the user things; it says if a site can't be embedded.",
+             _s(**{"url?": OPT_STR, "youtube_search?": OPT_STR, "title?": OPT_STR}), monitor.show_in_monitor))
+    add(Tool("close_monitor_view", "Close what's shown in the World Monitor and return to the world map.",
+             _s(), monitor.close_monitor_view))
+
     from skills.live_data import live_price
     add(Tool("live_price", "Exact live price from market feeds (Binance / Yahoo Finance) with time and source: "
              "currencies (USD to INR = 'USDINR'), crypto, gold/silver/crude, indices (Nifty, Sensex), stocks "
@@ -307,11 +327,14 @@ def build_registry() -> ToolRegistry:
     # Orders always need a "yes". When trading is off the call runs straight away and just says so,
     # rather than asking for a confirmation that can't lead anywhere.
     trade_safety = lambda _args: Safety.CONFIRM if market.trading_enabled() else Safety.SAFE  # noqa: E731
+    # An order with impossible levels (stop above target on a buy) fails at once with the reason, no "yes" asked.
+    order_safety = lambda a: Safety.SAFE if market.check_order_levels(  # noqa: E731
+        str(a.get("side", "")), a.get("stop_loss"), a.get("take_profit")) else trade_safety(a)
     price = {"type": "number", "exclusiveMinimum": 0}
     add(Tool("market_order", "Place a buy or sell order through the user's trading service.",
              _s(symbol=sym, side={"type": "string", "enum": ["buy", "sell"]},
                 **{"size?": price, "stop_loss?": price, "take_profit?": price}),
-             market.place_order, safety=Safety.CONFIRM, safety_fn=trade_safety, confirm_text=market.describe_order))
+             market.place_order, safety=Safety.CONFIRM, safety_fn=order_safety, confirm_text=market.describe_order))
     add(Tool("market_positions", "Open trading positions and their profit/loss.", _s(), market.positions))
     add(Tool("market_close", "Close the open position on an asset.", _s(symbol=sym), market.close_position,
              safety=Safety.CONFIRM, safety_fn=trade_safety,

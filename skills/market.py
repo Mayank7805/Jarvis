@@ -369,8 +369,26 @@ def describe_order(args: dict) -> str:
     return s + "? Say yes to confirm."
 
 
+def check_order_levels(side: str, stop_loss: float | None, take_profit: float | None) -> str | None:
+    """A buy's stop must be below its target, a sell's above. Returns the problem, or None if fine.
+    (A bearish prediction's levels pasted onto a buy order would otherwise go through.)"""
+    if stop_loss is None or take_profit is None:
+        return None
+    s = side.lower()
+    if s == "buy" and stop_loss >= take_profit:
+        return (f"Those levels are for a sell, not a buy: stop loss {_fmt(stop_loss)} is above the target "
+                f"{_fmt(take_profit)}. For a buy the stop goes below the entry and the target above it.")
+    if s == "sell" and stop_loss <= take_profit:
+        return (f"Those levels are for a buy, not a sell: stop loss {_fmt(stop_loss)} is below the target "
+                f"{_fmt(take_profit)}. For a sell the stop goes above the entry and the target below it.")
+    return None
+
+
 def place_order(symbol: str, side: str, size: float | None = None, stop_loss: float | None = None,
                 take_profit: float | None = None) -> ToolResult:
+    bad = check_order_levels(side, stop_loss, take_profit)
+    if bad:
+        return ToolResult(False, bad)
     if not trading_enabled():
         return ToolResult(False, "Trading is turned off. Set market trading_enabled to true in the config to allow orders.")
     client, _, _ = _get()
