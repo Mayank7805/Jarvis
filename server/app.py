@@ -71,15 +71,18 @@ manager = ConnectionManager()
 
 
 async def _system_info_loop() -> None:
+    from llm.router import Connectivity
     psutil.cpu_percent(interval=None)
     proc = psutil.Process()
+    net = Connectivity(ttl=20)   # cached TCP check; the HUD shows "NET DOWN" when it fails
     while True:
         try:
             b = psutil.sensors_battery()
+            online = await asyncio.to_thread(net.online)
             await manager.broadcast({"event": "system_info", "data": {
                 "cpu": psutil.cpu_percent(interval=None), "ram": psutil.virtual_memory().percent,
                 "battery": int(b.percent) if b else -1, "charging": bool(b and b.power_plugged),
-                "jarvis_mb": round(proc.memory_info().rss / 1e6)}})
+                "jarvis_mb": round(proc.memory_info().rss / 1e6), "online": online}})
         except Exception as e:
             log.debug("system_info broadcast failed: %s", e)
         await asyncio.sleep(5)

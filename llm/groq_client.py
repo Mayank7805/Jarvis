@@ -275,7 +275,7 @@ class GroqClient:
         raise GeminiUnavailable("Groq: " + "; ".join(errors))
 
     def transcribe(self, wav: bytes, prompt: str = "", model: str = "whisper-large-v3-turbo",
-                   language: str | None = None, timeout: float = 10.0) -> str:
+                   language: str | None = None, timeout: float = 6.0) -> str:
         """Speech-to-text with Groq's hosted Whisper."""
         if not self._api_key:
             raise GeminiUnavailable("GROQ_API_KEY is not set")

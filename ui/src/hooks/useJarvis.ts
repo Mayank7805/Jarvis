@@ -13,7 +13,7 @@ export type JarvisStatus =
 
 export type UiMode = "normal" | "dark" | "minimal" | "hidden";
 
-export interface SystemInfo { cpu: number; ram: number; battery: number; charging?: boolean; jarvis_mb?: number }
+export interface SystemInfo { cpu: number; ram: number; battery: number; charging?: boolean; jarvis_mb?: number; online?: boolean }
 export interface WorldMonitorData { type: string; payload: Record<string, any> }
 export interface ProactiveAlert { id: number; type: string; message: string; severity: "info" | "warning" | "critical" }
 export interface Toast { id: number; message: string; kind: "error" | "info" }
@@ -201,7 +201,7 @@ export function useJarvis(): JarvisApi {
           case "skill_matched":
             return { ...s, skillMatched: d.skill || "" };
           case "system_info":
-            return { ...s, systemInfo: { cpu: d.cpu ?? 0, ram: d.ram ?? 0, battery: d.battery ?? -1, charging: d.charging, jarvis_mb: d.jarvis_mb } };
+            return { ...s, systemInfo: { cpu: d.cpu ?? 0, ram: d.ram ?? 0, battery: d.battery ?? -1, charging: d.charging, jarvis_mb: d.jarvis_mb, online: d.online } };
           case "content_update":
             return { ...s, worldMonitor: { type: d.type || "idle", payload: d.payload || {} } };
           case "open_dashboard":

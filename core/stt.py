@@ -52,6 +52,16 @@ _GROQ_PROMPT = ("Jarvis, notepad kholo. Aaj ka weather kaisa hai? Bitcoin ka 4 h
                 "Mujhe ek joke sunao yaar. Open Chrome and search for flights.")
 
 
+def _is_network_error(e: Exception) -> bool:
+    """Connection refused / DNS / TLS handshake / timeouts, as opposed to an API answer like 429."""
+    import requests
+    if isinstance(e, (requests.ConnectionError, requests.Timeout, TimeoutError, OSError)):
+        return True
+    msg = str(e).lower()
+    return any(s in msg for s in ("timed out", "handshake", "getaddrinfo", "connection aborted",
+                                  "max retries exceeded", "connection reset", "name resolution"))
+
+
 def _to_wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
     pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
     buf = io.BytesIO()
@@ -158,7 +168,13 @@ class STT:
                 return text
             except Exception as e:  # noqa: BLE001 - offline, quota, timeout
                 self._groq_off_until = time.time() + 60
-                log.warning("Groq STT failed (%s) - skipping it for 60s", str(e)[:160])
+                if _is_network_error(e):
+                    # The connection itself is down or crawling: Gemini sits behind the same network, and
+                    # trying it too left Jarvis stuck on "transcribing" for ~40 s. Go straight to local Whisper.
+                    self._cloud_off_until = time.time() + 60
+                    log.warning("Groq STT network failure (%s) - local Whisper for 60s", str(e)[:120])
+                else:
+                    log.warning("Groq STT failed (%s) - skipping it for 60s", str(e)[:160])
 
         if self._cloud is not None and time.time() >= self._cloud_off_until:
             t0 = time.perf_counter()

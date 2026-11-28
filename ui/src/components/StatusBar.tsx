@@ -12,9 +12,10 @@ interface StatusBarProps {
   codingMode: boolean;
   voiceEnabled: boolean;
   jarvisMb?: number;
+  online?: boolean;
 }
 
-export function StatusBar({ isConnected, skillMatched, codingMode, voiceEnabled, jarvisMb }: StatusBarProps) {
+export function StatusBar({ isConnected, skillMatched, codingMode, voiceEnabled, jarvisMb, online }: StatusBarProps) {
   const [time, setTime] = useState(formatTime());
 
   useEffect(() => {
@@ -29,6 +30,9 @@ export function StatusBar({ isConnected, skillMatched, codingMode, voiceEnabled,
         <div className={`connection-dot ${isConnected ? "connected" : "disconnected"}`} />
         <span className="connection-label">{isConnected ? "CORE ONLINE" : "CORE OFFLINE"}</span>
         {isConnected && !voiceEnabled && <span className="skill-badge skill-badge--warn">MIC OFF · TEXT ONLY</span>}
+        {isConnected && online === false && (
+          <span className="skill-badge skill-badge--warn" title="No internet: cloud brain, voice and live data are unavailable; offline fallbacks in use">NET DOWN · OFFLINE MODE</span>
+        )}
         {codingMode && <span className="skill-badge skill-badge--mode">CODING MODE</span>}
         {jarvisMb ? <span className="status-bar__mem" title="Jarvis backend memory">{jarvisMb} MB</span> : null}
         <AnimatePresence>

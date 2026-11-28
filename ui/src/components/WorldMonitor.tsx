@@ -280,25 +280,32 @@ export function WorldMonitor({ data, systemInfo, status, marketKey }: WorldMonit
   // only this widget falls back to placeholders.
   useEffect(() => {
     let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Every 5 min when it works; every 30 s while the feed is down or empty (e.g. after a network blip).
+    const schedule = (ok: boolean) => { if (alive) timer = setTimeout(load, ok ? 5 * 60 * 1000 : 30 * 1000); };
     const load = async () => {
+      const ok = await fetchOnce();
+      schedule(ok);
+    };
+    const fetchOnce = async (): Promise<boolean> => {
       try {
         const r = await fetch(`${API}/world-data`);
         if (!r.ok) throw new Error(String(r.status));
         const d = await r.json();
-        if (!alive || !Array.isArray(d.news) || d.news.length === 0) return;
+        if (!alive || !Array.isArray(d.news) || d.news.length === 0) return false;
         const list: NewsHeadline[] = d.news.map((a: any) => ({
           title: a.title || "", source: a.source || "WIRE", image: a.urlToImage || "", url: a.url || "",
           timestamp: a.publishedAt ? new Date(a.publishedAt).toLocaleTimeString("en-IN", { hour12: false, hour: "2-digit", minute: "2-digit" }) : "",
         }));
         setHeadlines((prev) => (prev.length && !prev[0].image ? prev : list));
         setDynamicMarkers(generateNewsMarkers(list));
+        return true;
       } catch {
-        /* keep placeholders */
+        return false;   /* keep placeholders, retry soon */
       }
     };
     load();
-    const t = setInterval(load, 5 * 60 * 1000);
-    return () => { alive = false; clearInterval(t); };
+    return () => { alive = false; if (timer) clearTimeout(timer); };
   }, []);
 
   // Process incoming content updates

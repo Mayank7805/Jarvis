@@ -77,7 +77,7 @@ export function App() {
       </div>
 
       <StatusBar isConnected={j.isConnected} skillMatched={j.skillMatched} codingMode={j.codingMode}
-        voiceEnabled={j.voiceEnabled} jarvisMb={j.systemInfo.jarvis_mb} />
+        voiceEnabled={j.voiceEnabled} jarvisMb={j.systemInfo.jarvis_mb} online={j.systemInfo.online} />
       <AlertStack alerts={j.alerts} toasts={j.toasts} onDismissAlert={j.dismissAlert} onDismissToast={j.dismissToast} />
 
       <div className="hud-split">

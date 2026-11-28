@@ -113,7 +113,9 @@ def _fetch_news(category: str = "general", country: str = "us", count: int = 10)
 
     if articles:
         _set_cached(cache_key, articles)
-    return articles
+        return articles
+    # Network blip: show the last headlines we had rather than an empty panel
+    return _get_cached(cache_key, float("inf")) or []
 
 
 # ──────────────────────────────────────────────
@@ -161,7 +163,7 @@ def _fetch_single_market(name: str, symbol: str) -> dict:
         closes = indicators.get("close", [])
         history = [round(c, 2) for c in closes if c is not None][-20:]  # last 20 points
 
-        return {
+        result = {
             "name": name.upper(),
             "symbol": symbol,
             "value": round(current, 2),
@@ -169,9 +171,15 @@ def _fetch_single_market(name: str, symbol: str) -> dict:
             "changePercent": change_pct,
             "history": history,
         }
+        if current:
+            _set_cached(f"market_{symbol}", result)
+        return result
 
     except Exception as e:
         logger.error(f"Market fetch failed for {symbol}: {e}")
+        last = _get_cached(f"market_{symbol}", float("inf"))
+        if last:   # keep showing the last real value through a network blip instead of 0
+            return {**last, "stale": True}
         return {
             "name": name.upper(),
             "symbol": symbol,

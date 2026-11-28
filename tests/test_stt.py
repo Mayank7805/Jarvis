@@ -70,3 +70,27 @@ def test_clean_drops_empty_markers_and_hallucinations():
     assert stt_mod._clean("<empty>") is None
     assert stt_mod._clean("Thank you.") is None
     assert stt_mod._clean('"Notepad kholo"') == "Notepad kholo"
+
+
+def test_network_failure_skips_gemini_too():
+    """With the connection down, don't spend ~40 s trying Gemini after Groq: go straight to local."""
+    import requests
+    s = _bare_stt(FakeCloud(), groq=object())
+    cloud_calls = []
+    s._transcribe_cloud = lambda audio: cloud_calls.append(1) or "cloud text"
+
+    def down(audio):
+        raise requests.ConnectTimeout("handshake timed out")
+    s._transcribe_groq = down
+    assert s.transcribe(_speech()) == "local text"
+    assert cloud_calls == []
+
+
+def test_quota_error_still_tries_gemini():
+    s = _bare_stt(FakeCloud(), groq=object())
+    s._transcribe_cloud = lambda audio: "cloud text"
+
+    def quota(audio):
+        raise RuntimeError("Groq STT 429: rate limit")
+    s._transcribe_groq = quota
+    assert s.transcribe(_speech()) == "cloud text"

@@ -15,6 +15,13 @@ if not exist ".env" (
     echo [WARN] .env not found - copy .env.example to .env and add your keys. Continuing in offline mode.
 )
 
+REM Stand-in prediction service for market signals (port 8800), unless one is already running.
+powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 http://127.0.0.1:8800/health | Out-Null; exit 0 } catch { exit 1 }"
+if %errorlevel%==0 goto :predictor_ok
+echo  [0/3] Starting the prediction service (market signals)...
+start "Jarvis Predictor" /min "venv\Scripts\python.exe" -m predictor_stub.server
+:predictor_ok
+
 REM Already running? Just open the HUD.
 powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 http://127.0.0.1:8765/health | Out-Null; exit 0 } catch { exit 1 }"
 if %errorlevel%==0 (
