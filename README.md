@@ -159,6 +159,33 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
 ## How it behaves
 
 - **Thinking:** for a task with several steps Jarvis first says its plan in one sentence, then works step by step. The HUD's AGENT panel shows the plan, each step with its result, and a STOP button. Live facts (scores, prices, news) come from a Google search, not from memory. Simple commands ("volume 30", "open notepad") skip the model and run instantly.
+- **Open-ended requests (autonomy):** when nothing fits exactly ("organise my downloads by project",
+  "find out why my laptop is slow and fix what's safe"), Jarvis plans the sub-goals (shown live in the AGENT panel
+  with its confidence and any assumption), works step by step, checks each result, and retries differently or
+  stops with a report. Every step has a risk tier, shown on the HUD:
+
+  | Tier | What | Behaviour |
+  |---|---|---|
+  | 0 READ | search, read files, observe | acts freely |
+  | 1 ACT | open apps, notes, volume | acts, then tells you |
+  | 2 SENSITIVE | send email/messages, system commands, running a new skill for real, anything touching secrets | asks for a "yes" |
+  | 3 DESTRUCTIVE | delete, shutdown, real-money orders, risky clicks | asks for a "yes" every time, never pre-approved |
+
+  Budgets per task (`agent:` in the config): steps, time, model calls (the cost cap), files touched and
+  failures in a row. Hitting one stops the task and says which.
+
+  | Say | What happens |
+  |---|---|
+  | "Jarvis, stop" (or the HUD's STOP / Esc) | **Kill switch**: halts the running task, drops a task waiting for a yes, and undoes the reversible steps (volume, brightness, files it created). Works mid-task from the HUD, typed commands and Telegram |
+  | "Undo that" | Rolls back the reversible steps of the last finished task |
+  | "Why did you do that?" | Honest answer from the audit log (`data/logs/autonomy.jsonl`), which records the reason given at every step |
+  | "Dry run: clean up my desktop" | Plans and simulates: only read-only steps run, the rest are shown as "simulated" with their tier |
+  | "No, not like that, …" | Stored as a high-priority lesson that replaces the old approach, then acted on |
+  | "Keep that skill" / "Discard that skill" | A skill Jarvis wrote for a missing capability (`skills/_generated/`, sandbox-tested) is kept as a tool; otherwise it's deleted when the session ends |
+
+  After each task a short lesson (goal, what worked, what failed) goes to long-term memory and is shown to the
+  model the next time a similar request comes up.
+- **Persona:** a composed British butler with dry wit; addresses you as `user.address` in the config ("sir" by default).
 - **Replies:** at most 2 spoken sentences unless you ask for detail ("explain … in detail"). Plain
   speech, no markdown. Same language as you: English, Hindi or Hinglish.
 - **Latency:** each turn's stage timings go to `data/logs/timings.log`. Measured on the target laptop:

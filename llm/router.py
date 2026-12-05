@@ -2,11 +2,14 @@
 llm/router.py — Decides how to answer each utterance. Yields spoken sentences.
 
 Order (cheapest first):
+  0. kill switch ("Jarvis, stop")              -> Router.kill(): halt, drop paused tasks, roll back
   1. pending confirmation ("yes" / "no")       -> resume or cancel the paused plan
-  2. session control ("reset", "new conversation")
+  2. session control ("reset", "new conversation") and autonomy control: "why did you do that?",
+     "undo that", "keep that skill", "discard that skill", "dry run: <task>"; a correction
+     ("no, not like that") is stored as a high-priority lesson and then handled as a request
   3. UI commands (world dashboard, expand story, close, dark/minimal, coding mode)
   4. local planner (regex, offline, instant)    -> executor
-  5. keyword skills (calculator, user skills)
+  5. keyword skills (calculator, user skills), only when at least agent.confidence_threshold sure
   6. agent loop (core/agent/loop.py): Gemini decides itself whether to chat or act, plans,
      calls tools one step at a time, reads each result and adapts. Falls back to Ollama chat.
      (With the agent disabled: Gemini one-shot planner for actionable text -> executor.)
@@ -23,9 +26,12 @@ import threading
 import time
 from typing import Iterator
 
+from core.agent import autonomy
+from core.agent.autonomy import Budget
 from core.agent.executor import Executor, Outcome, classify_confirmation
 from core.agent.loop import AgentLoop, AgentResult
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
+from core.persona import current_address, line
 from core.session import PendingConfirmation, Session
 from core.text import detect_language, language_instruction, limit_sentences, parse_ordinal, split_sentences
 from llm.gemini_client import GeminiUnavailable
@@ -42,6 +48,25 @@ _EXPAND = re.compile(r"\b(tell me more|more about|expand|details?|elaborate|expl
                      r"\b(news|story|headline|khabar)\b.*\b(ke baare mein|batao|explain)\b", re.I)
 _UI_MODE = re.compile(r"\b(dark|minimal|normal|full|compact|focus) (mode|hud|view)\b|\b(hide|show) (the )?hud\b", re.I)
 _CODING = re.compile(r"\b(coding|focus|do not disturb|dnd) mode\b|\bi'?m (going to )?cod(e|ing)\b", re.I)
+# ── autonomy control ──
+KILL_RE = re.compile(r"^(hey |ok |okay )?(jarvis[,.!]? +)?(stop|abort|halt|cancel|kill( switch)?|emergency stop|freeze)"
+                     r"( (it|that|this|now|right now|everything|all|the task|what you'?re doing|immediately))*$|"
+                     r"^(stop everything|abort mission|ruko sab|sab band karo|band karo sab)$", re.I)
+_UNDO = re.compile(r"^(please )?(undo|roll ?back|revert|reverse)( (that|it|this|everything|all of it|the last (task|thing)|"
+                   r"what you (just )?did))*$|^put (it|everything) back( (how|the way) it was)?$", re.I)
+_WHY = re.compile(r"\bwhy (did|have|would) you\b|^why( (that|this))?$|\bexplain (what|why) you (did|just did)\b|"
+                  r"\bwhat did you (just )?do\b|\bkyun kiya\b|\bkya kiya\b", re.I)
+_KEEP_SKILL = re.compile(r"^(please )?(keep|save|approve) (that|the|this|your)( new)? skill( (called|named) (?P<name>[a-z0-9_ ]+))?$|"
+                         r"^keep (the )?(?P<name2>[a-z0-9_]+) skill$", re.I)
+_DROP_SKILL = re.compile(r"^(please )?(discard|delete|remove|drop|bin|forget) (that|the|this|your)( new)? skill$", re.I)
+_DRY_RUN = re.compile(r"^(dry[ -]run|simulate|simulation|practice run|test run)[:,]?\s+(?P<task>.{4,})$|"
+                      r"^what would you do (if i asked you )?to (?P<task2>.{4,})$", re.I)
+_CORRECTION = re.compile(r"^(no+|nope|nahi|nah)\b[,.!]?\s+(?!thanks|thank|problem|worries|need|it'?s fine|that'?s fine)\S|"
+                         r"\bnot like that\b|^that'?s (not|wrong)|^that is (not|wrong)|^wrong\b|"
+                         r"\byou (got|did) (it|that) wrong\b|^i (said|meant|asked)\b|\bthat'?s not what i (meant|asked|wanted)\b|"
+                         r"^(galat|aise nahi|ye nahi)\b", re.I)
+_RECENT_TASK_S = 15 * 60   # a correction / "why" refers to an autonomous task this recent
+
 _DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell me more|long answer|vistar se|detail mein)\b", re.I)
 
 
@@ -110,15 +135,48 @@ class Router:
         self.agent: AgentLoop | None = None
         if (gemini is not None and gemini.available and callable(getattr(gemini, "stream_turn", None))
                 and (agent_cfg is None or agent_cfg.enabled)):
-            kw = {} if agent_cfg is None else {"max_steps": agent_cfg.max_steps, "max_seconds": agent_cfg.max_seconds,
+            kw = {} if agent_cfg is None else {"budget": Budget.from_cfg(agent_cfg),
                                                "thinking_budget": agent_cfg.thinking_budget}
             self.agent = AgentLoop(registry, gemini, event_cb=self._emit, **kw)
+        self.dry_run_default = bool(getattr(agent_cfg, "dry_run", False))
+        self.skill_threshold = float(getattr(agent_cfg, "confidence_threshold", 0.6) if agent_cfg is not None else 0.6)
         self.last_route = ""
 
     def cancel(self) -> None:
         """Stop a running agent task at the next step (HUD STOP button)."""
         if self.agent is not None:
             self.agent.cancel()
+
+    @staticmethod
+    def is_kill(text: str) -> bool:
+        return bool(KILL_RE.match((text or "").lower().strip(" .!?")))
+
+    def kill(self, session: Session | None = None) -> str:
+        """Kill switch: halt the running task (it rolls itself back at its next step), drop a task that
+        is waiting for a yes and roll that one back too. Safe to call from any thread, mid-turn."""
+        running = self.agent is not None and self.agent.running.is_set()
+        self.cancel()
+        undone, failed = [], []
+        pending = session.pending if session is not None else None
+        if pending is not None:
+            session.pending = None
+            st = pending.agent_state
+            if st is not None and self.agent is not None:
+                undone, failed = autonomy.rollback(st.journal)
+                self.agent.audit.finish(st.audit, "cancelled", rolled_back=undone, rollback_failed=failed)
+                self._emit("agent_done", {"status": "cancelled", "rolled_back": undone})
+        self._emit("kill_switch", {"running": running, "undone": undone, "failed": failed})
+        log.warning("Kill switch: running=%s paused=%s undone=%s", running, pending is not None, undone)
+        if not running and pending is None:
+            return line("nothing_running", current_address())
+        msg = line("stopped", current_address())
+        if undone:
+            msg += f" I undid: {', '.join(undone)}."
+        if failed:
+            msg += f" I couldn't undo: {', '.join(failed)}."
+        if running:
+            msg += " Anything already reversible will be rolled back."
+        return msg
 
     # ── helpers ───────────────────────────────
 
@@ -177,6 +235,12 @@ class Router:
     def _route(self, text: str, session: Session, lang: str) -> Iterator[str]:
         low = text.lower().strip(" .!?")
 
+        # 0. kill switch (normally caught before the turn lock by Assistant.process_text)
+        if KILL_RE.match(low):
+            self.last_route = "kill"
+            yield self.kill(session)
+            return
+
         # 1. pending confirmation
         pending = session.pending
         if pending is not None:
@@ -196,7 +260,7 @@ class Router:
                     return
                 if answer == "no":
                     self.last_route = "confirm"
-                    yield self.localize("Okay, cancelled.", lang)
+                    yield self.localize(line("cancelled", current_address()), lang)
                     return
             # anything else: drop the pending action and treat as a new request
 
@@ -205,6 +269,12 @@ class Router:
             session.reset()
             self.last_route = "reset"
             yield self.localize("Fresh start. I've cleared our conversation.", lang)
+            return
+
+        # 2b. autonomy control: explanations, undo, generated skills, dry runs, corrections
+        ctl = self._autonomy_command(text, low, session, lang)
+        if ctl is not None:
+            yield from ctl
             return
 
         # 3. UI commands
@@ -225,7 +295,7 @@ class Router:
 
         # 5. keyword skills
         if self.skills is not None:
-            hit = self.skills.route_to_skill(text)
+            hit = self.skills.route_to_skill(text, min_confidence=self.skill_threshold)
             if hit:
                 self.last_route = f"skill:{hit[0]}"
                 self._emit("skill_matched", {"skill": hit[0]})
@@ -234,21 +304,7 @@ class Router:
 
         # 6a. agent loop: the model decides whether to talk or act
         if self.agent is not None and self._gemini_ok():
-            spoke: list[str] = []
-            try:
-                for s in self._drive_agent(self._start_agent(text, session, lang), session, lang):
-                    spoke.append(s)
-                    yield s
-                return
-            except GeminiUnavailable as e:
-                log.warning("Agent loop lost Gemini: %s", e)
-                if "getaddrinfo" in str(e) or "connect" in str(e).lower():
-                    self.net.mark_offline()
-                if spoke:
-                    yield self.localize("Sorry, I lost my connection to the cloud midway.", lang)
-                    return
-            self.last_route = "chat"
-            yield from self._chat(text, session, lang, use_gemini=False)
+            yield from self._agent_with_fallback(text, session, lang)
             return
 
         # 6b. Gemini one-shot planner for actionable requests (agent disabled)
@@ -270,16 +326,47 @@ class Router:
 
     # ── agent ─────────────────────────────────
 
-    def _start_agent(self, text: str, session: Session, lang: str):
+    def _start_agent(self, text: str, session: Session, lang: str, dry_run: bool | None = None):
         detail = bool(_DETAIL.search(text))
         extra = (language_instruction(lang) + (" The user asked for detail: up to 6 sentences is fine." if detail else "")
                  + "\n" + self._context_hint(session, with_history=False))
+        lessons = self._lessons(text)
+        if lessons:
+            extra += ("\nLessons from similar earlier tasks (follow them; where the user corrected me, do it their "
+                      "way):\n- " + "\n- ".join(lessons))
         system = self.gemini._system(self._memory_context(text), extra)
         return self.agent.run(text, lang=lang, history=session.get_history(), system=system,
-                              max_sentences=6 if detail else 2)
+                              max_sentences=6 if detail else 2,
+                              dry_run=self.dry_run_default if dry_run is None else dry_run)
+
+    def _agent_with_fallback(self, text: str, session: Session, lang: str, dry_run: bool | None = None
+                             ) -> Iterator[str]:
+        """Run the agent; if the language models fail before it says anything, fall back to offline chat;
+        if they fail midway, say so instead of crashing."""
+        spoke: list[str] = []
+        try:
+            for s in self._drive_agent(self._start_agent(text, session, lang, dry_run=dry_run), session, lang):
+                spoke.append(s)
+                yield s
+            return
+        except GeminiUnavailable as e:
+            log.warning("Agent loop lost its language model: %s", e)
+            if "getaddrinfo" in str(e) or "connect" in str(e).lower():
+                self.net.mark_offline()
+            if self.agent is not None and self.agent.audit.last(with_steps=False) is not None:
+                task = self.agent.audit.last(with_steps=False)
+                if task.get("outcome") == "running":
+                    self.agent.audit.finish(task, "error", error=str(e)[:300])
+            self._emit("agent_done", {"status": "error"})
+            if spoke or dry_run:
+                yield self.localize("My apologies, I lost my connection to the language model midway. "
+                                    "Nothing further was done.", lang)
+                return
+        self.last_route = "chat"
+        yield from self._chat(text, session, lang, use_gemini=False)
 
     def _drive_agent(self, gen, session: Session, lang: str) -> Iterator[str]:
-        """Speak an agent run's sentences, then record its outcome (pause for a yes, routes)."""
+        """Speak an agent run's sentences, then record its outcome (pause for a yes, routes, lesson)."""
         result: AgentResult = yield from gen
         self.last_route = "agent_task" if result.used_tools else "agent_chat"
         self._emit("agent_result", {"status": result.status})
@@ -287,6 +374,120 @@ class Router:
             session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
                                                   agent_state=result.state)
             self._emit("confirm_request", {"prompt": result.prompt})
+        elif result.audit is not None:
+            self._learn(result.audit)
+
+    # ── autonomy control ──────────────────────
+
+    def _lessons(self, text: str) -> list[str]:
+        if self.memory is None or not hasattr(self.memory, "lessons_for"):
+            return []
+        try:
+            return self.memory.lessons_for(text)
+        except Exception as e:
+            log.debug("lesson lookup failed: %s", e)
+            return []
+
+    def _learn(self, task: dict) -> None:
+        """Store a finished task's lesson in long-term memory (background)."""
+        lesson = autonomy.lesson_from(task)
+        if not lesson or self.memory is None or not hasattr(self.memory, "save_lesson"):
+            return
+        threading.Thread(target=lambda: _quietly(self.memory.save_lesson, task["goal"], lesson),
+                         name="lesson-save", daemon=True).start()
+
+    def _recent_task(self) -> dict | None:
+        if self.agent is None:
+            return None
+        task = self.agent.audit.last()
+        if task is None:
+            return None
+        try:
+            age = time.time() - time.mktime(time.strptime(task["started"], "%Y-%m-%dT%H:%M:%S"))
+        except (KeyError, ValueError):
+            return task
+        return task if age <= _RECENT_TASK_S else None
+
+    def _autonomy_command(self, text: str, low: str, session: Session, lang: str):
+        """Explanations, undo, skill approval, dry runs and corrections. None = not one of these
+        (a correction is recorded and still returns None, so the request is handled normally)."""
+        addr = current_address()
+        if self.agent is not None and _UNDO.match(low):
+            self.last_route = "undo"
+            undone, failed = self.agent.undo_last()
+            if not undone and not failed:
+                msg = f"There's nothing I can take back, {addr}. Only reversible steps of my last task can be undone."
+            else:
+                msg = (f"Undone: {', '.join(undone)}." if undone else "") + (
+                    f" I couldn't undo: {', '.join(failed)}." if failed else "")
+            self._emit("agent_rollback", {"undone": undone, "failed": failed})
+            return iter([self.localize(msg.strip(), lang)])
+        if self.agent is not None and _WHY.search(low):
+            task = self._recent_task()
+            if task is not None:
+                self.last_route = "explain"
+                return iter([self._explain(task, text, lang)])
+        m = _KEEP_SKILL.match(low)
+        if m:
+            self.last_route = "skill_keep"
+            name = (m.group("name") or m.group("name2") or "").strip().replace(" ", "_") or None
+            return iter([self.localize(self._forge_call("keep", name), lang)])
+        if _DROP_SKILL.match(low):
+            self.last_route = "skill_discard"
+            return iter([self.localize(self._forge_call("discard"), lang)])
+        m = _DRY_RUN.match(text.strip())
+        if m and self.agent is not None and self._gemini_ok():
+            task_text = (m.group("task") or m.group("task2")).strip()
+            self.last_route = "agent_dry_run"
+            return self._agent_with_fallback(task_text, session, lang, dry_run=True)
+        if _CORRECTION.search(low):
+            task = self._recent_task()
+            if task is not None and self.memory is not None and hasattr(self.memory, "save_lesson"):
+                lesson = autonomy.correction_lesson(task, text)
+                log.info("Correction recorded as a high-priority lesson: %s", lesson[:160])
+                threading.Thread(target=lambda: _quietly(self.memory.save_lesson, task["goal"], lesson, "high"),
+                                 name="lesson-save", daemon=True).start()
+                self._emit("lesson", {"kind": "correction", "text": lesson[:300]})
+        return None
+
+    def _forge_call(self, action: str, name: str | None = None) -> str:
+        try:
+            from core.agent.skill_forge import get_forge
+            forge = get_forge()
+        except Exception as e:
+            return f"My skill workshop isn't available: {e}"
+        if action == "keep":
+            return forge.keep(name).message
+        target = forge.last_created or next((n for n, m in reversed(list(forge.index().items()))
+                                             if m.get("status") == "probation"), None)
+        if not target:
+            return "There's no new skill to discard."
+        return forge.discard(target).message
+
+    def _explain(self, task: dict, question: str, lang: str) -> str:
+        """Honest answer to "why did you do that?", from the audit record only."""
+        record = autonomy.explain(task)
+        self._emit("agent_explain", {"task": task.get("id"), "record": record[:4000]})
+        if self._gemini_ok():
+            try:
+                reply = self.gemini.chat(
+                    "The user asks about what you just did: \"" + question + "\"\n"
+                    "Below is the exact audit record of that task, including the reason you gave at each step. "
+                    "Answer honestly from this record only, in at most 3 short spoken sentences: what you did and why. "
+                    "If the record shows a mistake, admit it plainly. If it doesn't say why, say you didn't record a "
+                    "reason rather than inventing one. " + language_instruction(lang) + "\n\nAUDIT RECORD:\n" + record,
+                    history=[]).strip()
+                if reply:
+                    return reply
+            except Exception as e:
+                log.debug("explain via model failed: %s", e)
+        steps = task.get("steps") or []
+        if not steps:
+            return f"I answered without taking any action. The plan was: {'; '.join(task.get('plan') or ['none'])}."
+        reasons = [s.get("reason") for s in steps if s.get("reason")]
+        did = "; ".join(autonomy.describe_call(s["tool"], s.get("args") or {}) for s in steps[:4])
+        return (f"I did: {did}." + (f" My reasoning at the time: {reasons[-1][:200]}" if reasons else
+                                    " I didn't record a reason for it."))
 
     def _memory_context(self, text: str) -> str:
         if self.memory is None:
@@ -434,6 +635,13 @@ class Router:
         yield {"hi": "माफ़ कीजिए, अभी मेरा दिमाग़ ऑफ़लाइन है। थोड़ी देर बाद फिर कोशिश करें।",
                "hinglish": "Sorry, abhi mera brain offline hai. Thodi der baad try karo."}.get(
             lang, "Sorry, I can't reach my language models right now. Check the internet or start Ollama.")
+
+
+def _quietly(fn, *args) -> None:
+    try:
+        fn(*args)
+    except Exception as e:
+        log.debug("%s failed: %s", getattr(fn, "__name__", fn), e)
 
 
 def collect(gen: Iterator[str]) -> str:

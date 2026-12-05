@@ -42,3 +42,6 @@ data/google/
 # Jarvis browser logins/cookies
 data/browser_profile/
 .pytest_cache/
+
+# Skills Jarvis writes itself (probation ones are deleted each session; kept ones are personal)
+skills/_generated/

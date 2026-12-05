@@ -58,6 +58,9 @@ class Brain:
             try:
                 for item in getattr(p, method)(*args, **kw):
                     yielded = True
+                    if isinstance(item, tuple) and item and item[0] == "done":
+                        # the agent loop reads this while the turn is still open: set it before "done"
+                        self.last_model_used = p.last_model_used
                     yield item
                 self.last_model_used = p.last_model_used
                 return

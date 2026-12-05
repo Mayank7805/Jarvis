@@ -140,7 +140,8 @@ def test_small_requests_offer_use_tools_and_it_loads_more(monkeypatch):
     loop = AgentLoop(build_registry(), gemini=None)
     names = {d.name for d in loop._tool_decls({"core"})[0].function_declarations}
     assert "use_tools" in names and "live_price" in names and "browser_open" not in names
-    assert len(names) < 25
+    assert "update_plan" in names
+    assert len(names - {"use_tools", "update_plan"}) < 25   # real tools only: the meta-tools are tiny
 
 
 def test_use_tools_call_widens_the_next_turn():

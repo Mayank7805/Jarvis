@@ -13,6 +13,7 @@ agent loop use on GeminiClient, so Groq can be the main brain with Gemini as a b
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import threading
@@ -23,7 +24,7 @@ from typing import Iterator
 import requests
 
 from core.text import SentenceSplitter
-from llm.gemini_client import GeminiClient, GeminiUnavailable, build_system_prompt, parse_json_loose
+from llm.gemini_client import GeminiClient, GeminiUnavailable, ToolCallRejected, build_system_prompt, parse_json_loose
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,10 @@ API = "https://api.groq.com/openai/v1"
 
 # Characters some models emit that TTS reads badly (narrow no-break spaces, math symbols)
 _SPEECH_FIX = str.maketrans({" ": " ", " ": " ", "‑": "-", " ": " ", "×": " x "})
+
+
+# Groq's server-side check of a tool call (unknown tool, arguments not matching the schema)
+_TOOL_ERROR = re.compile(r"tool[_ ]call validation failed|tool_use_failed|not in request\.tools|did not match schema", re.I)
 
 
 class _RetryableError(Exception):
@@ -187,7 +192,12 @@ class GroqClient:
                 calls: dict[int, dict] = {}
                 for chunk in self._sse(r):
                     if chunk.get("error"):
-                        raise _RetryableError(str(chunk["error"])[:160], 20)
+                        err = str(chunk["error"])
+                        if _TOOL_ERROR.search(err):   # the model's own mistake: no cooldown
+                            if yielded:
+                                raise ToolCallRejected(f"groq {model}: {err[:400]}")
+                            raise _RetryableError(err[:160], 0)
+                        raise _RetryableError(err[:160], 20)
                     usage = (chunk.get("x_groq") or {}).get("usage") or chunk.get("usage")
                     if usage:
                         log.info("Groq %s tokens: prompt=%s completion=%s", model, usage.get("prompt_tokens"),
@@ -230,8 +240,12 @@ class GroqClient:
                 return
             except GeneratorExit:
                 raise
+            except ToolCallRejected:
+                raise
             except _RetryableError as e:
                 if yielded:
+                    if _TOOL_ERROR.search(str(e)):
+                        raise ToolCallRejected(f"groq {model}: {e}") from e
                     raise GeminiUnavailable(f"groq {model} broke mid-turn: {e}") from e
                 self._fail(model, e)
                 errors.append(f"{model}: {str(e)[:100]}")

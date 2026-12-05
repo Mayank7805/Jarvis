@@ -27,7 +27,7 @@ from core.timing import TurnTimer
 
 log = logging.getLogger(__name__)
 
-EXIT_RE = re.compile(r"^(goodbye|bye|good bye|sleep|go to sleep|that'?s all|that is all|jarvis stop|stop listening|"
+EXIT_RE = re.compile(r"^(goodbye|bye|good bye|sleep|go to sleep|that'?s all|that is all|stop listening|"
                      r"thank you,? that'?s all|bas|bas karo|so jao|alvida)$", re.I)
 STOP_RE = re.compile(r"^(stop|shut up|be quiet|quiet|chup|chup karo|ruko)$", re.I)
 
@@ -152,8 +152,29 @@ class Assistant:
             self.bus.broadcast("partial_response", {"text": sentence})
             yield sentence
 
+    def kill(self) -> str:
+        """Kill switch ("Jarvis, stop", HUD STOP): stop speaking, halt the running task and roll back what
+        it can. Never waits for the turn lock, so it works while a task is running."""
+        if self.tts is not None:
+            try:
+                self.tts.stop()
+            except Exception as e:
+                log.debug("tts stop failed: %s", e)
+        if self.router is None:
+            return "Stopped."
+        agent = self.router.agent
+        busy = (agent is not None and agent.running.is_set()) or self.session.pending is not None
+        reply = self.router.kill(self.session)
+        if busy:   # the HUD's Esc / STOP while idle just silences speech: no transcript noise
+            self.state.add_message("assistant", reply)
+            self.bus.broadcast("responding", {"text": reply, "route": "kill"})
+        return reply
+
     def process_text(self, text: str, speak: bool = False) -> str:
-        """Handle a typed command (HUD / API). Optionally speak the reply."""
+        """Handle a typed command (HUD / API / Telegram). Optionally speak the reply."""
+        if self.router is not None and self.router.is_kill(text):
+            self.bus.broadcast("transcribed", {"text": text})
+            return self.kill()
         with self._turn_lock:
             timer = TurnTimer("text")
             gen = self.respond(text, timer)
@@ -250,8 +271,12 @@ class Assistant:
                                     "hinglish": "Theek hai, zaroorat ho toh bula lena."}
                         self.tts.speak(farewell.get(detect_language(text), "Going quiet. Call me when you need me."))
                     break
-                if STOP_RE.match(low):
-                    self.tts.stop()
+                if STOP_RE.match(low) or (self.router is not None and self.router.is_kill(low)):
+                    self.bus.broadcast("transcribed", {"text": text})
+                    reply = self.kill()
+                    if not STOP_RE.match(low):      # "Jarvis, stop": say what was halted
+                        with self._turn_lock:
+                            self.tts.speak(reply)
                     continue
                 with self._turn_lock:
                     self._set_status("thinking")

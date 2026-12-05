@@ -43,8 +43,13 @@ def _desktop() -> Path:
 def write_file(filename: str, content: str) -> ToolResult:
     safe = re.sub(r'[<>:"/\\|?*]', "_", filename).strip() or "note.txt"
     path = _desktop() / safe
+    is_new = not path.exists()
     path.write_text(content, encoding="utf-8")
-    return ToolResult(True, f"Saved {safe} on your Desktop.", verified=path.exists())
+    if is_new:   # the kill switch can take back a file this task created (to the Recycle Bin)
+        from core.agent.autonomy import record_undo
+        record_undo(f"removed {safe}", lambda: delete_file(str(path)))
+    return ToolResult(True, f"Saved {safe} on your Desktop.", data={"files_written": [str(path)]},
+                      verified=path.exists())
 
 
 def _file_exists_on_desktop(args: dict) -> Safety:
@@ -199,6 +204,106 @@ def web_lookup(query: str) -> ToolResult:
     return ToolResult(bool(answer), answer or "The search returned nothing.")
 
 
+def _set_volume_undoable(**args) -> ToolResult:
+    from core.agent.autonomy import record_undo
+    from skills import system_control
+    before = system_control.get_volume()
+    res = system_control.set_volume(**args)
+    if res.ok and before is not None and args.get("action") not in ("mute", "unmute"):
+        record_undo(f"volume back to {before} percent", lambda: system_control.set_volume(level=before))
+    return res
+
+
+def _set_brightness_undoable(**args) -> ToolResult:
+    from core.agent.autonomy import record_undo
+    from skills import system_control
+    try:
+        import screen_brightness_control as sbc
+        before = (sbc.get_brightness() or [None])[0]
+    except Exception:
+        before = None
+    res = system_control.set_brightness(**args)
+    if res.ok and before is not None:
+        record_undo(f"brightness back to {before} percent", lambda: system_control.set_brightness(level=before))
+    return res
+
+
+# ── generated skills (core/agent/skill_forge.py) ─────────────────────────
+
+def register_generated(r: ToolRegistry, forge, name: str) -> None:
+    """Expose a kept generated skill as an ordinary tool, skill_<name>. The user approved it with
+    "keep that skill", so it runs without asking; the runner still refuses deletes, overwrites,
+    process starts and secrets."""
+    meta = forge.index().get(name) or {}
+    params = dict(meta.get("parameters") or {"type": "object"})
+    params.setdefault("type", "object")
+    r.register(Tool(f"skill_{name}", f"[Skill Jarvis wrote, approved by the user] {meta.get('description', name)}",
+                    params, lambda **a: forge.run(name, a, sandbox=False)))
+
+
+def _register_file_ops(r: ToolRegistry) -> None:
+    """Folder tools for open-ended requests (skills/files_ops.py)."""
+    from skills import files_ops as fo
+    where = {"type": "string", "description": "a folder: downloads, desktop, documents, pictures, home, "
+                                              "'downloads/sub folder' or a full path"}
+    r.register(Tool("list_folder", "List what's in a folder (name, size, date), e.g. to see what's in Downloads "
+                    "before organising it.",
+                    _s(**{"path?": where, "sort?": {"type": "string", "enum": ["date", "size", "name", "type"]},
+                          "limit?": {"type": "integer", "minimum": 1, "maximum": 200}}), fo.list_folder))
+    r.register(Tool("largest_files", "Find the biggest files under a folder and the free space on each drive "
+                    "('what's eating my disk', 'free up space'). Read-only.",
+                    _s(**{"path?": where, "limit?": {"type": "integer", "minimum": 1, "maximum": 50},
+                          "min_mb?": {"type": "number", "minimum": 1}}), fo.largest_files))
+    r.register(Tool("network_usage", "Measure the current download/upload rate and list the processes holding the "
+                    "most internet connections ('what's eating my internet').",
+                    _s(**{"seconds?": {"type": "number", "minimum": 1, "maximum": 10}}), fo.network_usage))
+    r.register(Tool("make_folder", "Create a folder (undoable).", _s(path=where), fo.make_folder))
+    r.register(Tool("move_files", "Move files into a folder, creating it if needed; never overwrites. Undoable. "
+                    f"Moving more than {fo.MAX_MOVE_WITHOUT_ASKING} files at once asks the user first, so group them.",
+                    _s(files={"type": "array", "minItems": 1, "maxItems": 500, "items": {"type": "string"},
+                              "description": "file names (relative to source) or full paths"},
+                       destination=where, **{"source?": where}), fo.move_files,
+                    safety_fn=lambda a: Safety.CONFIRM if len(a.get("files") or []) > fo.MAX_MOVE_WITHOUT_ASKING
+                    else Safety.SAFE, confirm_text=fo.describe_move))
+
+
+def _register_forge(r: ToolRegistry) -> None:
+    from core.agent.skill_forge import get_forge
+    forge = get_forge()
+    code_desc = ("Python source defining run(**args) that returns a string or JSON-able value. Standard library "
+                 "(and installed packages like requests) only; no eval/exec, no subprocess, no deleting files, "
+                 "no secrets. Tests can use the global SANDBOX_DIR (a temp folder) for files.")
+    add = r.register
+    add(Tool("create_skill", "Write a new Python skill when no existing tool can do the job (after checking the "
+             "other tool groups and the web). It is saved on probation and its tests run at once in a sandbox "
+             "(no network, writes only to SANDBOX_DIR). Call again with the same name to fix it.",
+             _s(name={"type": "string", "pattern": "^[a-z][a-z0-9_]{2,40}$"},
+                description=STR, code={"type": "string", "minLength": 10, "description": code_desc},
+                tests={"type": "string", "minLength": 10,
+                       "description": "Python test_ functions that call run(...) and assert on the result"},
+                created_because={"type": "string", "minLength": 3, "description": "the user's request, briefly"},
+                **{"parameters?": {"type": "object", "description": "JSON schema of run()'s keyword arguments"}}),
+             forge.create))
+    add(Tool("run_skill", "Run a generated skill. sandbox=true (default) is a safe trial with no network and no "
+             "writes outside a temp folder; sandbox=false runs it for real (needs passed tests and, for a skill "
+             "on probation, the user's yes).",
+             _s(name=STR, **{"args?": {"type": "object"}, "sandbox?": {"type": "boolean"}}),
+             lambda name, args=None, sandbox=True: forge.run(name, args or {}, sandbox),
+             safety_fn=lambda a: Safety.SAFE if a.get("sandbox", True) or
+             (forge.index().get(a.get("name"), {}).get("status") == "kept") else Safety.CONFIRM,
+             confirm_text=lambda a: f"Shall I run the new skill {str(a.get('name', '')).replace('_', ' ')} for real"
+                                    f"{' with ' + str(a.get('args'))[:100] if a.get('args') else ''}? "
+                                    "It passed its sandbox tests."))
+    add(Tool("list_skills", "List the skills Jarvis has written (kept and on probation).", _s(), forge.listing))
+    for name in forge.kept():
+        try:
+            register_generated(r, forge, name)
+        except Exception as e:  # a broken index entry must not stop Jarvis starting
+            import logging
+            logging.getLogger(__name__).warning("Kept skill %s not registered: %s", name, e)
+    forge.on_kept = lambda name: register_generated(r, forge, name)
+
+
 # ── registry ─────────────────────────────────────────────────────────────
 
 def build_registry() -> ToolRegistry:
@@ -224,10 +329,10 @@ def build_registry() -> ToolRegistry:
              _s(seconds={"type": "number", "minimum": 0, "maximum": 15}), system_control.wait))
     add(Tool("set_volume", "Set system volume 0-100 or action mute/unmute/up/down/max.",
              _s(**{"level?": LEVEL, "action?": {"type": "string", "enum": ["mute", "unmute", "up", "down", "max"]}}),
-             system_control.set_volume))
+             _set_volume_undoable))
     add(Tool("set_brightness", "Set screen brightness 0-100 or action up/down/max.",
              _s(**{"level?": LEVEL, "action?": {"type": "string", "enum": ["up", "down", "max"]}}),
-             system_control.set_brightness))
+             _set_brightness_undoable))
     add(Tool("power", "Lock, sleep, shutdown, restart the PC, or cancel a pending shutdown.",
              _s(action={"type": "string", "enum": ["lock", "sleep", "shutdown", "restart", "cancel"]}), system_control.power,
              safety_fn=lambda a: Safety.CONFIRM if a.get("action") in ("shutdown", "restart", "sleep") else Safety.SAFE,
@@ -287,6 +392,7 @@ def build_registry() -> ToolRegistry:
     add(Tool("open_file", "Open a file by full path.", _s(path=STR), open_file))
     add(Tool("find_files", "Semantic search of the user's folders; opens the best match ('pull up my ML notes').",
              _s(query=STR, **{"open_best?": {"type": "boolean"}}), file_search.find_files))
+    _register_file_ops(r)
     add(Tool("email_summary", "Summarize unread Gmail.", _s(**{"count?": {"type": "integer", "minimum": 1, "maximum": 20}}),
              lambda count=5: email_skill.summarize_inbox(count)))
     add(Tool("email_draft", "Write an email draft (saved to Gmail drafts, not sent).",
@@ -392,7 +498,13 @@ def build_registry() -> ToolRegistry:
              _s(command=STR, **{"cwd?": OPT_STR}), shell.run_command,
              safety_fn=lambda a: shell.classify(str(a.get("command", ""))), confirm_text=shell.describe))
 
-    # Deliberately blocked — present so attempts are refused and logged.
+    # ── Self-extension: skills Jarvis writes itself, sandbox-tested, kept only with the user's OK ──
+    from core.config import get_config
+    if getattr(get_config().agent, "allow_skill_creation", True):
+        _register_forge(r)
+
+    # Deliberately blocked — present so attempts are refused and logged. Generated code only runs
+    # through create_skill / run_skill (sandbox first, real runs need a yes).
     add(Tool("run_shell", "Run an arbitrary shell command.", _s(command=STR), None, safety=Safety.BLOCKED))
     add(Tool("run_python", "Execute generated Python code.", _s(code=STR), None, safety=Safety.BLOCKED))
     return r

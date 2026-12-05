@@ -1401,6 +1401,22 @@ body::before {
 .agent__step--confirm .agent__mark { color: var(--accent-yellow); }
 .agent__thought { margin-top: 6px; color: var(--accent-cyan); opacity: 0.8; }
 .agent--compact { max-height: 22%; }
+.agent__badge { font-size: 8px; letter-spacing: 2px; padding: 1px 5px; border: 1px solid currentColor; }
+.agent__badge--dry { color: var(--accent-yellow); }
+.agent__conf { display: inline-flex; align-items: center; gap: 5px; font-size: 9px; color: var(--text-secondary); }
+.agent__conf-bar { width: 46px; height: 3px; background: rgba(0,212,255,0.15); display: inline-block; }
+.agent__conf-bar > span { display: block; height: 100%; background: var(--accent-cyan); box-shadow: 0 0 6px var(--accent-cyan); transition: width .4s; }
+.agent__subgoals { margin: 0 0 6px; padding-left: 18px; color: var(--text-secondary); font-size: 0.95em; }
+.agent__subgoals li.is-done { color: var(--accent-green); opacity: 0.75; }
+.agent__subgoals li.is-current { color: var(--accent-cyan); text-shadow: 0 0 6px rgba(0,212,255,0.6); }
+.agent__assume { color: var(--accent-yellow); opacity: 0.85; font-size: 0.92em; margin-bottom: 4px; }
+.agent__tier { font-size: 8px; letter-spacing: 1px; padding: 0 4px; margin-right: 6px; border: 1px solid currentColor; opacity: 0.85; }
+.agent__tier--0 { color: var(--text-secondary); }
+.agent__tier--1 { color: var(--accent-cyan); }
+.agent__tier--2 { color: var(--accent-yellow); }
+.agent__tier--3 { color: var(--accent-red); }
+.agent__step.is-simulated .agent__what { opacity: 0.65; font-style: italic; }
+.agent__rollback { margin-top: 6px; color: var(--accent-yellow); }
 @keyframes spin { to { transform: rotate(360deg) } }
 
 /* Alerts (top-right) and toasts (bottom-right) */

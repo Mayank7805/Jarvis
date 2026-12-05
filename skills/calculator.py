@@ -74,6 +74,12 @@ class CalculatorSkill(BaseSkill):
     def can_handle(self, query: str) -> bool:
         return _looks_like_math(to_expression(query))
 
+    def confidence(self, query: str) -> float:
+        """Short arithmetic is certain; math buried in a long sentence probably needs reasoning."""
+        if not self.can_handle(query):
+            return 0.0
+        return 0.95 if len(query.split()) <= 10 else 0.5
+
     def execute(self, query: str) -> str:
         expr = to_expression(query)
         try:

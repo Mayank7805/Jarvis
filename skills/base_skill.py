@@ -21,6 +21,11 @@ class BaseSkill:
     def can_handle(self, query: str) -> bool:
         return has_word(query, *self.keywords)
 
+    def confidence(self, query: str) -> float:
+        """How sure this skill is that it should answer (0-1). Below agent.confidence_threshold the
+        request goes to the agent instead. Default: 1.0 when can_handle() matches, else 0."""
+        return 1.0 if self.can_handle(query) else 0.0
+
     def execute(self, query: str) -> str | None:
         raise NotImplementedError
 

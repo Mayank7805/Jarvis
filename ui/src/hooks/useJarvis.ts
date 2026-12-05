@@ -21,7 +21,11 @@ export interface TranscriptLine { id: number; role: "user" | "jarvis"; text: str
 export interface MonitorView { kind: "embed" | "image"; url: string; title: string }
 export interface MonitorLocation { lat: number; lon: number; accuracy_m: number; label: string; approximate: boolean }
 export interface MonitorState { view: MonitorView | null; location: MonitorLocation | null }
-export interface AgentStep { index: number; tool: string; args: Record<string, any>; status: "running" | "ok" | "failed" | "confirm"; message: string }
+export interface AgentStep {
+  index: number; tool: string; args: Record<string, any>; status: "running" | "ok" | "failed" | "confirm"; message: string;
+  tier?: number;                 // risk tier 0 read-only · 1 reversible · 2 sensitive · 3 destructive
+  simulated?: boolean;           // dry run: not executed
+}
 export interface AgentRun {
   active: boolean;
   goal: string;
@@ -29,6 +33,13 @@ export interface AgentRun {
   thoughts: string[];
   steps: AgentStep[];
   outcome: string;               // "", done | cancelled | limit | needs_confirmation
+  subgoals: string[];            // the model's live plan (update_plan)
+  current: number;               // index of the sub-goal in progress
+  confidence: number | null;     // 0-1, the model's own estimate
+  assumptions: string;
+  dryRun: boolean;
+  limit: string;                 // which budget stopped it (steps, time, model_calls, files, retries)
+  rolledBack: string[];          // what the kill switch / "undo that" took back
 }
 
 export interface JarvisState {
@@ -55,7 +66,10 @@ export interface JarvisState {
   monitor: MonitorState;
 }
 
-const NO_AGENT: AgentRun = { active: false, goal: "", plan: "", thoughts: [], steps: [], outcome: "" };
+const NO_AGENT: AgentRun = {
+  active: false, goal: "", plan: "", thoughts: [], steps: [], outcome: "",
+  subgoals: [], current: 0, confidence: null, assumptions: "", dryRun: false, limit: "", rolledBack: [],
+};
 
 function upsertStep(steps: AgentStep[], d: Record<string, any>, patch: Partial<AgentStep>): AgentStep[] {
   const i = steps.findIndex((s) => s.index === d.index);
@@ -191,7 +205,13 @@ export function useJarvis(): JarvisApi {
           case "monitor_close":
             return { ...s, monitor: { view: null, location: null } };
           case "agent_start":
-            return { ...s, agent: { ...NO_AGENT, active: true, goal: d.goal || "" } };
+            return { ...s, agent: { ...NO_AGENT, active: true, goal: d.goal || "", dryRun: !!d.dry_run } };
+          case "agent_plan_update":
+            return { ...s, agent: { ...s.agent, subgoals: d.steps || [], current: d.current ?? 0,
+                                    confidence: typeof d.confidence === "number" ? d.confidence : s.agent.confidence,
+                                    assumptions: d.assumptions || s.agent.assumptions } };
+          case "agent_rollback":
+            return { ...s, agent: { ...s.agent, rolledBack: [...s.agent.rolledBack, ...(d.undone || [])] } };
           case "agent_plan":
             return { ...s, agent: { ...s.agent, plan: d.text || "" } };
           case "agent_thought":
@@ -201,12 +221,14 @@ export function useJarvis(): JarvisApi {
               return { ...s, agentStep: `${(d.index ?? 0) + 1}/${d.total} · ${String(d.tool || "").replace(/_/g, " ")}` };
             }
             const status = d.status === "confirm" ? "confirm" : "running";
-            return { ...s, agent: { ...s.agent, active: true, steps: upsertStep(s.agent.steps, d, { status, tool: d.tool, args: d.args || {} }) } };
+            return { ...s, agent: { ...s.agent, active: true, steps: upsertStep(s.agent.steps, d,
+              { status, tool: d.tool, args: d.args || {}, tier: d.tier, simulated: !!d.simulated }) } };
           }
           case "agent_step_done":
             return { ...s, agent: { ...s.agent, steps: upsertStep(s.agent.steps, d, { status: d.ok ? "ok" : "failed", message: d.message || "" }) } };
           case "agent_done":
-            return { ...s, agent: { ...s.agent, active: false, outcome: d.status || "done" } };
+            return { ...s, agent: { ...s.agent, active: false, outcome: d.status || "done", limit: d.limit || "",
+                                    rolledBack: d.rolled_back?.length ? d.rolled_back : s.agent.rolledBack } };
           case "agent_result":
             return d.status === "needs_confirmation"
               ? { ...s, agent: { ...s.agent, active: false, outcome: "needs_confirmation" } } : s;

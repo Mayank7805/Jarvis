@@ -5,6 +5,7 @@ Files (all under data/logs/, rotated at 2 MB x 5 backups):
     jarvis.log   — everything at INFO+
     timings.log  — per-turn latency breakdown (one line per turn)
     tools.jsonl  — every agent tool call (written by core.agent.registry)
+    autonomy.jsonl — every autonomous task: plan, steps with tier and reason, outcome, rollbacks
 """
 
 from __future__ import annotations
@@ -57,6 +58,11 @@ def setup_logging(level: int = logging.INFO) -> None:
     tools.setLevel(logging.INFO)
     tools.addHandler(_handler("tools.jsonl", "%(message)s"))
     tools.propagate = False
+
+    autonomy = logging.getLogger("jarvis.autonomy")   # audit trail of autonomous tasks ("why did you do that?")
+    autonomy.setLevel(logging.INFO)
+    autonomy.addHandler(_handler("autonomy.jsonl", "%(message)s"))
+    autonomy.propagate = False
 
     # Quiet noisy libraries
     for noisy in ("httpx", "httpcore", "urllib3", "chromadb", "google_genai", "uvicorn.access", "asyncio",

@@ -31,6 +31,7 @@ class _Section(BaseModel):
 class UserCfg(_Section):
     name: str = "Mayank"
     city: str = "Delhi"
+    address: str = "sir"          # how Jarvis addresses you ("sir", "boss", your name)
 
 
 class ActivationCfg(_Section):
@@ -114,6 +115,14 @@ class AgentCfg(_Section):
     max_seconds: float = Field(180, gt=5, le=900)    # wall-clock budget per request
     # Gemini 2.5 thinking tokens per turn: 0 = fastest; ~512 = smarter multi-step planning.
     thinking_budget: int | None = Field(0, ge=0, le=8192)
+    # Autonomy guardrails (core/agent/autonomy.py). Hitting any limit stops the task and reports it.
+    max_model_calls: int = Field(20, ge=1, le=200)   # model requests per task (the cost limit on free tiers)
+    max_files: int = Field(20, ge=1, le=1000)        # distinct files one task may create, change or move
+    max_retries: int = Field(3, ge=0, le=10)         # failed attempts in a row before giving up
+    dry_run: bool = False                            # true = every task is simulated (read-only tools still run)
+    allow_skill_creation: bool = True                # may write new skills (sandbox-tested, kept only on request)
+    # Keyword skills that match with less confidence than this hand the request to the agent instead
+    confidence_threshold: float = Field(0.6, ge=0, le=1)
 
 
 class ProjectCfg(_Section):

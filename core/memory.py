@@ -115,6 +115,49 @@ class JarvisMemory:
             parts.append("Things the user said in earlier conversations: " + " | ".join(m[:200] for m in related))
         return "\n".join(parts)
 
+    # ── lessons (core/agent/autonomy.py) ──────
+
+    def save_lesson(self, goal: str, lesson: str, priority: str = "normal") -> None:
+        """Store what an autonomous task taught us. Indexed by the goal, so the next similar request
+        finds it. A "high" lesson (the user corrected me) replaces normal lessons for the same goal."""
+        goal, lesson = (goal or "").strip(), (lesson or "").strip()
+        if not goal or not lesson:
+            return
+        emb = self._ef([goal])
+        with self._lock:
+            if priority == "high":
+                self._supersede(emb)
+            self._col.add(documents=[lesson], embeddings=emb, ids=[str(uuid.uuid4())], metadatas=[{
+                "type": "lesson", "priority": priority, "goal": goal[:300],
+                "timestamp": datetime.now(timezone.utc).isoformat(), "session_id": self._session_id}])
+
+    def _supersede(self, emb, max_distance: float = 0.3) -> None:
+        """Drop normal-priority lessons about (nearly) the same goal: the user's correction wins."""
+        try:
+            res = self._col.query(query_embeddings=emb, n_results=10,
+                                  where={"$and": [{"type": "lesson"}, {"priority": "normal"}]},
+                                  include=["distances"])
+        except Exception:
+            return
+        ids = [i for i, d in zip(res.get("ids", [[]])[0], res.get("distances", [[]])[0]) if d <= max_distance]
+        if ids:
+            self._col.delete(ids=ids)
+
+    def lessons_for(self, query: str, n: int = 3, max_distance: float = 0.5) -> list[str]:
+        """Lessons from similar earlier tasks, the user's corrections first. Distances are cosine
+        (measured: rephrasings of a goal 0.1-0.35, unrelated requests 0.85+)."""
+        try:
+            emb = self._ef([query])
+            with self._lock:
+                res = self._col.query(query_embeddings=emb, n_results=min(10, max(1, self._col.count())),
+                                      where={"type": "lesson"}, include=["documents", "distances", "metadatas"])
+        except Exception:
+            return []
+        rows = [(m.get("priority") != "high", d, doc) for doc, d, m in zip(
+            res.get("documents", [[]])[0], res.get("distances", [[]])[0], res.get("metadatas", [[]])[0])
+            if d <= max_distance]
+        return [doc for _, _, doc in sorted(rows)[:n]]
+
     # ── routines ──────────────────────────────
 
     @staticmethod

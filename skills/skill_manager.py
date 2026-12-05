@@ -39,14 +39,27 @@ class SkillManager:
     def loaded_skills(self) -> list[str]:
         return [s.name for s in self._skills]
 
-    def route_to_skill(self, query: str) -> tuple[str, str] | None:
-        """Returns (skill_name, reply) or None."""
+    def route_to_skill(self, query: str, min_confidence: float = 0.0) -> tuple[str, str] | None:
+        """Returns (skill_name, reply) from the most confident skill at or above min_confidence, or None
+        (the caller then hands the request to the agent)."""
+        scored = []
         for skill in self._skills:
             try:
-                if skill.can_handle(query):
-                    reply = skill.execute(query)
-                    if reply:
-                        return skill.name, reply
+                conf = float(skill.confidence(query))
+            except Exception as e:
+                log.warning("Skill %s failed to score: %s", skill.name, e)
+                continue
+            if conf > 0:
+                scored.append((conf, skill))
+        for conf, skill in sorted(scored, key=lambda x: -x[0]):
+            if conf < min_confidence:
+                log.info("Skill %s only %.2f confident (< %.2f): leaving it to the agent", skill.name, conf,
+                         min_confidence)
+                break
+            try:
+                reply = skill.execute(query)
+                if reply:
+                    return skill.name, reply
             except Exception as e:
                 log.warning("Skill %s failed: %s", skill.name, e)
         return None

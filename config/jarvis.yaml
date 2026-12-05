@@ -9,6 +9,7 @@ assistant:
 user:
   name: "Mayank"
   city: "Delhi"                  # default city for weather / briefing
+  address: "sir"                 # how Jarvis addresses you: "sir", "boss", or your name
 
 # ── Wake / Activation ───────────────────────
 activation:
@@ -97,6 +98,13 @@ agent:
   max_steps: 25                  # tool calls per request (UI tasks read + click a lot)
   max_seconds: 180               # time budget per request
   thinking_budget: 0             # Gemini 2.5 thinking tokens per turn (0 fastest; 512 smarter planning)
+  # Autonomy guardrails (open-ended requests). Hitting any limit stops the task and reports it.
+  max_model_calls: 20            # model requests per task: the cost limit on the free tiers
+  max_files: 20                  # distinct files one task may create, change or move
+  max_retries: 3                 # failed attempts in a row before giving up
+  dry_run: false                 # true = every task is simulated (read-only tools still run)
+  allow_skill_creation: true     # may write new skills (sandbox-tested; kept only when you say "keep that skill")
+  confidence_threshold: 0.6      # keyword skills below this confidence hand the request to the agent
 
 # ── Skills ──────────────────────────────────
 skills:

@@ -217,10 +217,16 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
                 _assistant.detector.external_trigger.set()
             elif kind == "stop" and _assistant is not None:
-                if getattr(_assistant, "router", None) is not None:
-                    _assistant.router.cancel()   # stop a running agent task at its next step
-                if _assistant.tts is not None:
-                    _assistant.tts.stop()  # barge-in from the HUD (the mic is deliberately deaf while speaking)
+                # HUD STOP = kill switch: stop speech, halt the task (rolls back at its next step) and drop a
+                # task paused for a yes. The mic is deliberately deaf while speaking, so this is the barge-in.
+                if callable(getattr(_assistant, "kill", None)):
+                    loop = asyncio.get_running_loop()
+                    loop.run_in_executor(None, _assistant.kill)
+                else:
+                    if getattr(_assistant, "router", None) is not None:
+                        _assistant.router.cancel()
+                    if _assistant.tts is not None:
+                        _assistant.tts.stop()
     except WebSocketDisconnect:
         manager.disconnect(ws)
     except Exception:

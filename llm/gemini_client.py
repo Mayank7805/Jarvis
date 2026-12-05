@@ -22,22 +22,20 @@ from core.text import SentenceSplitter
 log = logging.getLogger(__name__)
 
 
-def build_system_prompt(user_name: str = "Mayank", extra: str = "") -> str:
-    return (
-        "You are Jarvis, a calm, witty personal AI assistant (like Iron Man's JARVIS) "
-        f"running on {user_name}'s Windows laptop. Your replies are spoken aloud.\n"
-        "Rules:\n"
-        "- At most 2 short sentences unless the user explicitly asks for detail.\n"
-        "- Plain spoken language only: no markdown, lists, code blocks, URLs or emoji.\n"
-        "- Be direct. If more depth would help, give the gist and offer to elaborate.\n"
-        "- Reply in the same language the user used (English, Hindi, or Hinglish).\n"
-        f"- The user's name is {user_name}.\n"
-        + (extra + "\n" if extra else "")
-    )
+def build_system_prompt(user_name: str = "Mayank", extra: str = "", address: str | None = None) -> str:
+    """The persona prompt (core/persona.py) shared by the Groq, Gemini and Ollama clients."""
+    from core.persona import current_address, persona_prompt
+    return persona_prompt(user_name, address if address is not None else current_address(), extra)
 
 
 class GeminiUnavailable(RuntimeError):
     """All configured Gemini models failed (offline, quota, or bad key)."""
+
+
+class ToolCallRejected(GeminiUnavailable):
+    """The provider refused the model's tool call (unknown tool, arguments not matching the schema) after
+    part of the turn was already spoken. A model mistake, not an outage: the agent loop tells the model
+    what was wrong and lets it try again. Callers that don't know this type treat it as GeminiUnavailable."""
 
 
 class GeminiClient:
@@ -228,6 +226,8 @@ class GeminiClient:
             order = [prefer] + [m for m in order if m != prefer]
         if prefer and order and order[0] != prefer:
             contents = flatten_tool_history(contents)
+        order = list(order)
+        flattened = False
         for attempt, model in enumerate(order):
             if attempt and prefer and model != prefer:
                 # Switching model mid-task (quota, outage): other models reject tool-call history
@@ -278,8 +278,13 @@ class GeminiClient:
                 if yielded:
                     raise GeminiUnavailable(f"{model} broke mid-turn: {str(e)[:120]}") from e
                 if "thought_signature" in str(e):
-                    # history from another model, not this model's fault: no cooldown
+                    # history from another model (e.g. Groq): not this model's fault, so no cooldown;
+                    # retry the same model once with the history as plain text
                     log.info("Gemini model %s can't continue another model's tool history", model)
+                    if not flattened:
+                        flattened = True
+                        contents = flatten_tool_history(contents)
+                        order.insert(attempt + 1, model)
                 else:
                     self._note_failure(model, e)
                 errors.append(f"{model}: {str(e)[:120]}")

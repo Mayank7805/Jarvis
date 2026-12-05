@@ -22,20 +22,23 @@ GROUPS: dict[str, tuple[str, ...]] = {
                 "browser_nav"),
     "communication": ("email_summary", "email_draft", "email_send", "email_send_draft", "calendar_today",
                       "calendar_add", "draft_message"),
-    "files": ("find_files", "open_file", "write_file", "delete_file", "add_note", "read_notes", "clear_notes"),
+    "files": ("find_files", "open_file", "write_file", "delete_file", "add_note", "read_notes", "clear_notes",
+              "list_folder", "largest_files", "make_folder", "move_files"),
     "system": ("set_brightness", "power", "cancel_timers", "run_command", "git_status", "open_project",
-               "start_project"),
+               "start_project", "network_usage"),
     "market": ("market_predict", "market_watch_add", "market_watch_remove", "market_watchlist", "market_report",
                "market_order", "market_positions", "market_close"),
+    "build": ("create_skill", "run_skill", "list_skills"),
 }
 
 DESCRIPTIONS = {
     "desktop": "operate desktop apps: read a window's controls, click, type, focus/close windows, vision click",
     "browser": "Jarvis's own browser: open sites, read pages, look at charts, click, fill forms",
     "communication": "Gmail (read, draft, send), Google Calendar, chat message drafts",
-    "files": "search/open/create/delete files, notes",
-    "system": "brightness, lock/sleep/shutdown, Windows commands, git and developer projects",
+    "files": "search/list/open/create/move/delete files and folders, biggest files and free space, notes",
+    "system": "brightness, lock/sleep/shutdown, network usage, Windows commands, git and developer projects",
     "market": "trading: predictions, watchlist, report, orders and positions",
+    "build": "write, sandbox-test and run a new Python skill when no other tool can do the job",
 }
 
 _TRIGGERS = {
@@ -46,13 +49,19 @@ _TRIGGERS = {
                r"flipkart|wikipedia|online|\bchart\b|graph|login|log in|sign in|\bform\b|\.com|\.in\b|\.org|"
                r"look ?up|search for|google",
     "communication": r"e-?mail|\bmail|gmail|inbox|calendar|meeting|schedule|event|appointment|message|whatsapp|"
-                     r"reply|bhejo|draft",
-    "files": r"\bfile|folder|document|\bdoc\b|pdf|\bnotes?\b|\bsave\b|delete|desktop|download|\bopen my\b",
+                     r"reply|bhejo|draft|interview|tomorrow|\bmy day\b|agenda|\bprep\b|prepare|\bteam\b|standup|"
+                     r"stand-up|deadline",
+    "files": r"\bfile|folder|document|\bdoc\b|pdf|\bnotes?\b|\bsave\b|delete|desktop|download|\bopen my\b|"
+             r"\bspace\b|storage|\bdisk|\bdrive\b|biggest|largest|organi[sz]e|tidy|clean ?up|declutter|\bsort\b|"
+             r"back ?up|backup|\bmess",
     "system": r"brightness|shut ?down|restart|reboot|sleep|\block\b|command|terminal|cmd\b|powershell|\bgit\b|"
-              r"project|server|\bpip\b|npm|install|uninstall|process|ipconfig|wifi|network",
+              r"project|server|\bpip\b|npm|install|uninstall|process|ipconfig|wifi|network|internet|bandwidth|"
+              r"\bslow|\blag|speed|battery|power|performance|\bfan\b|\bhot\b|overheat|\bram\b|memory|\bcpu\b",
     "market": r"bitcoin|\bbtc\b|\beth\b|ethereum|crypto|forex|\bgold\b|silver|\btrade|trading|\bbuy\b|\bsell\b|"
               r"position|watchlist|watch list|predict|signal|bullish|bearish|nifty|sensex|stock|eur/?usd|usd|"
               r"\bpair\b|market",
+    "build": r"\bskills?\b|automate|\bscript\b|\bbulk\b|\bbatch\b|rename (all|every|my|the)|organi[sz]e|"
+             r"sort (my|the|all)|convert|\bcsv\b|clean ?up|tidy|duplicates?",
 }
 _TRIGGER_RE = {g: re.compile(p, re.I) for g, p in _TRIGGERS.items()}
 
