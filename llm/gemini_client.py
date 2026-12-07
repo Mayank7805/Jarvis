@@ -332,10 +332,13 @@ class GeminiClient:
                 continue
             text = (resp.text or "").strip()
             sources = []
+            self.last_sources = []          # [{"title", "url"}] for the HUD (skills/research.py)
             for ch in gm.grounding_chunks or []:
-                title = getattr(getattr(ch, "web", None), "title", None)
+                web = getattr(ch, "web", None)
+                title = getattr(web, "title", None)
                 if title and title not in sources:
                     sources.append(title)
+                    self.last_sources.append({"title": title, "url": getattr(web, "uri", "") or "", "snippet": ""})
             if sources:
                 text += f" (Sources: {', '.join(sources[:3])})"
             return text

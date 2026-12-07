@@ -165,3 +165,21 @@ def test_close_only_means_dashboard_when_open():
     services.state["dashboard_open"] = False
     collect(r.handle("close", Session()))
     assert r.last_route != "ui"
+
+
+def test_world_monitor_is_a_panel_not_an_app(bus):
+    r = make_router(FakeGemini(), bus=bus)
+    out = collect(r.handle("Open the world monitor.", Session()))
+    assert r.last_route == "ui" and "World Monitor" in out
+    assert ("monitor_panel", {"open": True}) in bus.events
+    collect(r.handle("hide the world monitor", Session()))
+    assert ("monitor_panel", {"open": False}) in bus.events
+    bus.events.clear()
+    collect(r.handle("open the world monitor and tell me the bitcoin price", Session()))
+    assert ("monitor_panel", {"open": True}) in bus.events and r.last_route != "ui"   # the rest still gets answered
+
+
+def test_open_app_world_monitor_opens_the_panel(monkeypatch):
+    from skills import app_launcher
+    monkeypatch.setattr(app_launcher, "resolve_app", lambda n: (_ for _ in ()).throw(AssertionError("searched apps")))
+    assert app_launcher.open_app("world monitor").ok

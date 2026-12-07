@@ -31,6 +31,7 @@ audio:
   silence_threshold: auto        # "auto" = calibrate from room noise at startup, or a number like 0.01
   silence_multiplier: 3.5        # auto threshold = ambient noise x this
   silence_duration: 0.7          # seconds of silence that ends your sentence
+  opening_pause: 1.2             # ...but after only a word or two ("Jarvis... open MetaTrader"), wait this long
   max_record_seconds: 40         # long explanations were being cut off at 15 s
   no_speech_timeout: 6           # give up if you don't start talking within this many seconds
   echo_guard_ms: 500             # ignore the mic this long after Jarvis stops speaking
@@ -44,6 +45,11 @@ stt:
   engine: "groq"
   cloud_models: ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-2.5-flash"]   # fastest measured is used first
   cloud_timeout_s: 10            # Gemini's minimum allowed deadline
+  # Groq Whisper model and language. "en" is right for English, Hinglish AND Hindi speech: Hindi comes
+  # out in Roman script ("Kal subah 7 baje ka alarm laga do"). null = auto-detect, which mistook
+  # Hinglish for Norwegian / Estonian. "whisper-large-v3-turbo" is the older, less accurate model.
+  groq_model: "whisper-large-v3"
+  groq_language: "en"
   vocabulary: "Jarvis, Mayank, Bitcoin, BTC, ETH, USDT, EUR/USD, GBP/USD, USD/JPY, XAU/USD, gold, forex, crypto, bullish, bearish, candle, timeframe, stop loss, take profit, Binance, MetaTrader, Intel Core i7, VS Code, Chrome, Spotify, YouTube, WhatsApp"
   # Local Whisper (offline fallback, or the only engine when engine is "local")
   model: "tiny.en"               # fastest; transcribes Hindi speech as romanized Hinglish (tested).

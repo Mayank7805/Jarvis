@@ -105,6 +105,10 @@ def test_web_lookup_failure_tells_the_agent_not_to_guess(monkeypatch):
         def search_and_answer(self, q):
             raise GeminiUnavailable("quota")
     monkeypatch.setattr(services, "get_gemini", lambda: G())
+    from skills import research          # the other providers are unavailable too, whatever this PC has set up
+    research._off_until.clear()
+    for name in ("tavily", "ddgs"):
+        monkeypatch.setitem(research.PROVIDERS, name, lambda q: (_ for _ in ()).throw(LookupError("not set up")))
     r = tools.web_lookup("petrol price delhi")
     assert not r.ok and "Do not answer from memory" in r.message
 
@@ -125,6 +129,7 @@ def test_offline_model_is_told_it_has_no_internet():
 
 
 def test_agent_rules_cover_corrections_and_promises():
-    from core.agent.loop import AGENT_RULES
+    from core.agent.loop import rules_for
+    AGENT_RULES = rules_for(None, True)
     assert "check again with a tool" in AGENT_RULES and "Never promise" in AGENT_RULES
     assert "browser_look" in AGENT_RULES and "live_price" in AGENT_RULES

@@ -104,6 +104,13 @@ def resolve_app(name: str) -> tuple[str, str, str] | None:
 def open_app(name: str, wait_for_window: bool = True) -> ToolResult:
     if not _SAFE_NAME.match(name or ""):
         return ToolResult(False, "That app name doesn't look right.")
+    if re.search(r"\bworld ?monitor\b", name, re.I):     # Jarvis's own panel, not a Windows app
+        try:
+            from server.event_bus import event_bus
+            event_bus.broadcast("monitor_panel", {"open": True})
+        except Exception:
+            pass
+        return ToolResult(True, "The World Monitor is open on Jarvis's screen.")
     resolved = resolve_app(name)
     if resolved is None:
         # Last resort: let Windows resolve a bare exe name via App Paths (no shell parsing).
@@ -137,11 +144,18 @@ def open_url(url: str) -> ToolResult:
     return ToolResult(True, f"Opened {re.sub(r'^https?://(www\\.)?', '', url).split('/')[0]}.")
 
 
-def web_search(query: str, site: str | None = None) -> ToolResult:
+def web_search(query: str, site: str | None = None, open_in_browser: bool = False) -> ToolResult:
+    """Research on Jarvis's own screen by default; Chrome only when the user explicitly asks for it."""
     import webbrowser
     from urllib.parse import quote_plus
-    if site and "youtube" in site.lower():
-        webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(query)}")
-        return ToolResult(True, f"Searching YouTube for {query}.")
-    webbrowser.open(f"https://www.google.com/search?q={quote_plus(query)}")
-    return ToolResult(True, f"Searching the web for {query}.")
+    youtube = bool(site and "youtube" in site.lower())
+    if open_in_browser:
+        url = (f"https://www.youtube.com/results?search_query={quote_plus(query)}" if youtube
+               else f"https://www.google.com/search?q={quote_plus(query)}")
+        webbrowser.open(url)
+        return ToolResult(True, f"Opened the search for {query} in the browser.")
+    if youtube:
+        from skills.monitor import show_in_monitor
+        return show_in_monitor(youtube_search=query)
+    from skills.research import web_research
+    return web_research(query)

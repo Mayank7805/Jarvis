@@ -12,4 +12,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
   openDashboard: () => ipcRenderer.send("open-dashboard"),
   closeDashboard: () => ipcRenderer.send("close-dashboard"),
   setMode: (mode) => ipcRenderer.send("set-mode", mode),
+  // true while the World Monitor has its own window on a second display
+  onExternalMonitor: (callback) => ipcRenderer.on("external-monitor", (_event, value) => callback(!!value)),
 });

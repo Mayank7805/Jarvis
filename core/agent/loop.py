@@ -38,76 +38,55 @@ from llm.gemini_client import ToolCallRejected
 
 log = logging.getLogger(__name__)
 
-AGENT_RULES = """You can act on the user's Windows PC through the tools provided. Work like JARVIS:
-- Decide yourself whether the request needs tools. Chat, opinions and general knowledge need none: just answer.
-Facts and honesty (most important):
-- Your own knowledge of prices, rates, scores and news is out of date. Never state a current number from memory.
-  Prices and exchange rates: live_price. Other live facts (fuel prices, scores, news): web_lookup.
-  If the tools fail, say you couldn't check it right now. Do not guess.
-- When you give a number, say where it came from and how recent it is, briefly (e.g. "92.9 rupees on Yahoo Finance, as of 9:48").
-- When the user says you are wrong, check again with a tool before replying. If the check shows they are right,
-  say so plainly and give the correct figure with its source. If it shows your figure was right, say so politely
-  and give the evidence. Never just agree, and never invent an explanation (like "the parallel market rate") to
-  make both numbers seem right.
-- Never promise to "learn", "remember for next time" or "do better". You can't. Just get it right now.
-- If a tool result conflicts with another source, say so and give both values with their sources.
-- Charts and anything drawn on a page: open it with browser_open and look at it with browser_look. Page text
-  alone can't show chart levels. Never describe support, resistance or trends you haven't seen.
-- If the user explicitly says not to do something (e.g. "don't predict"), don't call that tool.
-- For a task needing two or more actions, FIRST say one short sentence with your plan
-  (e.g. "Opening Chrome, then I'll search the flight."), then call the tools.
-- Call tools one step at a time when a step depends on an earlier result; independent steps may go together.
-- Read every tool result. If something failed, try a different approach once; if it still fails, say what went wrong.
-- Never claim you did something a tool did not confirm. Never invent tool names or arguments.
-- Some tools ask the user for a spoken yes first; that is handled for you, just call them.
-- Before calling tools say at most one short sentence (the plan), never the answer. Give the answer once, after
-  you have the tool results. Never repeat something you already said in this task.
-- When finished, give a short spoken report of what you did or found (no step-by-step narration, no markdown).
-- To type into an editor you just opened (notepad, word, vs code), call new_document between open_app and type_text.
-Be a capable assistant, not a helpdesk:
-- Solve the problem with your tools instead of telling the user how to do it. If something needed is off or
-  missing (e.g. location services), use the tool that turns it on (it asks the user for a yes), then finish the
-  task. Only hand a step to the user when no tool can do it, and then do everything around it for them.
-- Never answer "I can't" while a tool could do it. Never repeat the same refusal; try another way.
-Showing things to the user:
-- Show things INSIDE the World Monitor by default: my_location (where am I), show_on_map (places, "open Google
-  Maps"), show_in_monitor (YouTube videos, map links, images). Open Chrome / an external browser (open_url,
-  web_search, open_app chrome) only when the user explicitly says Chrome, browser or "open the website", or when
-  show_in_monitor reports the site can't be embedded, and then ask first.
-- Jarvis's own browser (browser_*) is for reading and analysing pages; it is hidden and mirrors to the monitor.
-Trading (real money):
-- Never offer, suggest or place an order unless the user clearly instructs you to place / execute / take a trade.
-  "Should I buy?" is a question: answer with the analysis and your view, no order offer.
-- If an utterance about buying or selling is unclear (e.g. "I get to buy it"), ask what they mean; don't act.
-- Opinions come from the prediction service's indicator signal: say so briefly; it's not a guarantee.
-Operating the PC:
-- Desktop apps: open_app or window_action(focus), then read_window to see its numbered controls, then
-  click_element / set_text by number. Read again after actions that change the window. If a control isn't
-  listed, use click_on_screen with a clear description. read_screen answers questions about what is visible.
-- Websites you need to read or use: browser_open, then browser_read, then browser_click / browser_type by
-  number; read again after navigating. Use open_url / web_search only to simply show a page to the user.
-- Never say you are doing something without calling the tool for it in the same reply.
-- When the user wants a result from an app or page, read it back (read_window / browser_read / read_screen)
-  and report what it actually shows, not what you expect it to show.
-- Processes: top_processes. Commands: run_command for other system info or developer tasks; prefer simple
-  read-only commands (tasklist, ipconfig, git status) over PowerShell one-liners.
-- Never buy, pay, send, post, delete or submit anything unless the user clearly asked for exactly that.
-- Don't stop to ask what to do next when the next step is obvious; finish the task."""
+AGENT_RULES = """You act on the user's Windows PC and home through the tools. Chat and general knowledge need no tools.
+Facts:
+- Never state a current price, rate, score or news fact from memory. Prices/rates: live_price. Other live facts:
+  web_lookup. If tools fail, say you couldn't check; don't guess. Every number you give says its source and
+  time, briefly (e.g. "46,500 dollars on Binance, as of 11:39").
+- If the user says you're wrong, check again with a tool before replying, then say plainly who was right, with
+  the source. Never just agree or invent an explanation. Never promise to learn or do better.
+- Charts: browser_open then browser_look; never describe levels you haven't seen.
+Acting:
+- Solve it with your tools instead of telling the user how. If something is off (e.g. location), turn it on
+  with its tool, then finish. Never say "I can't" while a tool could do it.
+- Two or more actions: first one short plan sentence, then the tools. Read every result; if one failed try
+  another way once, then say what went wrong. Never claim what a tool didn't confirm; never invent tools.
+- Confirmations are handled for you: just call the tool. Don't ask what to do next when it's obvious.
+- Give the answer once, after the results: a short spoken report, no markdown, no step narration.
+Showing:
+- The World Monitor is your own HUD panel, not an app (never open_app it). Show things in the World Monitor by default
+  (show_in_monitor, my_location, maps). Research yourself (web_lookup) and give the answer; routes: directions;
+  places nearby: nearby_places. Never send the user to Google or Chrome; open a browser only if they say so."""
 
-AUTONOMY_RULES = """Open-ended requests (no single tool fits) — reason like a capable human assistant, never say
-"I don't know how to do that":
-- Work out what the user really wants beyond the literal words. For anything needing 3+ steps, first call
-  update_plan with the sub-goals, your confidence (0-1) and any assumption; call it again as steps finish or
-  the plan changes.
-- Don't ask when a sensible assumption works: make it and say it in a few words ("Assuming the Downloads
-  folder."). Ask exactly ONE short question, and stop, only if the action is irreversible or costly, or the
-  readings differ a lot. Never ask two questions at once.
-- Prefer the lowest-risk, reversible approach first: look before you change anything.
-- Do one step, check its result against the sub-goal; if it failed, work out why and try a different way.
-- No tool fits? Compose existing tools; load other groups with use_tools; look it up with web_lookup; as a last
-  resort write a skill (use_tools build → create_skill, which tests it in a sandbox; then run_skill).
-- Before your final report, check the original goal is actually met. Report in one or two sentences.
-- Results starting with "DRY RUN" were simulated: describe what you would do; never claim it was done."""
+TRADING_RULES = """Trading (real money): Never offer, suggest or place an order unless the user clearly tells you to
+place / execute a trade. "Should I buy?" is a question: give the analysis and view, no order offer. If a buy/sell
+utterance is unclear, ask. Views come from the prediction service's signal: say so; no guarantee."""
+
+PC_RULES = """Operating apps and sites:
+- Desktop apps: open_app or window_action(focus), read_window for numbered controls, then click_element /
+  set_text by number; read again after changes; click_on_screen if a control isn't listed. To type into a new
+  editor: open_app, new_document, type_text.
+- Sites: browser_open, browser_read, then browser_click / browser_type by number. Never browser_open a search
+  engine (captcha): use web_lookup. Report what the app or page actually shows, read back.
+- Never buy, pay, send, post, delete or submit anything the user didn't clearly ask for."""
+
+AUTONOMY_RULES = """Multi-step tasks: work out what the user really wants. 3+ steps: call update_plan (sub-goals,
+confidence, assumptions) and update it as you go. Make sensible assumptions and say them briefly; ask ONE short
+question only if the action is irreversible or costly. Look before you change; prefer reversible steps; check each
+result against the goal. No tool fits: combine tools, use_tools for more, web_lookup, or as a last resort write a
+skill (use_tools build, create_skill). Results starting "DRY RUN" were simulated: never claim they were done."""
+
+
+def rules_for(groups, task: bool) -> str:
+    """The rules a request needs: the base always, the rest only when its tools are offered."""
+    parts = [AGENT_RULES]
+    if groups is None or "market" in groups:
+        parts.append(TRADING_RULES)
+    if groups is None or {"desktop", "browser"} & set(groups):
+        parts.append(PC_RULES)
+    if task:
+        parts.append(AUTONOMY_RULES)
+    return "\n".join(parts)
 
 UPDATE_PLAN = {
     "name": "update_plan",
@@ -177,6 +156,7 @@ class AgentState:
     turn: int = 0
     model: str | None = None        # pinned after the first turn (see GeminiClient.stream_turn)
     nudged: bool = False            # already told once to stop narrating and call the tools
+    task: bool = True               # multi-step task: offer update_plan (plain questions don't need it)
     groups: set | None = None       # tool groups offered (core/agent/toolsets.py); None = all tools
     started: float = field(default_factory=time.monotonic)
     pending: list = field(default_factory=list)       # remaining FunctionCalls; first awaits a yes
@@ -242,14 +222,17 @@ class AgentLoop:
             max_sentences: int = 2, dry_run: bool = False) -> Iterator[str]:
         self.cancel_event.clear()
         from core.agent.toolsets import select_groups
-        contents = self.gemini._contents(text, history)
+        contents = self.gemini._contents(text, _trim_history(history))
         recent = " ".join(m["content"] for m in (history or [])[-4:] if m.get("role") == "user")
-        rules = f"{AGENT_RULES}\n{AUTONOMY_RULES}"
+        groups = select_groups(text, recent)
+        # a task (vs a question or chat) gets the multi-step rules and the plan tool
+        task = bool(_WANTS_ACTION.search(text)) and not _QUESTION_ONLY.match(text) and len(text.split()) > 5
+        rules = rules_for(groups, task)
         if dry_run:
             rules += ("\nTHIS IS A DRY RUN: only read-only tools really run; everything else returns a simulated "
                       "'DRY RUN' result. Plan and act as normal, then report what you WOULD do.")
         st = AgentState(contents=contents, system=f"{system}\n\n{rules}".strip(), lang=lang,
-                        max_sentences=max_sentences, groups=select_groups(text, recent), dry_run=dry_run,
+                        max_sentences=max_sentences, groups=groups, dry_run=dry_run, task=task,
                         goal=text, wants_action=bool(_WANTS_ACTION.search(text)) and not _QUESTION_ONLY.match(text))
         st.audit = self.audit.start(text, dry_run)
         self.event_cb("agent_start", {"goal": text[:200], "dry_run": dry_run, "task": st.audit["id"],
@@ -296,10 +279,10 @@ class AgentLoop:
 
     # ── internals ─────────────────────────────
 
-    def _tool_decls(self, groups: set | None = None) -> list:
+    def _tool_decls(self, groups: set | None = None, task: bool = True) -> list:
         """Declarations for these tool groups (None = every tool), plus use_tools when some are held back."""
         # keyed on the registry size too: a skill kept mid-session becomes a new tool
-        key = (frozenset(groups) if groups is not None else None, len(self.registry.names()))
+        key = (frozenset(groups) if groups is not None else None, len(self.registry.names()), task)
         if key not in self._tools:
             from google.genai import types
 
@@ -312,12 +295,13 @@ class AgentLoop:
                     continue
                 desc = t["description"] + (" (asks the user to confirm first)" if t["needs_confirmation"] else "")
                 decls.append(types.FunctionDeclaration(name=t["name"], description=desc,
-                                                       parameters_json_schema=t["parameters"]))
+                                                       parameters_json_schema=_compact_schema(t["parameters"])))
             if groups is not None and set(GROUPS) - set(groups):
                 decls.append(types.FunctionDeclaration(name=USE_TOOLS["name"], description=USE_TOOLS["description"],
                                                        parameters_json_schema=USE_TOOLS["parameters"]))
-            decls.append(types.FunctionDeclaration(name=UPDATE_PLAN["name"], description=UPDATE_PLAN["description"],
-                                                   parameters_json_schema=UPDATE_PLAN["parameters"]))
+            if task:
+                decls.append(types.FunctionDeclaration(name=UPDATE_PLAN["name"], description=UPDATE_PLAN["description"],
+                                                       parameters_json_schema=UPDATE_PLAN["parameters"]))
             self._tools[key] = [types.Tool(function_declarations=decls)]
         return self._tools[key]
 
@@ -346,7 +330,7 @@ class AgentLoop:
             st.model_calls += 1
             try:
                 for kind, val in self.gemini.stream_turn(st.contents, system=st.system,
-                                                         tools=self._tool_decls(st.groups),
+                                                         tools=self._tool_decls(st.groups, st.task),
                                                          thinking_budget=self.thinking_budget, prefer=st.model):
                     if kind == "text":
                         if self.cancel_event.is_set():
@@ -452,11 +436,15 @@ class AgentLoop:
             if fc.name == "use_tools":   # the model asked for more tool groups: offer them from the next turn
                 from core.agent.toolsets import GROUPS
                 wanted = [g for g in (args.get("groups") or []) if g in GROUPS]
+                new = set(wanted) - (st.groups or set())
                 st.groups = None if st.groups is None else st.groups | set(wanted)
+                st.task = True
+                extra = "\n".join(r for g, r in (("market", TRADING_RULES), ("desktop", PC_RULES), ("browser", PC_RULES))
+                                  if g in new)
                 self.event_cb("agent_thought", {"text": f"Loading tools: {', '.join(wanted) or 'none'}"})
                 st.responses.append(self._response_part(fc, ToolResult(
-                    bool(wanted), f"Loaded: {', '.join(wanted)}. Those tools are available now." if wanted
-                    else "Unknown group.")))
+                    bool(wanted), (f"Loaded: {', '.join(wanted)}. Those tools are available now."
+                                   + (f"\n{extra}" if extra else "")) if wanted else "Unknown group.")))
                 continue
             tool = self.registry.get(fc.name)
             tier = autonomy.tier_of(self.registry, fc.name, args, st.goal)
@@ -625,4 +613,29 @@ def _safe_args(args: dict) -> dict:
             out[k] = v[:80] + "…"
         else:
             out[k] = v
+    return out
+
+
+def _compact_schema(schema):
+    """The tool schema as sent to the model, without what costs tokens and tells it nothing
+    (additionalProperties, minLength 1). The registry still validates calls against the full schema."""
+    if isinstance(schema, dict):
+        return {k: _compact_schema(v) for k, v in schema.items()
+                if k != "additionalProperties" and not (k == "minLength" and v == 1)}
+    if isinstance(schema, list):
+        return [_compact_schema(v) for v in schema]
+    return schema
+
+
+_HISTORY_TURNS = 6          # messages of earlier conversation sent with a task
+_HISTORY_CHARS = 300        # per message; old tool reports and long answers are cut
+
+
+def _trim_history(history: list[dict] | None) -> list[dict]:
+    """Recent conversation for the model: the last few messages, each cut short. Every turn re-sends the
+    history, so this is a large share of each request's tokens."""
+    out = []
+    for m in (history or [])[-_HISTORY_TURNS:]:
+        c = m.get("content") or ""
+        out.append({**m, "content": c if len(c) <= _HISTORY_CHARS else c[:_HISTORY_CHARS].rsplit(" ", 1)[0] + " …"})
     return out

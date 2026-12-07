@@ -27,6 +27,52 @@ from core.timing import TurnTimer
 
 log = logging.getLogger(__name__)
 
+_ACK = object()      # marker: "say a short acknowledgement now"
+_ACK_TEXT = re.compile(r"^One moment, [^.]{1,30}\.\s*")
+
+
+def _acknowledged(sentences: Iterator[str], after_s: float) -> Iterator:
+    """Pass the reply's sentences through, inserting _ACK once if the first one takes longer than after_s
+    (a multi-step task, or a rate-limited model switching): JARVIS answers "One moment, sir." at once instead
+    of leaving silence. The reply is produced on a worker thread so the wait can be timed."""
+    import queue
+    q: queue.Queue = queue.Queue()
+    done = object()
+    stop = threading.Event()
+
+    def work() -> None:
+        try:
+            for s in sentences:
+                q.put(("s", s))
+                if stop.is_set():
+                    break
+        except BaseException as e:  # noqa: BLE001 - re-raised on the caller's thread
+            q.put(("e", e))
+        finally:
+            close = getattr(sentences, "close", None)
+            if stop.is_set() and close:
+                close()
+            q.put(("s", done))
+
+    threading.Thread(target=work, name="reply", daemon=True).start()
+    waiting_first = after_s > 0
+    try:
+        while True:
+            try:
+                kind, item = q.get(timeout=after_s) if waiting_first else q.get()
+            except queue.Empty:
+                waiting_first = False
+                yield _ACK
+                continue
+            waiting_first = False
+            if kind == "e":
+                raise item
+            if item is done:
+                return
+            yield item
+    finally:
+        stop.set()
+
 EXIT_RE = re.compile(r"^(goodbye|bye|good bye|sleep|go to sleep|that'?s all|that is all|stop listening|"
                      r"thank you,? that'?s all|bas|bas karo|so jao|alvida)$", re.I)
 STOP_RE = re.compile(r"^(stop|shut up|be quiet|quiet|chup|chup karo|ruko)$", re.I)
@@ -47,6 +93,7 @@ class Assistant:
         self.ready = threading.Event()
         self.started_at = time.time()
         self.voice_enabled = True
+        self.ack_after_s = 2.0      # say "One moment" when the first sentence is later than this
         self.last_error = ""
 
     # ── startup ───────────────────────────────
@@ -91,6 +138,8 @@ class Assistant:
 
         c = self.cfg
         audio_state.echo_guard_s = c.audio.echo_guard_ms / 1000
+        from core import audio_capture
+        audio_capture.level_listener = lambda v: self.bus.broadcast("audio_level", {"v": round(v, 3)})
         self.tts = TTS(voice=c.tts.voice, rate=c.tts.rate, volume=c.tts.volume,
                        voice_hindi=c.tts.voice_hindi, voice_hinglish=c.tts.voice_hinglish)
         services.tts = self.tts
@@ -100,6 +149,7 @@ class Assistant:
                            language=c.stt.language, initial_prompt=c.stt.initial_prompt,
                            cpu_threads=c.stt.cpu_threads, engine=c.stt.engine,
                            cloud_models=c.stt.cloud_models, cloud_timeout_s=c.stt.cloud_timeout_s,
+                           groq_model=c.stt.groq_model, groq_language=c.stt.groq_language,
                            vocabulary=c.stt.vocabulary)
             self.detector = WakeWordDetector(model_name=c.wake_word.model_name, threshold=c.wake_word.threshold,
                                              chunk_size=c.wake_word.chunk_size, sample_rate=c.audio.sample_rate,
@@ -137,7 +187,7 @@ class Assistant:
 
     # ── text entry point (voice + API) ────────
 
-    def respond(self, text: str, timer: TurnTimer | None = None) -> Iterator[str]:
+    def respond(self, text: str, timer: TurnTimer | None = None, ack: bool = True) -> Iterator[str]:
         """Route and stream sentences; broadcasts UI events."""
         audio_state.touch()
         self.bus.broadcast("transcribed", {"text": text})
@@ -145,7 +195,13 @@ class Assistant:
         self.state.add_message("user", text)
         self.bus.broadcast("thinking", {})
         first = True
-        for sentence in self.router.handle(text, self.session):
+        for sentence in _acknowledged(self.router.handle(text, self.session), self.ack_after_s if ack else 0):
+            if sentence is _ACK:
+                if timer:
+                    timer.mark("ack")
+                from core.persona import current_address
+                yield f"One moment, {current_address()}."    # spoken only: not part of the reply or history
+                continue
             if first and timer:
                 timer.mark("first_sentence")
                 first = False
@@ -177,7 +233,7 @@ class Assistant:
             return self.kill()
         with self._turn_lock:
             timer = TurnTimer("text")
-            gen = self.respond(text, timer)
+            gen = self.respond(text, timer, ack=speak and self.tts is not None)
             if speak and self.tts is not None:
                 self._set_status("speaking")
                 reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"))
@@ -187,6 +243,7 @@ class Assistant:
             return reply
 
     def _finish_turn(self, reply: str, timer: TurnTimer, route: str) -> None:
+        reply = _ACK_TEXT.sub("", reply or "")     # the acknowledgement was only spoken
         self.state.update(last_response=reply, status="idle")
         self.state.add_message("assistant", reply)
         self.bus.broadcast("responding", {"text": reply, "route": route})
@@ -246,7 +303,7 @@ class Assistant:
                 self._set_status("listening")
                 audio = record_speech(sample_rate=a.sample_rate, channels=a.channels, block_size=a.block_size,
                                       silence_threshold=self.silence_threshold, silence_duration=a.silence_duration,
-                                      max_record_seconds=a.max_record_seconds, no_speech_timeout=a.no_speech_timeout)
+                                      opening_pause=a.opening_pause, max_record_seconds=a.max_record_seconds, no_speech_timeout=a.no_speech_timeout)
                 timer.mark("record")
                 if audio is None:
                     idle_rounds += 1

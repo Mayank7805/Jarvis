@@ -53,8 +53,7 @@ export function MarketPanel({ refreshKey }: { refreshKey?: unknown }) {
   return (
     <div className="mkt">
       <div className="wm2-live__header">
-        <span className="mkt__dot">●</span>
-        <span className="mkt__label">MARKET SIGNALS</span>
+        <span className="mkt__label">Market signals</span>
       </div>
       <div className="mkt__list">
         {items.length === 0 && (
@@ -68,7 +67,7 @@ export function MarketPanel({ refreshKey }: { refreshKey?: unknown }) {
               <span className="mkt__name">{i.name}</span>
               <span className="mkt__tf">{i.timeframe}</span>
               <span className="mkt__signal" style={{ color: s.color }}>
-                {s.arrow} {(i.signal || "pending").toUpperCase()}
+                {s.arrow} {i.signal || "pending"}
               </span>
               <span className="mkt__bar">
                 <span className="mkt__bar-fill" style={{ width: `${pct}%`, background: s.color }} />

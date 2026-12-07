@@ -2,8 +2,11 @@
 core/stt.py — Speech-to-text.
 
 Engines (stt.engine in config):
-  "groq" (default)  — Groq's hosted Whisper large-v3-turbo (~0.5 s, large free quota), prompted
-                      towards Roman-script Hinglish. Falls back to Gemini, then local Whisper.
+  "groq" (default)  — Groq's hosted Whisper large-v3 (~1 s, large free quota) with the language fixed
+                      to English: English stays English and Hindi/Hinglish comes out in Roman
+                      script. Auto-detect mistook Hinglish for Norwegian or Estonian. Results that
+                      look invented (low confidence, or the prompt read back on noise) are dropped.
+                      Falls back to Gemini, then local Whisper.
   "cloud"           — Gemini transcribes the clip with a Hinglish-aware prompt (English stays
                       English, Hindi is written in Roman script). Much more accurate than a
                       small local model on Indian-accented English and mixed Hindi/English.
@@ -18,6 +21,7 @@ from __future__ import annotations
 import io
 import logging
 import re
+import threading
 import time
 import wave
 
@@ -50,6 +54,53 @@ _CLOUD_PROMPT = (
 # script (like the Gemini transcriber) instead of Devanagari.
 _GROQ_PROMPT = ("Jarvis, notepad kholo. Aaj ka weather kaisa hai? Bitcoin ka 4 hour chart dikhao. "
                 "Mujhe ek joke sunao yaar. Open Chrome and search for flights.")
+
+# Groq Whisper confidence (mean token log-probability, weighted by segment length). Measured with the
+# full prompt on 30 Hindi / Hinglish / Indian-English commands (clean, noisy, quiet): real speech
+# scored -0.11 to -0.47; text invented on room noise ("Thank you for watching.") -0.6 to -0.67.
+_MIN_LOGPROB = -0.8           # below this the transcript is treated as a guess and dropped
+_SHORT_MIN_LOGPROB = -0.55    # stricter for 1-6 word results ("I'm sure it's all about it.")
+_MAX_COMPRESSION = 2.4        # higher = repetition loop ("the the the ...")
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _echoes_prompt(text: str, prompt: str = _GROQ_PROMPT) -> bool:
+    """On noise Whisper sometimes reads its prompt back. One prompt-like sentence can be a real
+    command, even two ("Notepad kholo aur aaj ka weather kaisa hai?"); three or more never is. Only the example
+    sentences count, not the vocabulary list ("stop loss, take profit" is a real command)."""
+    phrases = [_norm(p) for p in re.split(r"[.?!]", prompt) if len(_norm(p).split()) >= 3]
+    t = _norm(text)
+    return sum(1 for ph in phrases if ph and ph in t) >= 3
+
+
+def _confidence(segments: list[dict]) -> float | None:
+    scored = [(len(s.get("text") or "") or 1, s["avg_logprob"]) for s in segments
+              if isinstance(s.get("avg_logprob"), (int, float))]
+    if not scored:
+        return None
+    return sum(w * lp for w, lp in scored) / sum(w for w, _ in scored)
+
+
+def _accept_groq(result: dict) -> tuple[str | None, float | None, str]:
+    """(text or None, confidence, reason it was dropped)."""
+    text = _clean(result.get("text"))
+    segments = result.get("segments") or []
+    conf = _confidence(segments)
+    if text is None:
+        return None, conf, "empty"
+    if _echoes_prompt(text):
+        return None, conf, "prompt echo"
+    if any((s.get("compression_ratio") or 0) > _MAX_COMPRESSION for s in segments):
+        return None, conf, "repetition"
+    if conf is not None:
+        if conf < _MIN_LOGPROB:
+            return None, conf, "low confidence"
+        if conf < _SHORT_MIN_LOGPROB and len(text.split()) <= 6:
+            return None, conf, "low confidence (short)"
+    return text, conf, ""
 
 
 def _is_network_error(e: Exception) -> bool:
@@ -84,29 +135,43 @@ def _clean(text: str | None) -> str | None:
 
 
 class STT:
+    last_confidence: float | None = None   # Groq's confidence for the latest transcript (None = n/a)
+
     def __init__(self, model_size: str = "tiny.en", device: str = "cpu", compute_type: str = "int8",
                  beam_size: int = 1, no_speech_threshold: float = 0.6, language: str | None = None,
                  initial_prompt: str | None = None, cpu_threads: int = 8,
                  engine: str = "cloud", cloud_models: list[str] | None = None,
-                 cloud_timeout_s: float = 10.0, vocabulary: str | None = None) -> None:
-        from faster_whisper import WhisperModel
+                 cloud_timeout_s: float = 10.0, vocabulary: str | None = None,
+                 groq_model: str = "whisper-large-v3", groq_language: str | None = "en") -> None:
         self.beam_size = beam_size
         self.no_speech_threshold = no_speech_threshold
         self.language = "en" if model_size.endswith(".en") else language
         self.initial_prompt = initial_prompt
         self.engine = engine
         self.last_engine: str | None = None
-        log.info("Loading Whisper '%s' (%s/%s)...", model_size, device, compute_type)
-        self.model = WhisperModel(model_size, device=device, compute_type=compute_type, cpu_threads=cpu_threads)
+        # Local Whisper is the last fallback, and importing it takes 20-50 s (ctranslate2 pulls in
+        # transformers). With a cloud engine it loads in the background after startup.
+        self._model = None
+        self._model_ready = threading.Event()
+        self._model_error: Exception | None = None
+        self._model_args = (model_size, device, compute_type, cpu_threads)
+        if engine in ("cloud", "groq"):
+            threading.Thread(target=self._load_local, kwargs={"warm": True}, name="whisper-load", daemon=True).start()
+        else:
+            self._load_local()
+            if self._model_error:
+                raise self._model_error
 
         self._groq = None
         self._groq_off_until = 0.0
         self._groq_prompt = _GROQ_PROMPT + (f" {vocabulary}." if vocabulary else "")
+        self.groq_model = groq_model
+        self.groq_language = groq_language
         if engine == "groq":
             from core.services import services
             self._groq = services.get_groq()
             if self._groq is not None:
-                log.info("STT: Groq Whisper, then Gemini, then local Whisper")
+                log.info("STT: Groq %s (language=%s), then Gemini, then local Whisper", groq_model, groq_language or "auto")
             else:
                 log.warning("STT: GROQ_API_KEY not set - trying Gemini, then local Whisper")
         self._cloud = None
@@ -134,10 +199,44 @@ class STT:
         return _clean(resp.text)
 
     def _transcribe_groq(self, audio: np.ndarray) -> str | None:
-        return _clean(self._groq.transcribe(_to_wav_bytes(audio), prompt=self._groq_prompt))
+        result = self._groq.transcribe(_to_wav_bytes(audio), prompt=self._groq_prompt, model=self.groq_model,
+                                       language=self.groq_language, verbose=True)
+        text, conf, why = _accept_groq(result)
+        self.last_confidence = conf
+        if why and why != "empty":
+            log.info("STT dropped %r (%s, confidence %s)", (result.get("text") or "")[:80], why,
+                     "n/a" if conf is None else f"{conf:.2f}")
+        return text
+
+    def _load_local(self, warm: bool = False) -> None:
+        model_size, device, compute_type, cpu_threads = self._model_args
+        t0 = time.perf_counter()
+        try:
+            from faster_whisper import WhisperModel
+            log.info("Loading Whisper '%s' (%s/%s)...", model_size, device, compute_type)
+            self._model = WhisperModel(model_size, device=device, compute_type=compute_type, cpu_threads=cpu_threads)
+            if warm:
+                self._run_local(np.zeros(16000, np.float32))
+            log.info("Local Whisper ready in %.1fs (offline fallback)", time.perf_counter() - t0)
+        except Exception as e:  # noqa: BLE001 - missing package, bad model files
+            self._model_error = e
+            log.error("Local Whisper unavailable: %s", e)
+        finally:
+            self._model_ready.set()
+
+    @property
+    def model(self):
+        """The local Whisper model, waiting for the background load if it's still running."""
+        if not self._model_ready.wait(timeout=120) or self._model is None:
+            raise RuntimeError(f"local Whisper not available ({self._model_error or 'still loading'})")
+        return self._model
 
     def _transcribe_local(self, audio: np.ndarray) -> str | None:
-        segments, _info = self.model.transcribe(
+        return self._run_local(audio)
+
+    def _run_local(self, audio: np.ndarray) -> str | None:
+        model = self._model if self._model is not None else self.model
+        segments, _info = model.transcribe(
             audio, beam_size=self.beam_size, language=self.language, vad_filter=True,
             condition_on_previous_text=False, initial_prompt=self.initial_prompt,
             # temperature 0 disables whisper's retry-at-higher-temperature loop, which took
@@ -149,8 +248,10 @@ class STT:
     # ── public ────────────────────────────────
 
     def warm_up(self) -> None:
-        """Run the local model once so the offline fallback has no first-call delay."""
-        self._transcribe_local(np.zeros(16000, np.float32))
+        """Run the local model once so the offline fallback has no first-call delay (with a cloud engine the
+        background loader already does this)."""
+        if self.engine not in ("cloud", "groq"):
+            self._transcribe_local(np.zeros(16000, np.float32))
 
     def transcribe(self, audio: np.ndarray | None) -> str | None:
         if audio is None or len(audio) == 0:
@@ -164,7 +265,8 @@ class STT:
             try:
                 text = self._transcribe_groq(audio)
                 self.last_engine = "groq"
-                log.debug("Groq STT %.2fs: %r", time.perf_counter() - t0, text)
+                log.info("Groq STT %.2fs, confidence %s: %r", time.perf_counter() - t0,
+                         "n/a" if self.last_confidence is None else f"{self.last_confidence:.2f}", text)
                 return text
             except Exception as e:  # noqa: BLE001 - offline, quota, timeout
                 self._groq_off_until = time.time() + 60

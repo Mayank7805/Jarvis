@@ -3,7 +3,10 @@ core/audio_capture.py — Microphone capture, silence calibration, clap detectio
 
 * calibrate_silence_threshold(): ambient RMS x multiplier, clamped.
 * record_speech(): starts after the echo guard, waits up to `no_speech_timeout`
-  for speech to begin, stops after `silence_duration` of silence.
+  for speech to begin, stops after `silence_duration` of silence. Two things keep it from
+  cutting you off: a longer `opening_pause` while you have only said a word or two ("Jarvis…
+  [thinking]… open MetaTrader"), and hysteresis (once you are talking, a quieter level than the
+  onset threshold still counts as speech, so soft word endings don't end the recording).
 * open_input_stream(): retries on device errors instead of crashing.
 """
 
@@ -18,6 +21,24 @@ import sounddevice as sd
 from core.audio_state import audio_state
 
 log = logging.getLogger(__name__)
+
+# Called with the mic level (0-1, relative to the speech threshold) about 20 times a second while
+# recording, so the HUD's core can follow your voice. Set by core/assistant.py; never blocks.
+level_listener = None
+_LEVEL_EVERY_S = 0.05
+
+
+def _report_level(level: float, threshold: float, state: dict) -> None:
+    if level_listener is None:
+        return
+    now = time.monotonic()
+    if now - state.get("at", 0.0) < _LEVEL_EVERY_S:
+        return
+    state["at"] = now
+    try:
+        level_listener(float(min(1.0, level / max(threshold * 5.0, 1e-4))))
+    except Exception:
+        pass
 
 MIN_THRESHOLD = 0.004
 MAX_THRESHOLD = 0.08
@@ -85,14 +106,26 @@ def record_speech(
     max_record_seconds: float = 15.0,
     no_speech_timeout: float = 6.0,
     pre_roll_blocks: int = 4,
+    opening_pause: float | None = None,
+    opening_speech_s: float = 1.5,
+    hold_ratio: float = 0.6,
 ) -> np.ndarray | None:
-    """Record one utterance. Returns float32 mono audio, or None if nobody spoke."""
+    """Record one utterance. Returns float32 mono audio, or None if nobody spoke.
+
+    opening_pause     silence that ends the recording while less than `opening_speech_s` of speech
+                      has been heard (None = same as silence_duration)
+    hold_ratio        after onset, levels above silence_threshold x this still count as speech
+    """
     audio_state.wait_until_mic_free(30)
     frames: list[np.ndarray] = []
     pre_roll: list[np.ndarray] = []  # keep a little audio before speech onset
     has_speech = False
     silent_time = 0.0
     loud_blocks = 0
+    speech_time = 0.0
+    level_state: dict = {}
+    hold_threshold = silence_threshold * hold_ratio
+    opening_pause = silence_duration if opening_pause is None else max(opening_pause, silence_duration)
     start = time.monotonic()
     block_s = block_size / sample_rate
 
@@ -111,6 +144,7 @@ def record_speech(
                 frames.clear(); pre_roll.clear(); has_speech = False; loud_blocks = 0
                 continue
             level = rms(chunk)
+            _report_level(level, silence_threshold, level_state)
             elapsed = time.monotonic() - start
 
             if not has_speech:
@@ -126,8 +160,13 @@ def record_speech(
                 continue
 
             frames.append(chunk)
-            silent_time = silent_time + block_s if level < silence_threshold else 0.0
-            if silent_time >= silence_duration or elapsed >= max_record_seconds:
+            if level < hold_threshold:
+                silent_time += block_s
+            else:
+                silent_time = 0.0
+                speech_time += block_s
+            needed = opening_pause if speech_time < opening_speech_s else silence_duration
+            if silent_time >= needed or elapsed >= max_record_seconds:
                 break
 
     audio = np.concatenate(frames) if frames else None

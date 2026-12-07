@@ -20,7 +20,21 @@ export interface Toast { id: number; message: string; kind: "error" | "info" }
 export interface TranscriptLine { id: number; role: "user" | "jarvis"; text: string; partial?: boolean }
 export interface MonitorView { kind: "embed" | "image"; url: string; title: string }
 export interface MonitorLocation { lat: number; lon: number; accuracy_m: number; label: string; approximate: boolean }
-export interface MonitorState { view: MonitorView | null; location: MonitorLocation | null }
+export interface MonitorSource { title: string; url: string; site: string; snippet: string }
+/** A web answer Jarvis researched itself (skills/research.py), shown with its sources. */
+export interface MonitorAnswer { query: string; answer: string; provider: string; sources: MonitorSource[] }
+export interface GeoPoint { lat: number; lon: number; label: string }
+export interface RouteOption { coords: [number, number][]; distance: string; duration: string; via: string[] }
+/** A route Jarvis worked out (skills/directions.py), drawn on the World Monitor map. */
+export interface MonitorRoute { mode: string; from: GeoPoint; to: GeoPoint; routes: RouteOption[] }
+export interface Place { name: string; lat: number; lon: number; distance_m: number; kind: string; hours: string }
+export interface MonitorPlaces { query: string; center: GeoPoint; places: Place[] }
+/** What the World Monitor is showing. At most one of these is set; all null = the world map and feed. */
+export interface MonitorState {
+  view: MonitorView | null; location: MonitorLocation | null;
+  answer: MonitorAnswer | null; route: MonitorRoute | null; places: MonitorPlaces | null;
+}
+export const EMPTY_MONITOR: MonitorState = { view: null, location: null, answer: null, route: null, places: null };
 export interface AgentStep {
   index: number; tool: string; args: Record<string, any>; status: "running" | "ok" | "failed" | "confirm"; message: string;
   tier?: number;                 // risk tier 0 read-only · 1 reversible · 2 sensitive · 3 destructive
@@ -54,6 +68,8 @@ export interface JarvisState {
   skillMatched: string;
   worldMonitor: WorldMonitorData;
   dashboardOpen: boolean;
+  /** voice "open / hide the world monitor": the HUD shows or hides its panel */
+  monitorPanel: { open: boolean; at: number } | null;
   expandedNewsIndex: number | null;
   expandedSummary: string;
   alerts: ProactiveAlert[];
@@ -85,12 +101,16 @@ const INITIAL: JarvisState = {
   status: "offline", isConnected: false, bootStage: "", voiceEnabled: true,
   transcript: [], lastQuery: "", lastResponse: "",
   systemInfo: { cpu: 0, ram: 0, battery: -1 }, skillMatched: "",
-  worldMonitor: { type: "idle", payload: {} }, dashboardOpen: false, expandedNewsIndex: null, expandedSummary: "",
+  worldMonitor: { type: "idle", payload: {} }, dashboardOpen: false, monitorPanel: null, expandedNewsIndex: null, expandedSummary: "",
   alerts: [], toasts: [], uiMode: "normal", codingMode: false, confirmPrompt: "", agentStep: "", agent: NO_AGENT,
-  monitor: { view: null, location: null },
+  monitor: EMPTY_MONITOR,
 };
 
 export const API = "http://127.0.0.1:8765";
+
+/** Live mic level (0-1) from the backend's "audio_level" events. Written outside React state so the
+ * orb can read it every frame without re-rendering the app 20 times a second. */
+export const audioLevel = { mic: 0, at: 0 };
 const WS_URL = "ws://127.0.0.1:8765/ws";
 let nextId = 1;
 
@@ -164,6 +184,11 @@ export function useJarvis(): JarvisApi {
 
     const handle = (msg: { event: string; data?: Record<string, any> }) => {
       const d = msg.data || {};
+      if (msg.event === "audio_level") {
+        audioLevel.mic = Number(d.v) || 0;
+        audioLevel.at = performance.now();
+        return;
+      }
       if (msg.event === "error") toast(d.message || "Something went wrong.");
       if (msg.event === "proactive_alert") {
         const id = nextId++;
@@ -199,11 +224,20 @@ export function useJarvis(): JarvisApi {
           case "confirm_request":
             return { ...s, confirmPrompt: d.prompt || "" };
           case "monitor_view":
-            return { ...s, monitor: { ...s.monitor, view: { kind: d.kind === "image" ? "image" : "embed", url: d.url || "", title: d.title || "" } } };
+            return { ...s, monitor: { ...EMPTY_MONITOR, view: { kind: d.kind === "image" ? "image" : "embed", url: d.url || "", title: d.title || "" } } };
           case "monitor_location":
-            return { ...s, monitor: { view: null, location: { lat: d.lat, lon: d.lon, accuracy_m: d.accuracy_m ?? 0, label: d.label || "", approximate: !!d.approximate } } };
+            return { ...s, monitor: { ...EMPTY_MONITOR, location: { lat: d.lat, lon: d.lon, accuracy_m: d.accuracy_m ?? 0, label: d.label || "", approximate: !!d.approximate } } };
+          case "monitor_answer":
+            return { ...s, monitor: { ...EMPTY_MONITOR, answer: { query: d.query || "", answer: d.answer || "", provider: d.provider || "",
+                                                                  sources: Array.isArray(d.sources) ? d.sources : [] } } };
+          case "monitor_route":
+            return Array.isArray(d.routes) && d.routes.length && d.from && d.to
+              ? { ...s, monitor: { ...EMPTY_MONITOR, route: d as MonitorRoute } } : s;
+          case "monitor_places":
+            return d.center ? { ...s, monitor: { ...EMPTY_MONITOR, places: { query: d.query || "", center: d.center,
+                                                                              places: Array.isArray(d.places) ? d.places : [] } } } : s;
           case "monitor_close":
-            return { ...s, monitor: { view: null, location: null } };
+            return { ...s, monitor: EMPTY_MONITOR };
           case "agent_start":
             return { ...s, agent: { ...NO_AGENT, active: true, goal: d.goal || "", dryRun: !!d.dry_run } };
           case "agent_plan_update":
@@ -244,6 +278,8 @@ export function useJarvis(): JarvisApi {
             return { ...s, dashboardOpen: false, expandedNewsIndex: null, expandedSummary: "" };
           case "expand_news":
             return { ...s, dashboardOpen: true, expandedNewsIndex: d.index ?? null, expandedSummary: d.summary || "" };
+          case "monitor_panel":
+            return { ...s, monitorPanel: { open: !!d.open, at: Date.now() } };
           case "ui_mode":
             return { ...s, uiMode: (d.mode as UiMode) || "normal", codingMode: d.coding_mode ?? s.codingMode };
           default:
@@ -277,7 +313,7 @@ export function useJarvis(): JarvisApi {
     activate: () => { send({ type: "activate" }); },
     stopSpeaking: () => { send({ type: "stop" }); },
     stopAgent: () => { send({ type: "stop" }); },
-    closeMonitor: () => setState((s) => ({ ...s, monitor: { view: null, location: null } })),
+    closeMonitor: () => setState((s) => ({ ...s, monitor: EMPTY_MONITOR })),
     dismissAlert: (id) => setState((s) => ({ ...s, alerts: s.alerts.filter((a) => a.id !== id) })),
     dismissToast: (id) => setState((s) => ({ ...s, toasts: s.toasts.filter((t) => t.id !== id) })),
     closeDashboard: () => { setState((s) => ({ ...s, dashboardOpen: false })); send({ type: "command", text: "close dashboard", speak: false }); },

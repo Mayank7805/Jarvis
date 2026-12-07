@@ -11,11 +11,11 @@ import type { AgentRun, AgentStep } from "../hooks/useJarvis";
 const MARK: Record<AgentStep["status"], string> = { running: "◌", ok: "✓", failed: "✗", confirm: "?" };
 
 const OUTCOME: Record<string, string> = {
-  done: "COMPLETE", cancelled: "STOPPED", limit: "LIMIT REACHED", needs_confirmation: "AWAITING YES / NO",
+  done: "done", cancelled: "stopped", limit: "limit reached", needs_confirmation: "waiting for yes / no",
 };
 
 // Risk tiers (core/agent/autonomy.py)
-const TIER = ["READ", "ACT", "SENSITIVE", "DESTRUCTIVE"];
+const TIER = ["read", "act", "sensitive", "destructive"];
 
 function describe(step: AgentStep): string {
   const name = step.tool.replace(/_/g, " ");
@@ -25,13 +25,13 @@ function describe(step: AgentStep): string {
 
 export function AgentPanel({ run, onStop, compact = false }: { run: AgentRun; onStop: () => void; compact?: boolean }) {
   if (!run.plan && run.steps.length === 0 && run.subgoals.length === 0) return null;
-  const state = run.active ? "THINKING" : OUTCOME[run.outcome] || "";
-  const limit = run.outcome === "limit" && run.limit ? ` · ${run.limit.replace("_", " ").toUpperCase()}` : "";
+  const state = run.active ? "working" : OUTCOME[run.outcome] || "";
+  const limit = run.outcome === "limit" && run.limit ? ` · ${run.limit.replace("_", " ")}` : "";
   return (
     <div className={`agent${run.active ? " is-active" : ""}${compact ? " agent--compact" : ""}`}>
       <div className="agent__head">
-        <span className="agent__label">AGENT</span>
-        {run.dryRun && <span className="agent__badge agent__badge--dry" title="Simulated: only read-only steps really run">DRY RUN</span>}
+        <span className="agent__label">Task</span>
+        {run.dryRun && <span className="agent__badge agent__badge--dry" title="Simulated: only read-only steps really run">dry run</span>}
         <span className={`agent__state agent__state--${run.active ? "active" : run.outcome || "done"}`}>{state}{limit}</span>
         {run.confidence !== null && (
           <span className="agent__conf" title="Jarvis's own confidence that the plan meets the goal">
@@ -40,7 +40,7 @@ export function AgentPanel({ run, onStop, compact = false }: { run: AgentRun; on
           </span>
         )}
         {(run.active || run.outcome === "needs_confirmation") && (
-          <button className="agent__stop" onClick={onStop} title="Kill switch: stop everything and undo what can be undone">■ STOP</button>
+          <button className="agent__stop" onClick={onStop} title="Kill switch: stop everything and undo what can be undone">Stop</button>
         )}
       </div>
       {!compact && run.goal && <div className="agent__goal">“{run.goal}”</div>}

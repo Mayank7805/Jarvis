@@ -55,6 +55,8 @@ class AudioCfg(_Section):
     silence_threshold: float | Literal["auto"] = "auto"
     silence_multiplier: float = Field(3.5, gt=1, le=20)
     silence_duration: float = Field(0.7, gt=0.1, le=5)
+    # Pause allowed while you have said only a word or two ("Jarvis... open MetaTrader")
+    opening_pause: float = Field(1.2, gt=0.1, le=5)
     max_record_seconds: float = Field(40, gt=1, le=120)
     # Seconds to wait for the user to START speaking before giving up
     no_speech_timeout: float = Field(6, gt=1, le=60)
@@ -78,6 +80,10 @@ class STTCfg(_Section):
     cloud_timeout_s: float = Field(10, ge=10, le=30)   # Gemini rejects deadlines under 10 s
     # Names and terms the cloud transcriber should expect (spelling hints)
     vocabulary: str | None = None
+    # Groq Whisper. large-v3 with language "en" writes Hindi speech as Roman Hinglish and never
+    # drifts into another language; auto-detect turned Hinglish into Norwegian/Estonian gibberish.
+    groq_model: str = "whisper-large-v3"
+    groq_language: str | None = "en"
 
 
 class TTSCfg(_Section):

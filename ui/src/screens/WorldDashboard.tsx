@@ -6,7 +6,7 @@
  *   • Top headlines with image cards
  *   • Live market data (NIFTY, SENSEX, BTC) with sparklines
  *   • Sports headlines feed
- *   • Weather widget
+ *   • Weather (city, temperature, condition) in the header
  *   • Scrolling ticker bar
  *   • Expandable news detail view with Gemini summaries
  *
@@ -74,7 +74,7 @@ class WidgetBoundary extends Component<{ label: string; children: React.ReactNod
     console.error(`[WorldDashboard] ${this.props.label} widget failed:`, e);
   }
   render() {
-    return this.state.failed ? <div className="wd-unavailable">{this.props.label} UNAVAILABLE</div> : this.props.children;
+    return this.state.failed ? <div className="wd-unavailable">{this.props.label} unavailable</div> : this.props.children;
   }
 }
 
@@ -95,7 +95,7 @@ class DashboardMapErrorBoundary extends Component<
     if (this.state.hasError) {
       return (
         <div className="wd-map-fallback">
-          <span className="wd-map-fallback__label">MAP OFFLINE</span>
+          <span className="wd-map-fallback__label">Map offline</span>
         </div>
       );
     }
@@ -168,9 +168,9 @@ function getMarkerType(title: string): "conflict" | "business" | "science" {
 }
 
 const MARKER_COLORS: Record<string, string> = {
-  conflict: "#ff3366",
-  business: "#00ff88",
-  science: "#4488ff",
+  conflict: "#ff5a73",
+  business: "#6ff2c0",
+  science: "#7fa8ff",
 };
 
 function getMarkerCoords(title: string): [number, number] | null {
@@ -201,21 +201,6 @@ function timeAgo(dateStr: string): string {
   } catch {
     return "";
   }
-}
-
-// ── Weather Icon (CSS-based) ─────────────────────
-
-function WeatherIcon({ condition }: { condition: string }) {
-  const lower = condition.toLowerCase();
-  let icon = "☀";
-  if (lower.includes("cloud")) icon = "☁";
-  else if (lower.includes("rain") || lower.includes("drizzle")) icon = "🌧";
-  else if (lower.includes("thunder") || lower.includes("storm")) icon = "⛈";
-  else if (lower.includes("snow")) icon = "❄";
-  else if (lower.includes("mist") || lower.includes("fog") || lower.includes("haze")) icon = "🌫";
-  else if (lower.includes("clear")) icon = "☀";
-
-  return <span className="wd-weather-icon">{icon}</span>;
 }
 
 // ── Sparkline Component ──────────────────────────
@@ -264,7 +249,7 @@ function DashboardClock() {
   }, []);
 
   const time = now.toLocaleTimeString("en-IN", { hour12: false, hour: "2-digit", minute: "2-digit" });
-  return <span className="wd-header__clock">{time} IST</span>;
+  return <span className="wd-header__clock">{time}</span>;
 }
 
 // ── News Card Component ──────────────────────────
@@ -364,12 +349,12 @@ function ExpandedNews({
               target="_blank"
               rel="noopener noreferrer"
             >
-              Read Full Article →
+              Read the full article →
             </a>
             <span className="wd-expanded__time">{timeAgo(article.publishedAt)}</span>
           </div>
           <button className="wd-expanded__close" onClick={onClose}>
-            ✕ CLOSE
+            Close
           </button>
         </div>
       </div>
@@ -381,7 +366,7 @@ function ExpandedNews({
 
 function MarketRow({ market }: { market: MarketItem }) {
   const isPositive = market.changePercent >= 0;
-  const color = isPositive ? "#00ff88" : "#ff3366";
+  const color = isPositive ? "#6ff2c0" : "#ff5a73";
   const arrow = isPositive ? "▲" : "▼";
 
   // Format value
@@ -528,20 +513,18 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
         id="world-dashboard"
       >
         {/* Scanline overlay */}
-        <div className="wd-scanline" />
 
         {/* ── Header ── */}
         <header className="wd-header">
           <div className="wd-header__left">
-            <span className="wd-header__diamond">◆</span>
-            <span className="wd-header__title">W O R L D &nbsp; I N T E L L I G E N C E</span>
+            <span className="wd-header__title">World Intelligence</span>
           </div>
           <div className="wd-header__right">
             {weather && (
               <div className="wd-header__weather">
-                <WeatherIcon condition={weather.condition} />
                 <span className="wd-header__weather-city">{weather.city}</span>
-                <span className="wd-header__weather-temp">{weather.temp}°C</span>
+                <span className="wd-header__weather-temp">{Math.round(weather.temp)}°</span>
+                <span className="wd-header__weather-cond">{weather.condition}</span>
               </div>
             )}
             <DashboardClock />
@@ -600,21 +583,20 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
                 ))}
               </MapContainer>
             </DashboardMapErrorBoundary>
-            <div className="wd-map__label">GLOBAL INTELLIGENCE OVERLAY</div>
 
             {/* Map legend */}
             <div className="wd-map__legend">
               <span className="wd-map__legend-item">
                 <span className="wd-map__legend-dot" style={{ background: "#ff3366" }} />
-                CONFLICT
+                Conflict
               </span>
               <span className="wd-map__legend-item">
                 <span className="wd-map__legend-dot" style={{ background: "#00ff88" }} />
-                ECONOMY
+                Economy
               </span>
               <span className="wd-map__legend-item">
                 <span className="wd-map__legend-dot" style={{ background: "#4488ff" }} />
-                SCIENCE
+                Science
               </span>
             </div>
           </div>
@@ -624,20 +606,20 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
             {/* Top Headlines */}
             <div className="wd-headlines">
               <div className="wd-section-header">
-                <span className="wd-section-label">◆ TOP HEADLINES</span>
-                <span className="wd-section-count">{news.length} STORIES</span>
+                <span className="wd-section-label">Top headlines</span>
+                <span className="wd-section-count">{news.length} stories</span>
               </div>
-              <WidgetBoundary label="HEADLINES">
+              <WidgetBoundary label="Headlines">
               <div className="wd-cards-row">
                 {!loading && news.length === 0 ? (
-                  <div className="wd-unavailable">{failed ? "NEWS FEED OFFLINE" : "NO HEADLINES RIGHT NOW"}</div>
+                  <div className="wd-unavailable">{failed ? "News feed offline" : "No headlines right now"}</div>
                 ) : loading ? (
                   <div className="wd-loading">
                     <motion.span
                       animate={{ opacity: [0.3, 1, 0.3] }}
                       transition={{ duration: 1.5, repeat: Infinity }}
                     >
-                      LOADING INTELLIGENCE...
+                      Loading…
                     </motion.span>
                   </div>
                 ) : (
@@ -659,23 +641,23 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
               {/* Markets */}
               <div className="wd-markets">
                 <div className="wd-section-header">
-                  <span className="wd-section-label">◆ MARKETS</span>
+                  <span className="wd-section-label">Markets</span>
                   <motion.span
                     className="wd-live-dot"
                     animate={{ opacity: [1, 0.2, 1] }}
                     transition={{ duration: 1.5, repeat: Infinity }}
                   >
-                    ● LIVE
+                    Live
                   </motion.span>
                 </div>
-                <WidgetBoundary label="MARKETS">
+                <WidgetBoundary label="Markets">
                   <div className="wd-markets__list">
                     {["nifty", "sensex", "btc"].map((key) => {
                       const m = markets[key];
                       return m && m.value ? (
                         <MarketRow key={key} market={m} />
                       ) : (
-                        <div key={key} className="wd-unavailable wd-unavailable--row">{key.toUpperCase()} · NO DATA</div>
+                        <div key={key} className="wd-unavailable wd-unavailable--row">{key === "btc" ? "BTC" : key[0].toUpperCase() + key.slice(1)} · no data</div>
                       );
                     })}
                   </div>
@@ -685,12 +667,12 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
               {/* Sports */}
               <div className="wd-sports">
                 <div className="wd-section-header">
-                  <span className="wd-section-label">◆ SPORTS</span>
-                  <span className="wd-section-count">{sports.length} ITEMS</span>
+                  <span className="wd-section-label">Sports</span>
+                  <span className="wd-section-count">{sports.length} stories</span>
                 </div>
-                <WidgetBoundary label="SPORTS">
+                <WidgetBoundary label="Sports">
                 <div className="wd-sports__list">
-                  {sports.length === 0 && !loading && <div className="wd-unavailable">SPORTS FEED UNAVAILABLE</div>}
+                  {sports.length === 0 && !loading && <div className="wd-unavailable">Sports feed unavailable</div>}
                   {sports.slice(0, 4).map((article, i) => (
                     <motion.div
                       key={`sport-${i}`}
@@ -714,11 +696,11 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
         <div className="wd-ticker">
           <div className="wd-ticker__track">
             {[...news, ...sports].map((a, i) => (
-              <span key={i} className="wd-ticker__item">◆ {a.title}</span>
+              <span key={i} className="wd-ticker__item">{a.title}</span>
             ))}
             {/* Duplicate for seamless loop */}
             {[...news, ...sports].map((a, i) => (
-              <span key={`dup-${i}`} className="wd-ticker__item">◆ {a.title}</span>
+              <span key={`dup-${i}`} className="wd-ticker__item">{a.title}</span>
             ))}
           </div>
         </div>
@@ -726,7 +708,7 @@ export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose
         {/* ── Expanded News Overlay ── */}
         <AnimatePresence>
           {localExpanded !== null && news.at(localExpanded) && (
-            <WidgetBoundary label="STORY">
+            <WidgetBoundary label="Story">
               <ExpandedNews
                 article={news.at(localExpanded)!}
                 index={localExpanded}

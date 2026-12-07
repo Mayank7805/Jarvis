@@ -4,12 +4,19 @@
  * Frameless HUD window, tray icon, Ctrl+Shift+J toggle, single instance,
  * voice-controlled modes (normal / dark / minimal / hidden) and automatic
  * reload if the renderer crashes. Backend reconnects are handled in the renderer.
+ *
+ * Second display: when another monitor is connected, the World Monitor (maps, routes, research
+ * answers, pages, the news dashboard) gets its own borderless window filling that display, and the
+ * HUD stays clean (core + conversation). Plugging the display in or out, or moving the HUD to the
+ * other screen, rearranges this automatically. Tray: "World Monitor on second display".
  */
 
 const { app, BrowserWindow, globalShortcut, Tray, Menu, nativeImage, ipcMain, screen, shell } = require("electron");
 const path = require("path");
 
 let mainWindow = null;
+let monitorWindow = null;      // World Monitor on the second display (null = single display or turned off)
+let monitorEnabled = true;
 let tray = null;
 let normalBounds = null;
 let mode = "normal";
@@ -20,8 +27,13 @@ const arg = (name) => (process.argv.find((a) => a.startsWith(`--${name}=`)) || "
 const SHOT = arg("screenshot");
 // --headless: render off-screen and stay running (soak tests without covering the user's screen)
 const HEADLESS = process.argv.includes("--headless");
+// --view=monitor: load the World Monitor screen in the main window (screenshots of the second display)
+const VIEW = arg("view");
 
-if (!app.requestSingleInstanceLock()) {
+if (SHOT) {
+  // screenshots run beside a live HUD: own profile, no single-instance lock
+  app.setPath("userData", path.join(require("os").tmpdir(), `jarvis-hud-shot-${process.pid}`));
+} else if (!app.requestSingleInstanceLock()) {
   app.quit();
 }
 
@@ -40,12 +52,12 @@ function toggleWindow() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 800,
+    width: Number((arg("size") || "").split("x")[0]) || 1400,    // --size=WxH for screenshots
+    height: Number((arg("size") || "").split("x")[1]) || 800,
     minWidth: 380,
     minHeight: 420,
     frame: false,
-    backgroundColor: "#0a0a0f",
+    backgroundColor: "#000000",
     show: false,
     title: "J.A.R.V.I.S HUD",
     ...(SHOT || HEADLESS ? { skipTaskbar: true, focusable: false } : {}),
@@ -58,7 +70,9 @@ function createWindow() {
     },
   });
 
-  mainWindow.loadFile(path.join(__dirname, "..", "src", "index.html"));
+  mainWindow.loadFile(path.join(__dirname, "..", "src", "index.html"), VIEW ? { query: { view: VIEW } } : undefined);
+  // (re)tell the HUD whether the World Monitor lives on another display, also after a renderer reload
+  mainWindow.webContents.on("did-finish-load", () => mainWindow.webContents.send("external-monitor", !!monitorWindow));
 
   // Surface renderer warnings/errors in the HUD's console window (and logs)
   mainWindow.webContents.on("console-message", (_e, level, message, line, source) => {
@@ -111,6 +125,70 @@ function createWindow() {
   });
 }
 
+// ── World Monitor on the second display ───────────────────────────
+
+function externalDisplay() {
+  const displays = screen.getAllDisplays();
+  if (displays.length < 2) return null;
+  const hud = mainWindow ? screen.getDisplayMatching(mainWindow.getBounds()) : screen.getPrimaryDisplay();
+  // prefer a display that isn't the HUD's; among those, the largest
+  return displays.filter((d) => d.id !== hud.id)
+    .sort((a, b) => b.workArea.width * b.workArea.height - a.workArea.width * a.workArea.height)[0] || null;
+}
+
+function notifyExternal() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("external-monitor", !!monitorWindow);
+  if (tray) tray.setContextMenu(trayMenu());
+}
+
+function syncMonitorWindow() {
+  if (SHOT || HEADLESS) return;
+  const display = monitorEnabled ? externalDisplay() : null;
+  if (!display) {
+    if (monitorWindow) { const w = monitorWindow; monitorWindow = null; w.destroy(); }
+    notifyExternal();
+    return;
+  }
+  if (monitorWindow) {
+    monitorWindow.setBounds(display.workArea);
+    return;
+  }
+  monitorWindow = new BrowserWindow({
+    ...display.workArea,
+    frame: false,
+    backgroundColor: "#000000",
+    title: "Jarvis · World Monitor",
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  monitorWindow.loadFile(path.join(__dirname, "..", "src", "index.html"), { query: { view: "monitor" } });
+  monitorWindow.once("ready-to-show", () => monitorWindow && monitorWindow.showInactive());   // don't steal focus
+  monitorWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  monitorWindow.webContents.on("render-process-gone", () => setTimeout(() => monitorWindow && monitorWindow.reload(), 1000));
+  monitorWindow.on("closed", () => {
+    if (monitorWindow) {          // closed by the user (Alt+F4): keep it off until turned back on from the tray
+      monitorWindow = null;
+      monitorEnabled = false;
+      notifyExternal();
+    }
+  });
+  notifyExternal();
+}
+
+let syncTimer = null;
+function scheduleMonitorSync() {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncMonitorWindow, 400);
+}
+
 function setMode(next) {
   if (!mainWindow || next === mode) return;
   const prev = mode;
@@ -142,18 +220,24 @@ function createTray() {
   );
   tray = new Tray(icon);
   tray.setToolTip("Jarvis HUD (Ctrl+Shift+J)");
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: "Show HUD", click: () => { setMode("normal"); showWindow(); } },
-      { label: "Minimal HUD", click: () => setMode("minimal") },
-      { label: "Hide HUD", click: () => setMode("hidden") },
-      { type: "separator" },
-      { label: "Reload HUD", click: () => mainWindow && mainWindow.reload() },
-      { type: "separator" },
-      { label: "Quit HUD", click: () => { app.isQuitting = true; app.quit(); } },
-    ])
-  );
+  tray.setContextMenu(trayMenu());
   tray.on("click", toggleWindow);
+}
+
+function trayMenu() {
+  const twoDisplays = screen.getAllDisplays().length > 1;
+  return Menu.buildFromTemplate([
+    { label: "Show HUD", click: () => { setMode("normal"); showWindow(); } },
+    { label: "Minimal HUD", click: () => setMode("minimal") },
+    { label: "Hide HUD", click: () => setMode("hidden") },
+    { type: "separator" },
+    { label: "World Monitor on second display", type: "checkbox", checked: monitorEnabled, enabled: twoDisplays,
+      click: (item) => { monitorEnabled = item.checked; syncMonitorWindow(); } },
+    { type: "separator" },
+    { label: "Reload HUD", click: () => { mainWindow && mainWindow.reload(); monitorWindow && monitorWindow.reload(); } },
+    { type: "separator" },
+    { label: "Quit HUD", click: () => { app.isQuitting = true; app.quit(); } },
+  ]);
 }
 
 function setupIPC() {
@@ -165,6 +249,7 @@ function setupIPC() {
     mainWindow.webContents.send("always-on-top-changed", onTop);
   });
   ipcMain.on("open-dashboard", () => {
+    if (monitorWindow) return;      // the dashboard shows on the second display instead
     if (mode === "minimal") setMode("normal");
     showWindow();
     mainWindow.setFullScreen(true);
@@ -188,6 +273,9 @@ app.whenReady().then(() => {
   setupIPC();
   if (SHOT || HEADLESS) return;
   createTray();
+  syncMonitorWindow();
+  for (const ev of ["display-added", "display-removed", "display-metrics-changed"]) screen.on(ev, scheduleMonitorSync);
+  mainWindow.on("moved", scheduleMonitorSync);     // HUD dragged to the other screen: swap
   // Ctrl+Shift+J is the documented toggle; if another app already owns it, fall back to Ctrl+Alt+J.
   const keys = ["Control+Shift+J", "Control+Alt+J"];
   const used = keys.find((k) => globalShortcut.register(k, toggleWindow));

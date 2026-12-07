@@ -289,11 +289,12 @@ class GroqClient:
         raise GeminiUnavailable("Groq: " + "; ".join(errors))
 
     def transcribe(self, wav: bytes, prompt: str = "", model: str = "whisper-large-v3-turbo",
-                   language: str | None = None, timeout: float = 6.0) -> str:
-        """Speech-to-text with Groq's hosted Whisper."""
+                   language: str | None = None, timeout: float = 6.0, verbose: bool = False):
+        """Speech-to-text with Groq's hosted Whisper. Returns the text, or with verbose=True the whole
+        verbose_json answer (text, language, segments with avg_logprob / compression_ratio)."""
         if not self._api_key:
             raise GeminiUnavailable("GROQ_API_KEY is not set")
-        data = {"model": model, "response_format": "json", "temperature": "0"}
+        data = {"model": model, "response_format": "verbose_json" if verbose else "json", "temperature": "0"}
         if prompt:
             data["prompt"] = prompt[:800]
         if language:
@@ -302,7 +303,7 @@ class GroqClient:
                           files={"file": ("audio.wav", wav, "audio/wav")}, data=data, timeout=timeout)
         if not r.ok:
             raise GeminiUnavailable(f"Groq STT {r.status_code}: {r.text[:160]}")
-        return (r.json().get("text") or "").strip()
+        return r.json() if verbose else (r.json().get("text") or "").strip()
 
 
 __all__ = ["GroqClient", "to_openai_messages", "to_openai_tools"]

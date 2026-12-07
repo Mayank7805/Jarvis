@@ -94,3 +94,36 @@ def test_quota_error_still_tries_gemini():
         raise RuntimeError("Groq STT 429: rate limit")
     s._transcribe_groq = quota
     assert s.transcribe(_speech()) == "cloud text"
+
+
+# ── Groq result guards (numbers taken from real Groq whisper-large-v3 answers) ──
+
+def _groq_result(text, logprob=-0.15, compression=0.9):
+    return {"text": text, "language": "English",
+            "segments": [{"text": text, "avg_logprob": logprob, "no_speech_prob": 0.1, "compression_ratio": compression}]}
+
+
+def test_groq_accepts_confident_hinglish_and_english():
+    for text, lp in [("Kal subah 7 baje ka alarm laga do.", -0.18), ("Jarvis, Chrome, Kholo aur YouTube par koi gaana baja.", -0.34),
+                     ("Open MetaTrader and show me the EURUSD chart.", -0.11)]:
+        assert stt_mod._accept_groq(_groq_result(text, lp))[0] == text
+
+
+def test_groq_drops_noise_hallucinations():
+    assert stt_mod._accept_groq(_groq_result("I think it's a good thing.", -0.62))[0] is None   # short + unsure
+    assert stt_mod._accept_groq(_groq_result("Thank you for watching.", -0.6))[0] is None
+    assert stt_mod._accept_groq(_groq_result("so " * 40, -0.2, compression=5.0))[0] is None    # repetition loop
+    assert stt_mod._accept_groq(_groq_result("A long sentence nobody said, made up from the fan noise.", -0.9))[0] is None
+
+
+def test_groq_drops_prompt_read_back_but_not_real_commands():
+    echo = ("Aaj ka weather kaisa hai? Bitcoin ka 4 hour chart dikhao. Mujhe ek joke sunao yaar. "
+            "Open Chrome and search for flights. Jarvis, Mayank, BTC.")
+    assert stt_mod._accept_groq(_groq_result(echo, -0.12))[0] is None       # confident, yet only the prompt
+    for real in ("Bitcoin ka 4 hour chart dikhao", "Notepad kholo aur aaj ka weather kaisa hai?",
+                 "Set a stop loss and take profit on gold"):
+        assert stt_mod._accept_groq(_groq_result(real, -0.2))[0] == real
+
+
+def test_groq_without_segments_still_works():
+    assert stt_mod._accept_groq({"text": "Open WhatsApp."})[0] == "Open WhatsApp."

@@ -117,7 +117,8 @@ def test_inverted_order_fails_without_asking_for_a_yes():
 
 
 def test_agent_rules_cover_initiative_monitor_and_trading():
-    from core.agent.loop import AGENT_RULES
+    from core.agent.loop import rules_for
+    AGENT_RULES = rules_for(None, True)
     assert "instead of telling the user how" in AGENT_RULES
     assert "World Monitor by default" in AGENT_RULES
     assert "Never offer, suggest or place an order" in AGENT_RULES

@@ -16,7 +16,6 @@ import queue
 import re
 import threading
 from concurrent.futures import Future
-from urllib.parse import quote_plus
 
 from core.agent.registry import Safety, ToolResult
 from core.config import PROJECT_ROOT
@@ -178,11 +177,24 @@ def _locate(page, target: str):
 
 # ── tools ────────────────────────────────────────────────────────────────
 
+_SEARCH_PAGE = re.compile(r"^https?://(www\.)?(google\.[a-z.]+/search|bing\.com/search|duckduckgo\.com/(html/)?\?|"
+                          r"search\.yahoo\.com/search)", re.I)
+
+
 def browser_open(url: str) -> ToolResult:
     u = url.strip()
+    if not re.match(r"^[a-z]+://", u, re.I) and not re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", u):
+        from skills.research import web_research      # search words, not an address
+        return web_research(u)
+    if _SEARCH_PAGE.match(u):
+        # Google answers automated browsers with a captcha and headless Bing returns junk: search properly instead
+        from urllib.parse import parse_qs, urlparse
+        from skills.research import web_research
+        q = (parse_qs(urlparse(u).query).get("q") or [""])[0]
+        if q:
+            return web_research(q)
     if not re.match(r"^[a-z]+://", u, re.I):
-        u = f"https://{u}" if re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", u) else \
-            f"https://www.bing.com/search?q={quote_plus(u)}"   # Google serves automated browsers a captcha
+        u = f"https://{u}"
 
     def work(b):
         page = b.page()

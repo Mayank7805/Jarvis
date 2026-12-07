@@ -69,6 +69,36 @@ def test_record_speech_captures_utterance_and_stops_on_silence(monkeypatch):
     assert 20 * 1024 <= len(audio) <= 32 * 1024   # speech + pre-roll + trailing silence
 
 
+def _level_blocks(levels, n=1024):
+    """One block per level: Gaussian noise with that RMS (0 = digital silence)."""
+    rng = np.random.default_rng(1)
+    return [(rng.normal(0, 1, n) * lv).astype(np.float32) for lv in levels]
+
+
+def test_record_speech_waits_longer_after_a_single_word(monkeypatch):
+    """'Jarvis… [1 s thinking]… open MetaTrader' is one command, not 'Jarvis.' then a new turn."""
+    audio_state._last_speech_end = 0
+    # 0.5 s word, 1.0 s pause (longer than silence_duration, shorter than opening_pause), 1 s more speech
+    levels = [0.2] * 8 + [0.0] * 16 + [0.2] * 16 + [0.0] * 40
+    monkeypatch.setattr(audio_capture, "open_input_stream", lambda **kw: FakeStream(_level_blocks(levels)))
+    audio = record_speech(silence_threshold=0.05, silence_duration=0.7, opening_pause=1.2, no_speech_timeout=5)
+    assert audio is not None and len(audio) >= (8 + 16 + 16) * 1024      # the second half was kept
+
+    # without the opening pause the same audio is cut after the first word
+    monkeypatch.setattr(audio_capture, "open_input_stream", lambda **kw: FakeStream(_level_blocks(levels)))
+    short = record_speech(silence_threshold=0.05, silence_duration=0.7, no_speech_timeout=5)
+    assert short is not None and len(short) < (8 + 16) * 1024
+
+
+def test_record_speech_keeps_soft_word_endings(monkeypatch):
+    """Once talking, speech a bit under the onset threshold (trailing syllables) doesn't end the turn."""
+    audio_state._last_speech_end = 0
+    levels = [0.2] * 30 + [0.035] * 15 + [0.2] * 10 + [0.0] * 30     # 0.035 = 70 % of the 0.05 threshold
+    monkeypatch.setattr(audio_capture, "open_input_stream", lambda **kw: FakeStream(_level_blocks(levels)))
+    audio = record_speech(silence_threshold=0.05, silence_duration=0.7, no_speech_timeout=5)
+    assert audio is not None and len(audio) >= (30 + 15 + 10) * 1024
+
+
 def test_record_speech_returns_none_without_speech(monkeypatch):
     audio_state._last_speech_end = 0
     stream = FakeStream(blocks([("silence", 400)]))
@@ -127,3 +157,18 @@ def test_command_runs_through_assistant(client):
 def test_screenshot_path_traversal_rejected(client):
     assert client.get("/screenshots/..%5C..%5C.env").status_code in (400, 404)
     assert client.get("/screenshots/notascreenshot.txt").status_code == 400
+
+
+def test_mic_level_is_reported_to_the_hud_throttled():
+    from core import audio_capture
+    seen = []
+    audio_capture.level_listener = seen.append
+    try:
+        state = {}
+        audio_capture._report_level(0.05, 0.01, state)      # 0.05 / (0.01*5) = 1.0
+        audio_capture._report_level(0.02, 0.01, state)      # within 50 ms: dropped
+        state["at"] = 0
+        audio_capture._report_level(0.0, 0.01, state)
+        assert seen == [1.0, 0.0]
+    finally:
+        audio_capture.level_listener = None

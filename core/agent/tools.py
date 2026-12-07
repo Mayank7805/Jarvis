@@ -193,15 +193,9 @@ def top_processes(sort: str = "memory", count: int = 5) -> ToolResult:
 
 
 def web_lookup(query: str) -> ToolResult:
-    from core.services import services
-    from llm.gemini_client import GeminiUnavailable
-    try:
-        answer = services.get_gemini().search_and_answer(query)
-    except GeminiUnavailable as e:
-        return ToolResult(False, "I couldn't verify this with a live search right now "
-                                 f"({str(e)[:150]}). Do not answer from memory; tell the user it couldn't be checked, "
-                                 "or try browser_open on a reliable site.")
-    return ToolResult(bool(answer), answer or "The search returned nothing.")
+    """Live web answer with sources, shown in the World Monitor (skills/research.py)."""
+    from skills.research import web_research
+    return web_research(query)
 
 
 def _set_volume_undoable(**args) -> ToolResult:
@@ -317,8 +311,9 @@ def build_registry() -> ToolRegistry:
     add(Tool("open_app", "Open a desktop application (notepad, chrome, vs code, spotify, settings...). Waits for its window.",
              _s(name=STR), app_launcher.open_app))
     add(Tool("open_url", "Open a website in the browser.", _s(url=STR), app_launcher.open_url))
-    add(Tool("web_search", "Search Google (or YouTube when site='youtube') in the browser.",
-             _s(query=STR, **{"site?": OPT_STR}), app_launcher.web_search))
+    add(Tool("web_search", "Web research shown on Jarvis's screen; site='youtube' shows a video there. "
+             "open_in_browser=true ONLY if the user says Chrome / browser.",
+             _s(query=STR, **{"site?": OPT_STR, "open_in_browser?": {"type": "boolean"}}), app_launcher.web_search))
     add(Tool("type_text", "Type text into the currently focused window. Use after open_app.",
              _s(text=STR, **{"press_enter?": {"type": "boolean"}}), system_control.type_text))
     add(Tool("new_document", "Open a new blank document (Ctrl+N) in an editor and verify it; use between open_app and type_text.",
@@ -340,7 +335,7 @@ def build_registry() -> ToolRegistry:
     add(Tool("system_info", "Battery, CPU, RAM or disk status.",
              _s(**{"kind?": {"type": "string", "enum": ["battery", "cpu", "ram", "disk", "all"]}}), system_info))
     add(Tool("take_screenshot", "Save a screenshot.", _s(), screenshot.take_screenshot))
-    add(Tool("read_screen", "Look at the screen with vision AI and answer a question about it (read, explain, solve).",
+    add(Tool("read_screen", "Look at the screen and answer a question about it.",
              _s(**{"question?": OPT_STR, "lang?": LANG}), screenshot.read_screen))
     add(Tool("add_note", "Save a note.", _s(text=STR), lambda text: notes.add_note(text)))
     add(Tool("read_notes", "Read the latest notes aloud.", _s(**{"count?": {"type": "integer", "minimum": 1, "maximum": 20}}),
@@ -355,32 +350,55 @@ def build_registry() -> ToolRegistry:
              _s(action={"type": "string", "enum": ["pause", "resume", "stop", "louder", "quieter"]}), player.control))
     # ── Location + showing things in the HUD's World Monitor (not in a browser) ──
     from skills import location, monitor
-    add(Tool("my_location", "The user's current location from Windows location services (Wi-Fi/GPS, ~10-200 m), "
-             "with the nearby address; marks it on the World Monitor map. Use for 'where am I', 'my location'.",
+    add(Tool("my_location", "The user's current location and address ('where am I'), marked on the World Monitor map.",
              _s(), location.my_location))
-    add(Tool("enable_location", "Turn on Windows location services for Jarvis (user + desktop apps; flips the "
-             "Settings switch if the system-wide one is off). Use when my_location says location is off.",
+    add(Tool("enable_location", "Turn on Windows location services (when my_location says they're off).",
              _s(), location.enable_location, safety=Safety.CONFIRM,
              confirm_text=lambda a: "Location services are off. Shall I turn them on?"))
-    add(Tool("show_on_map", "Show a place or coordinates on a map INSIDE the World Monitor (default Google Maps "
-             "embedded; provider 'hud' = Jarvis's own dark map). Use for 'open Google Maps', 'show X on the map'.",
+    add(Tool("show_on_map", "Show a place on a map in the World Monitor ('open Google Maps', 'show X on the map'); "
+             "provider 'hud' = Jarvis's own map.",
              _s(**{"place?": OPT_STR, "lat?": {"type": "number"}, "lon?": {"type": "number"},
                    "zoom?": {"type": "integer", "minimum": 2, "maximum": 20},
                    "provider?": {"type": "string", "enum": ["google", "hud"]}}), location.show_on_map))
-    add(Tool("show_in_monitor", "Show a YouTube video (link or youtube_search words), a Google Maps link or an "
-             "image INSIDE the World Monitor. Default way to show the user things; it says if a site can't be embedded.",
+    add(Tool("show_in_monitor", "Show a YouTube video (link or youtube_search words), map link or image in the "
+             "World Monitor: the default way to show things.",
              _s(**{"url?": OPT_STR, "youtube_search?": OPT_STR, "title?": OPT_STR}), monitor.show_in_monitor))
     add(Tool("close_monitor_view", "Close what's shown in the World Monitor and return to the world map.",
              _s(), monitor.close_monitor_view))
 
     from skills.live_data import live_price
-    add(Tool("live_price", "Exact live price from market feeds (Binance / Yahoo Finance) with time and source: "
-             "currencies (USD to INR = 'USDINR'), crypto, gold/silver/crude, indices (Nifty, Sensex), stocks "
-             "('RELIANCE.NS', 'AAPL'). ALWAYS use this for any price or exchange rate it covers.",
+    add(Tool("live_price", "Exact live price with source and time: currencies, crypto, metals, crude, indices, "
+             "stocks. ALWAYS use for any price or exchange rate.",
              _s(asset={"type": "string", "minLength": 1,
-                       "description": "e.g. 'USDINR', 'bitcoin', 'gold', 'nifty', 'EURUSD', 'TCS.NS'"}), live_price))
-    add(Tool("web_lookup","Answer a question with a live Google search (scores, prices, recent events, facts "
-             "that may have changed). Returns a short answer.", _s(query=STR), web_lookup))
+                       "description": "e.g. USDINR, bitcoin, gold, nifty, EURUSD, TCS.NS, AAPL"}), live_price))
+    add(Tool("web_lookup", "Live web search for facts that change (scores, events, fuel prices, recommendations); "
+             "answer and sources also shown in the World Monitor.",
+             _s(query=STR), web_lookup))
+    from skills import directions as nav
+    add(Tool("directions", "Shortest route between two places, worked out by Jarvis: distance, time without traffic, "
+             "main roads, alternatives; drawn on the World Monitor map. Use for 'shortest path / route / how far / "
+             "how long to reach'. Give FULL place names with area and city (expand abbreviations: 'GGSIPU' -> "
+             "'Guru Gobind Singh Indraprastha University, Dwarka, Delhi'). Empty origin = the user's location.",
+             _s(destination=STR, **{"origin?": OPT_STR,
+                                    "mode?": {"type": "string", "enum": ["driving", "walking", "cycling"]}}),
+             nav.directions))
+    add(Tool("nearby_places", "Places of a kind near somewhere (cafe, restaurant, food, atm, hospital, pharmacy, "
+             "petrol, metro, parking, gym, park, mall, supermarket, hotel...), nearest first, marked on the World "
+             "Monitor map. No prices or ratings: for 'cheapest' / 'best' also use web_lookup. Full place names.",
+             _s(what=STR, **{"near?": OPT_STR, "radius_m?": {"type": "integer", "minimum": 200, "maximum": 5000}}),
+             nav.nearby_places))
+    from skills import home
+    add(Tool("home_control", "Control a home appliance through Home Assistant: lights, fans, plugs, AC, geyser, TV, "
+             "curtains, locks, scenes. device = the name and/or room as the user said it ('bedroom light', 'hall fan', "
+             "'all lights', 'living room ac'). Risky ones (unlock, geyser/AC/heater on, many devices) ask the user first.",
+             _s(device=STR, action={"type": "string", "enum": list(home._ACTIONS)},
+                **{"value?": {"type": ["number", "string"], "description": "brightness/speed/volume 0-100, temperature "
+                              "in degrees C, colour name or hvac mode (cool, heat, dry, fan_only, auto)"}}),
+             home.home_control, safety_fn=home.risky, confirm_text=home.confirm_text))
+    add(Tool("home_status", "State of a home device ('is the geyser on?'), or of the whole house when device is empty.",
+             _s(**{"device?": OPT_STR}), home.home_status))
+    add(Tool("home_devices", "List the home devices Jarvis can control, by room (optionally one room).",
+             _s(**{"area?": OPT_STR}), home.home_devices))
     add(Tool("weather","Current weather for a city (default: home city).", _s(**{"city?": OPT_STR}), weather))
     add(Tool("news", "Latest headlines, optionally on a topic.", _s(**{"topic?": OPT_STR}), news))
     add(Tool("clipboard", "Read the clipboard or copy text to it.",

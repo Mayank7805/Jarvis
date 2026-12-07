@@ -46,6 +46,11 @@ _DASH_CLOSE = re.compile(r"^(close|close it|close (the )?(dashboard|world dashbo
                          r"back to (the )?hud|hide (the )?dashboard|dashboard band karo|band karo)$", re.I)
 _EXPAND = re.compile(r"\b(tell me more|more about|expand|details?|elaborate|explain|open)\b.*\b(news|story|headline|article)\b|"
                      r"\b(news|story|headline|khabar)\b.*\b(ke baare mein|batao|explain)\b", re.I)
+# the World Monitor is the HUD's own panel (map, routes, answers, news), never an app to launch
+_MON_CLOSE = re.compile(r"\b(close|hide|minimi[sz]e|remove|band karo|hatao)\b( the| my)? world ?monitor\b|"
+                        r"\bworld ?monitor\b.{0,12}\b(band|close|hide|off|hatao)\b", re.I)
+_MON_OPEN = re.compile(r"\b(open|show|bring up|display|launch|start|kholo|dikhao|chalu)\b( me)?( the| my)? world ?monitor\b|"
+                       r"\bworld ?monitor\b.{0,12}\b(kholo|dikhao|open|on|chalu)\b", re.I)
 _UI_MODE = re.compile(r"\b(dark|minimal|normal|full|compact|focus) (mode|hud|view)\b|\b(hide|show) (the )?hud\b", re.I)
 _CODING = re.compile(r"\b(coding|focus|do not disturb|dnd) mode\b|\bi'?m (going to )?cod(e|ing)\b", re.I)
 # ── autonomy control ──
@@ -65,6 +70,8 @@ _CORRECTION = re.compile(r"^(no+|nope|nahi|nah)\b[,.!]?\s+(?!thanks|thank|proble
                          r"\bnot like that\b|^that'?s (not|wrong)|^that is (not|wrong)|^wrong\b|"
                          r"\byou (got|did) (it|that) wrong\b|^i (said|meant|asked)\b|\bthat'?s not what i (meant|asked|wanted)\b|"
                          r"^(galat|aise nahi|ye nahi)\b", re.I)
+_LEARNED = re.compile(r"\bwhat (have|did) you learn(ed|t)?\b|\bwhat do you know about (what|how) i like\b|"
+                      r"\b(tumne )?kya seekha\b", re.I)
 _RECENT_TASK_S = 15 * 60   # a correction / "why" refers to an autonomous task this recent
 
 _DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell me more|long answer|vistar se|detail mein)\b", re.I)
@@ -92,6 +99,8 @@ def _is_simple_command(steps: list[dict], low: str) -> bool:
         return False   # let the agent show it in the World Monitor
     if steps and steps[0]["tool"] == "open_app" and " in " in str(steps[0]["args"].get("name", "")):
         return False   # "open youtube in chrome" is a site in a browser, not an app called that
+    if steps and all(s["tool"] in ("home_control", "home_status") for s in steps):
+        return True    # appliance commands run instantly, even when the cloud models are rate-limited
     return (len(steps) == 1 and steps[0]["tool"] not in _NEEDS_THINKING and not _COMPOUND.search(low)
             and len(low.split()) <= _MAX_SIMPLE_WORDS)
 
@@ -119,6 +128,9 @@ class Connectivity:
         self._value, self._at = False, time.monotonic()
 
 
+from core.learning import feedback_kind, strategy_of  # noqa: E402
+
+
 class Router:
     def __init__(self, registry, gemini, ollama=None, memory=None, skills=None, event_bus=None,
                  user_name: str = "Mayank", agent_cfg=None) -> None:
@@ -139,6 +151,10 @@ class Router:
                                                "thinking_budget": agent_cfg.thinking_budget}
             self.agent = AgentLoop(registry, gemini, event_cb=self._emit, **kw)
         self.dry_run_default = bool(getattr(agent_cfg, "dry_run", False))
+        from core.learning import Learner
+        self.learner = Learner.from_memory(memory)      # rewards: what worked, what the user disliked
+        self._turn_tools: list[str] = []
+        self._turn_outcome: str | None = None
         self.skill_threshold = float(getattr(agent_cfg, "confidence_threshold", 0.6) if agent_cfg is not None else 0.6)
         self.last_route = ""
 
@@ -209,6 +225,7 @@ class Router:
         lang = detect_language(text)
         session.lang = lang
         reply_parts: list[str] = []
+        self._turn_tools, self._turn_outcome = [], None
         try:
             for sentence in self._route(text, session, lang):
                 if sentence:
@@ -218,6 +235,7 @@ class Router:
             reply = " ".join(reply_parts)
             session.add_turn(text, reply)
             self._after_turn(text, reply)
+            self.learner.record(text, self.last_route or "", self._turn_tools, self._turn_outcome, reply)
 
     def _after_turn(self, text: str, reply: str) -> None:
         if self.memory is None:
@@ -271,6 +289,22 @@ class Router:
             yield self.localize("Fresh start. I've cleared our conversation.", lang)
             return
 
+        # 2a. feedback on the last turn: the reward signal
+        kind = feedback_kind(text)
+        if kind is not None:
+            self.last_route = "feedback"
+            learned = self.learner.feedback(kind, text)
+            addr = current_address()
+            if kind == "criticism":
+                yield self.localize(f"Sorry, {addr}. Noted. What should I have done instead?" if learned
+                                    else f"Sorry, {addr}. What should I do differently?", lang)
+            elif kind == "praise":
+                yield self.localize(f"Thank you, {addr}. I'll do it that way again." if learned
+                                    else f"Thank you, {addr}.", lang)
+            else:
+                yield self.localize(f"You're welcome, {addr}.", lang)
+            return
+
         # 2b. autonomy control: explanations, undo, generated skills, dry runs, corrections
         ctl = self._autonomy_command(text, low, session, lang)
         if ctl is not None:
@@ -287,6 +321,10 @@ class Router:
         # 4. local planner — instant path for simple commands. With the agent online, compound or
         # open-ended requests ("open notepad and write a poem") go to the agent so it can think.
         steps = parse_local(text, lang)
+        if steps and self.agent is not None and self._gemini_ok() and \
+                self.learner.avoid(text, strategy_of("local_plan", [st["tool"] for st in steps])):
+            log.info("Skipping the shortcut %s: it earned bad rewards for requests like this", [st["tool"] for st in steps])
+            steps = None
         if steps and (self.agent is None or _is_simple_command(steps, low) or not self._gemini_ok()):
             self.last_route = "local_plan"
             log.info("Local plan: %s", steps)
@@ -330,6 +368,9 @@ class Router:
         detail = bool(_DETAIL.search(text))
         extra = (language_instruction(lang) + (" The user asked for detail: up to 6 sentences is fine." if detail else "")
                  + "\n" + self._context_hint(session, with_history=False))
+        learned = self.learner.guidance(text)
+        if learned:
+            extra += "\n" + learned
         lessons = self._lessons(text)
         if lessons:
             extra += ("\nLessons from similar earlier tasks (follow them; where the user corrected me, do it their "
@@ -369,6 +410,10 @@ class Router:
         """Speak an agent run's sentences, then record its outcome (pause for a yes, routes, lesson)."""
         result: AgentResult = yield from gen
         self.last_route = "agent_task" if result.used_tools else "agent_chat"
+        steps = [st for st in ((result.audit or {}).get("steps") or []) if not st.get("simulated")]
+        self._turn_tools = [st["tool"] for st in steps]
+        status = "partial" if result.status == "done" and any(not st.get("ok") for st in steps) else result.status
+        self._turn_outcome = status if status in ("done", "partial", "cancelled", "limit", "failed") else None
         self._emit("agent_result", {"status": result.status})
         if result.status == "needs_confirmation":
             session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
@@ -415,6 +460,7 @@ class Router:
         if self.agent is not None and _UNDO.match(low):
             self.last_route = "undo"
             undone, failed = self.agent.undo_last()
+            self.learner.reward_last(-0.8, "the user undid it")
             if not undone and not failed:
                 msg = f"There's nothing I can take back, {addr}. Only reversible steps of my last task can be undone."
             else:
@@ -422,6 +468,9 @@ class Router:
                     f" I couldn't undo: {', '.join(failed)}." if failed else "")
             self._emit("agent_rollback", {"undone": undone, "failed": failed})
             return iter([self.localize(msg.strip(), lang)])
+        if _LEARNED.search(low):
+            self.last_route = "learned"
+            return iter([self.localize(self.learner.summary(), lang)])
         if self.agent is not None and _WHY.search(low):
             task = self._recent_task()
             if task is not None:
@@ -441,6 +490,7 @@ class Router:
             self.last_route = "agent_dry_run"
             return self._agent_with_fallback(task_text, session, lang, dry_run=True)
         if _CORRECTION.search(low):
+            self.learner.reward_last(-1.0, note=text)
             task = self._recent_task()
             if task is not None and self.memory is not None and hasattr(self.memory, "save_lesson"):
                 lesson = autonomy.correction_lesson(task, text)
@@ -503,6 +553,8 @@ class Router:
     def _run_plan(self, steps, goal, session, lang) -> Iterator[str]:
         # read_screen etc. answer in the user's language themselves
         outcome = self.executor.run(steps, goal=goal, lang=lang)
+        self._turn_tools = [st["tool"] for st in steps]
+        self._turn_outcome = {"done": "done", "partial": "partial", "failed": "failed"}.get(outcome.status)
         yield from self._speak_outcome(outcome, session, lang)
 
     def _speak_outcome(self, outcome: Outcome, session: Session, lang: str) -> Iterator[str]:
@@ -535,6 +587,15 @@ class Router:
     def _ui_command(self, low: str, session: Session, lang: str):
         from core.services import services
         state = services.state
+        if _MON_CLOSE.search(low):
+            self._emit("monitor_panel", {"open": False})
+            return iter([self.localize("World Monitor hidden.", lang)])
+        if _MON_OPEN.search(low):
+            self._emit("monitor_panel", {"open": True})
+            rest = re.sub(r"\b(and|then|also|please|jarvis|now|hey|ok|okay|aur|phir)\b", " ", _MON_OPEN.sub(" ", low))
+            if len(re.findall(r"\w+", rest)) < 3:      # just "open the world monitor"
+                return iter([self.localize("The World Monitor is open.", lang)])
+            return None                             # "open the world monitor and ...": panel opened, go on with the rest
         if _DASH_OPEN.search(low):
             return self._open_dashboard(lang)
         if state.get("dashboard_open") and _DASH_CLOSE.match(low):

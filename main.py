@@ -79,6 +79,16 @@ def _text_console(assistant) -> None:
             print("jarvis>", assistant.process_text(text, speak="--speak" in sys.argv))
 
 
+def _preimport(*modules: str) -> None:
+    """Import slow libraries early on a side thread (Python's import lock makes a later import wait for it)."""
+    import importlib
+    for m in modules:
+        try:
+            importlib.import_module(m)
+        except Exception as e:  # noqa: BLE001 - the real import reports it properly later
+            log.debug("pre-import %s failed: %s", m, e)
+
+
 def main() -> int:
     os.chdir(PROJECT_ROOT)
     setup_logging()
@@ -108,6 +118,9 @@ def main() -> int:
     log.info("API on http://%s:%s (health: /health)", cfg.server.host, cfg.server.port)
 
     t0 = time.perf_counter()
+    if not text_mode:   # the wake-word library takes 7-25 s to import: overlap it with the brain's setup
+        threading.Thread(target=_preimport, args=("openwakeword.model", "sounddevice"), name="preimport",
+                         daemon=True).start()
     event_bus.broadcast("boot", {"stage": "brain"})
     assistant.init_brain()
     if not text_mode:

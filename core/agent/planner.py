@@ -80,7 +80,8 @@ def _power(c: str) -> Step | None:
     target = r"(the |my )?(pc|computer|laptop|system|machine|windows)"
     if re.search(rf"\b(lock)\b( {target})?$", c) or re.search(rf"^lock {target}", c):
         return {"tool": "power", "args": {"action": "lock"}}
-    if re.search(rf"\b(shut ?down|turn off|power off|band kar(o|do))\b( {target})?", c) and \
+    if (re.search(r"\bshut ?down\b", c) or re.search(rf"\b(turn off|power off|band kar(o|do))\b {target}", c)
+            or re.fullmatch(r"(turn off|power off|switch off)( (it|everything))?", c)) and \
             not re.search(r"\b(music|song|light|tv|bluetooth|wifi|alarm)\b", c):
         return {"tool": "power", "args": {"action": "shutdown"}}
     if re.search(rf"\b(restart|reboot)\b( {target})?", c):
@@ -366,12 +367,18 @@ _LOCATION_Q = re.compile(r"\b(my (current |exact |live )?location|where am i|whe
                          r"mera location|main kaha?n? (hu|hoon)|my coordinates|current location)\b")
 
 
+def _home(c: str) -> Step | None:
+    """'turn off the bedroom light', 'pankha band karo', 'set the ac to 24' -> Home Assistant (skills/home.py)."""
+    from skills.home import parse_command
+    return parse_command(c)
+
+
 def _location(c: str) -> Step | None:
     """'where am I', 'show me my location' -> my_location (Windows location, shown on the HUD map)."""
     return {"tool": "my_location", "args": {}} if _LOCATION_Q.search(c) else None
 
 
-_CLAUSE_PARSERS = (_location, _misc, _price, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
+_CLAUSE_PARSERS = (_location, _home, _misc, _price, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
                    _music, _files, _keys, _search)
 
 

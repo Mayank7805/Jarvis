@@ -80,11 +80,6 @@ export function Transcript({ lines, confirmPrompt, agentStep }: { lines: Transcr
 
 // ── Alerts + toasts ──────────────────────────────
 
-const ICONS: Record<string, string> = {
-  battery_low: "🔋", battery_critical: "🪫", battery_full: "🔌", ram_high: "🧠", cpu_high: "🔥",
-  break: "☕", routine: "🔁", briefing: "🌅", timer: "⏰", late_night: "🌙",
-};
-
 export function AlertStack({ alerts, toasts, onDismissAlert, onDismissToast }: {
   alerts: ProactiveAlert[]; toasts: Toast[]; onDismissAlert: (id: number) => void; onDismissToast: (id: number) => void;
 }) {
@@ -95,9 +90,9 @@ export function AlertStack({ alerts, toasts, onDismissAlert, onDismissToast }: {
           {alerts.map((a) => (
             <motion.div key={a.id} className={`alert alert--${a.severity}`} layout
               initial={{ opacity: 0, y: -12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: 40 }}>
-              <span className="alert__icon">{ICONS[a.type] || "🔔"}</span>
+              <span className="alert__dot" aria-hidden />
               <span className="alert__msg">{a.message}</span>
-              <button className="alert__x" onClick={() => onDismissAlert(a.id)}>✕</button>
+              <button className="alert__x" onClick={() => onDismissAlert(a.id)} title="Dismiss">×</button>
             </motion.div>
           ))}
         </AnimatePresence>
@@ -108,7 +103,7 @@ export function AlertStack({ alerts, toasts, onDismissAlert, onDismissToast }: {
             <motion.div key={t.id} className={`toast toast--${t.kind}`} layout
               initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
               onClick={() => onDismissToast(t.id)}>
-              {t.kind === "error" ? "⚠ " : "✓ "}{t.message}
+              {t.message}
             </motion.div>
           ))}
         </AnimatePresence>
@@ -156,7 +151,7 @@ export function ContextCard({ data }: { data: WorldMonitorData }) {
       body = (
         <div className="ctx__row">
           {p.thumbnail && <img className="ctx__thumb" src={p.thumbnail} alt="" />}
-          <div><div className="ctx__title">{p.title}</div><div className="ctx__sub">{p.artist} · {String(p.status || "").toUpperCase()}</div></div>
+          <div><div className="ctx__title">{p.title}</div><div className="ctx__sub">{p.artist}{p.status ? ` · ${p.status}` : ""}</div></div>
         </div>
       );
       break;
@@ -164,11 +159,11 @@ export function ContextCard({ data }: { data: WorldMonitorData }) {
       body = p.filepath ? <img className="ctx__shot" src={`${API}/screenshots/${p.filepath}`} alt="screenshot" /> : null;
       break;
     case "timer":
-      body = p.fired ? <div className="ctx__big">DONE<span className="ctx__sub">{p.label}</span></div>
+      body = p.fired ? <div className="ctx__big">Done<span className="ctx__sub">{p.label}</span></div>
         : p.ends_at ? <Countdown endsAt={p.ends_at} label={p.label} /> : null;
       break;
     case "draft":
-      body = (<div><div className="ctx__sub">DRAFT{p.to ? ` → ${p.to}` : ""}{p.subject ? ` · ${p.subject}` : ""}</div>
+      body = (<div><div className="ctx__sub">{p.to ? `To ${p.to}` : "Draft"}{p.subject ? ` · ${p.subject}` : ""}</div>
         <pre className="ctx__draft">{p.body}</pre></div>);
       break;
     case "files":
@@ -183,7 +178,7 @@ export function ContextCard({ data }: { data: WorldMonitorData }) {
   if (!body) return null;
   return (
     <motion.div className="ctx" key={data.type} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
-      <div className="ctx__label">◆ {data.type.toUpperCase()}</div>
+      <div className="ctx__label">{data.type}</div>
       {body}
     </motion.div>
   );
