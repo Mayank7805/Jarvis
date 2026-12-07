@@ -227,6 +227,8 @@ class Router:
         reply_parts: list[str] = []
         self._turn_tools, self._turn_outcome = [], None
         secret = self.expects_code(session)
+        if not secret:
+            self.voice_check = None
         try:
             for sentence in self._route(text, session, lang):
                 if sentence:
@@ -547,6 +549,13 @@ class Router:
             session.pending = pending
             return None, f"I need your security code for this, {addr}, not a yes. Say the code, or say no."
         result = security.verify(low)
+        voice = getattr(self, "voice_check", None)           # set by the voice loop: (match, score)
+        self.voice_check = None                                # used once
+        if result == "ok" and voice is not None and voice[0] is False:
+            log.warning("Right security code, but not the owner's voice (score %.2f): refused", voice[1])
+            self._emit("proactive_alert", {"type": "security", "severity": "warning",
+                                           "message": "The right security code was said in a voice that isn't yours. Refused."})
+            return "no", f"That didn't sound like you, {addr}. For safety I've cancelled it."
         if result == "ok":
             log.info("Security code accepted for %s", category)
             return "yes", ""

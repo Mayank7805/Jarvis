@@ -94,3 +94,33 @@ def test_the_code_is_never_stored():
     history = " ".join(m["content"] for m in s.get_history())
     assert "4 8 1 5" not in history and "[security code]" in history
     assert r.learner.last is None                                            # not an experience either
+
+
+def test_voice_id_is_a_second_lock():
+    security.set_pin("4815")
+    r, placed = _router_with_order()
+    s = Session()
+    s.pending = _pending()
+    r.voice_check = (False, 0.41)                       # someone else said the right code
+    assert "didn't sound like you" in collect(r.handle("4 8 1 5", s)) and not placed
+    s.pending = _pending()
+    r.voice_check = (None, 0.0)                         # can't tell (short, noisy): the code decides
+    assert "placed" in collect(r.handle("4 8 1 5", s))
+    s.pending = _pending()
+    r.voice_check = (True, 0.93)
+    assert "not a yes" in collect(r.handle("yes", s))   # the owner's voice alone is not enough
+
+
+def test_voice_verdicts(monkeypatch):
+    import numpy as np
+    from core import voice_id
+    v = voice_id.VoiceID()
+    monkeypatch.setattr(voice_id.VoiceID, "enrolled", staticmethod(lambda: True))
+    monkeypatch.setattr(v, "_ensure", lambda wait_s: True)
+    monkeypatch.setattr(v, "voiceprint", lambda: np.array([1.0, 0.0]))
+    speech = (0.1 * np.sin(np.arange(32000) / 3)).astype(np.float32)      # 2 s of "speech"
+    for vec, verdict in [([0.95, 0.31], True), ([0.5, 0.87], False), ([0.8, 0.6], None)]:
+        monkeypatch.setattr(v, "embed", lambda a, vec=vec: np.array(vec))
+        assert v.verify(speech)[0] is verdict
+    monkeypatch.setattr(v, "embed", lambda a: np.array([0.5, 0.87]))
+    assert v.verify(speech[:8000])[0] is None           # 0.5 s: too short to call it someone else

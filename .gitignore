@@ -45,3 +45,4 @@ data/browser_profile/
 
 # Skills Jarvis writes itself (probation ones are deleted each session; kept ones are personal)
 skills/_generated/
+data/voice_id.npz

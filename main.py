@@ -130,7 +130,8 @@ def main() -> int:
     assistant.warm_up()
     assistant.ready.set()
     log.info("Startup complete in %.1fs", time.perf_counter() - t0)
-    from core import security
+    from core import security, voice_id
+    voice_id.get().start_loading()          # background, and only when a voiceprint exists
     if not security.has_pin():
         log.warning("No security code set: trades and unlocking doors are refused. "
                     "Set one with: venv\\Scripts\\python -m core.security --set-pin")

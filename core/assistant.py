@@ -323,6 +323,9 @@ class Assistant:
                 self._set_status("transcribing")
                 self.stt.redact = self.router is not None and self.router.expects_code(self.session)
                 text = self.stt.transcribe(audio)
+                if self.stt.redact and text:      # the security code: also check it's the owner's voice
+                    from core import voice_id
+                    self.router.voice_check = voice_id.get().verify(audio) if voice_id.get().enrolled() else None
                 timer.mark("stt")
                 if not text:
                     idle_rounds += 1
