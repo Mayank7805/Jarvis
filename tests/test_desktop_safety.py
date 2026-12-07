@@ -186,3 +186,40 @@ def test_verified_chat_is_sent(keys, monkeypatch, tmp_path):
 def test_use_tools_groups_not_required():
     from core.agent.toolsets import USE_TOOLS
     assert "groups" not in USE_TOOLS["parameters"].get("required", [])
+
+
+# ── spoken yes/no while a confirmation is pending (07 Dec: "Yes!" -0.69 and "Yes." -0.82 were dropped) ──
+
+def _groq(text, conf):
+    return {"text": text, "segments": [{"text": text, "avg_logprob": conf, "compression_ratio": 1.0}]}
+
+
+@pytest.mark.parametrize("text,conf", [(" Yes!", -0.69), (" Yes.", -0.82), ("Haan ji", -1.2), ("Send it.", -0.9),
+                                       ("No, cancel.", -1.0), ("4 7 1 9", -1.1)])
+def test_short_answers_kept_when_expected(text, conf):
+    from core.stt import _accept_groq
+    assert _accept_groq(_groq(text, conf), expect_answer=True)[0]
+
+
+def test_short_answers_still_filtered_otherwise():
+    from core.stt import _accept_groq
+    assert _accept_groq(_groq(" Yes!", -0.69))[0] is None
+
+
+@pytest.mark.parametrize("text", ["Thank you for watching.", "I'm sure it's all about it."])
+def test_noise_is_not_an_answer(text):
+    from core.stt import _accept_groq
+    assert _accept_groq(_groq(text, -0.7), expect_answer=True)[0] is None
+
+
+def test_spoken_yes_is_a_confirmation():
+    from core.agent.executor import classify_confirmation
+    assert classify_confirmation("Yes!") == "yes" and classify_confirmation("Send it.") == "yes"
+
+
+@pytest.mark.parametrize("text", ["I request you to open WhatsApp and type a message to Amit that come by 10.30 am.",
+                                  "And type a message to Amit that come by 10.30 am."])
+def test_polite_or_continued_requests_still_route_to_whatsapp(text):
+    from core.agent.planner import parse_local
+    steps = parse_local(text)
+    assert steps and steps[-1] == {"tool": "whatsapp_send", "args": {"contact": "amit", "message": "come by 10.30 am"}}

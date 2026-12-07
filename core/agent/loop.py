@@ -66,7 +66,8 @@ PC_RULES = """Operating apps and sites:
 - Desktop apps: open_app or window_action(focus), read_window for numbered controls, then click_element /
   set_text by number; read again after changes; click_on_screen if a control isn't listed. To type into a new
   editor: open_app, new_document, type_text(window=...).
-- WhatsApp messages: whatsapp_send(contact, message) does the whole send; don't drive WhatsApp by hand.
+- WhatsApp messages: whatsapp_send(contact, message) does the whole send; don't drive WhatsApp by hand. If it
+  says it didn't send, tell the user why; never press Send yourself.
 - Sites: browser_open, browser_read, then browser_click / browser_type by number. Never browser_open a search
   engine (captcha): use web_lookup. Report what the app or page actually shows, read back.
 - Never buy, pay, send, post, delete or submit anything the user didn't clearly ask for."""

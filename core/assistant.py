@@ -317,11 +317,13 @@ class Assistant:
                 timer.mark("record")
                 if audio is None:
                     idle_rounds += 1
-                    if idle_rounds >= 2:     # ~12 s of silence ends the conversation
+                    waiting = self.session.pending is not None
+                    if idle_rounds >= (5 if waiting else 2):   # ~12 s of silence ends it; ~30 s if a yes/no is due
                         break
                     continue
                 self._set_status("transcribing")
                 self.stt.redact = self.router is not None and self.router.expects_code(self.session)
+                self.stt.expect_answer = self.session.pending is not None
                 text = self.stt.transcribe(audio)
                 if self.stt.redact and text:      # the security code: also check it's the owner's voice
                     from core import voice_id

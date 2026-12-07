@@ -62,6 +62,23 @@ _MIN_LOGPROB = -0.8           # below this the transcript is treated as a guess 
 _SHORT_MIN_LOGPROB = -0.55    # stricter for 1-6 word results ("I'm sure it's all about it.")
 _MAX_COMPRESSION = 2.4        # higher = repetition loop ("the the the ...")
 
+# While Jarvis waits for a yes/no (or the security code) a one-word reply is expected. Whisper scores
+# single words low ("Yes!" -0.69, "Yes." -0.82 in the 07 Dec log), so in that state a short reply made of
+# answer words or digits is kept down to this confidence instead of being dropped as noise.
+_ANSWER_MIN_LOGPROB = -1.6
+_ANSWER_PROMPT = "Yes. No. Haan. Nahi. Send it. Do it. Cancel. Okay. 4 7 1 9."
+_ANSWER_WORDS = re.compile(
+    r"^(?:(?:jarvis|yes|yeah|yep|yup|sure|ok|okay|confirm(?:ed)?|do|it|go|ahead|proceed|send|please|haan|han|haa|ha|"
+    r"ji|kar|karo|kardo|bilkul|theek|thik|hai|affirmative|no|nope|nah|cancel|stop|don't|dont|not|abort|never|mind|"
+    r"nahi|nahin|mat|rehne|ruko|na|zero|one|two|three|four|five|six|seven|eight|nine|ek|do|teen|char|paanch|chhe|"
+    r"saat|aath|nau|shunya|\d+)\s*)+$")
+
+
+def is_answer(text: str) -> bool:
+    """A short yes / no / code reply ("Yes!", "haan ji", "send it", "4 7 1 9")."""
+    t = re.sub(r"[^\w' ]", " ", (text or "").lower()).split()
+    return 0 < len(t) <= 6 and bool(_ANSWER_WORDS.match(" ".join(t)))
+
 
 def _norm(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
@@ -84,13 +101,15 @@ def _confidence(segments: list[dict]) -> float | None:
     return sum(w * lp for w, lp in scored) / sum(w for w, _ in scored)
 
 
-def _accept_groq(result: dict) -> tuple[str | None, float | None, str]:
+def _accept_groq(result: dict, expect_answer: bool = False) -> tuple[str | None, float | None, str]:
     """(text or None, confidence, reason it was dropped)."""
     text = _clean(result.get("text"))
     segments = result.get("segments") or []
     conf = _confidence(segments)
     if text is None:
         return None, conf, "empty"
+    if expect_answer and is_answer(text) and (conf is None or conf >= _ANSWER_MIN_LOGPROB):
+        return text, conf, ""
     if _echoes_prompt(text):
         return None, conf, "prompt echo"
     if any((s.get("compression_ratio") or 0) > _MAX_COMPRESSION for s in segments):
@@ -136,6 +155,7 @@ def _clean(text: str | None) -> str | None:
 
 class STT:
     redact = False                         # the user is saying the security code: don't log the words
+    expect_answer = False                  # Jarvis asked yes/no (or for the code): keep short answers
     last_confidence: float | None = None   # Groq's confidence for the latest transcript (None = n/a)
 
     def __init__(self, model_size: str = "tiny.en", device: str = "cpu", compute_type: str = "int8",
@@ -200,9 +220,10 @@ class STT:
         return _clean(resp.text)
 
     def _transcribe_groq(self, audio: np.ndarray) -> str | None:
-        result = self._groq.transcribe(_to_wav_bytes(audio), prompt=self._groq_prompt, model=self.groq_model,
+        prompt = _ANSWER_PROMPT if self.expect_answer else self._groq_prompt
+        result = self._groq.transcribe(_to_wav_bytes(audio), prompt=prompt, model=self.groq_model,
                                        language=self.groq_language, verbose=True)
-        text, conf, why = _accept_groq(result)
+        text, conf, why = _accept_groq(result, expect_answer=self.expect_answer)
         self.last_confidence = conf
         if why and why != "empty":
             log.info("STT dropped %r (%s, confidence %s)",

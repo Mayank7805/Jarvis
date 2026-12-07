@@ -22,8 +22,8 @@ log = logging.getLogger(__name__)
 
 Step = dict  # {"tool": str, "args": dict}
 
-_LEAD = re.compile(r"^\s*((hey|ok|okay|hi)\s+)?(jarvis|friday)?[\s,]*(please\s+|can you\s+|could you\s+|would you\s+|"
-                   r"will you\s+|i want you to\s+|zara\s+|jara\s+)*", re.I)
+_LEAD = re.compile(r"^\s*((and|so)\s+)?((hey|ok|okay|hi)\s+)?(jarvis|friday)?[\s,]*(please\s+|can you\s+|could you\s+|would you\s+|"
+                   r"will you\s+|i want you to\s+|i (?:request|need|would like|'d like) you to\s+|just\s+|zara\s+|jara\s+)*", re.I)
 _SPLIT = re.compile(r"(\s*(?:,\s*)?\b(?:and then|then|after that|and also|and|aur phir|aur|phir|uske baad|fir)\b\s*|\s*[;,]\s+(?=\w))", re.I)
 
 _APP_WORDS = r"(open|launch|start|run|kholo|khol do|chalu karo|start karo)"
