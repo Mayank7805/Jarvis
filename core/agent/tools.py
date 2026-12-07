@@ -302,7 +302,7 @@ def _register_forge(r: ToolRegistry) -> None:
 
 def build_registry() -> ToolRegistry:
     from skills import app_launcher, dev_tools, email_skill, file_search, google_calendar, messaging, notes
-    from skills import screenshot, system_control, timer
+    from skills import screenshot, system_control, timer, whatsapp
     from skills.music import player
 
     r = ToolRegistry()
@@ -314,8 +314,8 @@ def build_registry() -> ToolRegistry:
     add(Tool("web_search", "Web research shown on Jarvis's screen; site='youtube' shows a video there. "
              "open_in_browser=true ONLY if the user says Chrome / browser.",
              _s(query=STR, **{"site?": OPT_STR, "open_in_browser?": {"type": "boolean"}}), app_launcher.web_search))
-    add(Tool("type_text", "Type text into the currently focused window. Use after open_app.",
-             _s(text=STR, **{"press_enter?": {"type": "boolean"}}), system_control.type_text))
+    add(Tool("type_text", "Type text into a window (give window=its title to focus it first).",
+             _s(text=STR, **{"press_enter?": {"type": "boolean"}, "window?": OPT_STR}), system_control.type_text))
     add(Tool("new_document", "Open a new blank document (Ctrl+N) in an editor and verify it; use between open_app and type_text.",
              _s(**{"app?": OPT_STR}), system_control.new_document))
     add(Tool("press_keys", "Press a key or shortcut, e.g. 'ctrl+s', 'enter', 'alt+tab', 'win+d'.",
@@ -427,6 +427,11 @@ def build_registry() -> ToolRegistry:
              confirm_text=lambda a: f"Add {a.get('title')} to your calendar, {a.get('when')}?"))
     add(Tool("draft_message", "Draft a chat message for someone; copied to clipboard, not sent.",
              _s(recipient=STR, intent=STR, **{"tone?": OPT_STR, "lang?": LANG}), messaging.draft_message))
+    add(Tool("whatsapp_send", "Send a WhatsApp message to a contact name or phone number (the app does it).",
+             _s(contact=STR, message=STR), whatsapp.whatsapp_send, safety=Safety.CONFIRM,
+             confirm_text=whatsapp.confirm_text))
+    add(Tool("save_contact", "Save someone's phone number for WhatsApp.", _s(name=STR, phone=STR),
+             whatsapp.save_contact))
     add(Tool("git_status", "Git status of a project.", _s(**{"project?": OPT_STR}), dev_tools.git_status))
     add(Tool("open_project", "Open a project folder in VS Code.", _s(**{"project?": OPT_STR}), dev_tools.open_in_vscode))
     add(Tool("start_project", "Start a project's dev server in a new terminal.", _s(**{"project?": OPT_STR}),

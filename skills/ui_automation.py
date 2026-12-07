@@ -23,6 +23,7 @@ import re
 import threading
 import time
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 
 from core.agent.registry import Safety, ToolResult
@@ -41,19 +42,24 @@ _RISKY = re.compile(r"\b(buy|pay|purchase|checkout|check out|place order|order n
 # ── worker thread ────────────────────────────────────────────────────────
 
 class _UIAWorker:
+    """One COM thread for UIA. If a job overruns its timeout (a huge WebView2 tree can take
+    minutes), that thread is abandoned with its queue and the next call gets a fresh one, so
+    one slow read never blocks the clicks and typing after it."""
+
     def __init__(self) -> None:
         self._q: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
-    def _run(self) -> None:
+    @staticmethod
+    def _run(q: queue.Queue) -> None:
         try:
             import comtypes   # importing it may already initialise COM on this thread
             comtypes.CoInitialize()
         except OSError:
             pass              # already initialised (possibly in another mode): fine for UIA clients
         while True:
-            fn, fut = self._q.get()
+            fn, fut = q.get()
             if fut.set_running_or_notify_cancel():
                 try:
                     fut.set_result(fn())
@@ -63,11 +69,22 @@ class _UIAWorker:
     def call(self, fn, timeout: float = 20.0):
         with self._lock:
             if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, name="uia", daemon=True)
+                self._q = queue.Queue()
+                self._thread = threading.Thread(target=self._run, args=(self._q,), name="uia", daemon=True)
                 self._thread.start()
+            q = self._q
         fut: Future = Future()
-        self._q.put((fn, fut))
-        return fut.result(timeout=timeout)
+        q.put((fn, fut))
+        try:
+            return fut.result(timeout=timeout)
+        except FuturesTimeout:
+            fut.cancel()
+            with self._lock:
+                if self._q is q:        # abandon the stuck thread; it exits when its job ends
+                    log.warning("UIA job overran %.0fs; starting a fresh UIA thread", timeout)
+                    self._thread = None
+            return ToolResult(False, "That window took too long to read (it has a very large layout). "
+                                     "Try keyboard shortcuts or type_text with window= instead.")
 
 
 _worker = _UIAWorker()
@@ -138,30 +155,49 @@ def _value_of(w) -> str:
     return ""
 
 
-def _snapshot(win) -> list[_Element]:
+SNAPSHOT_BUDGET_S = 6.0
+MAX_NODES = 3000
+
+
+def _snapshot(win, budget_s: float = SNAPSHOT_BUDGET_S) -> list[_Element]:
+    """Breadth-first walk of the window's controls, stopping after budget_s seconds or MAX_NODES
+    nodes, so huge web-based layouts (WhatsApp, Teams) give a partial list instead of hanging."""
     out: list[_Element] = []
     seen = set()
-    for w in win.descendants():
-        info = w.element_info
-        kind = info.control_type
-        if kind not in INTERACTIVE:
-            continue
+    end = time.monotonic() + budget_s
+    frontier = [win]
+    visited = 0
+    while frontier and visited < MAX_NODES and time.monotonic() < end and len(out) < MAX_ELEMENTS:
+        node = frontier.pop(0)
         try:
-            if not w.is_visible() or info.rectangle.width() <= 0:
-                continue
+            kids = node.children()
         except Exception:
             continue
-        name = (info.name or "").strip().replace("\n", " ")[:80]
-        value = _value_of(w)
-        if not name and not value and kind not in ("Edit", "Document"):
-            continue
-        key = (kind, name, info.rectangle.left, info.rectangle.top)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(_Element(len(out) + 1, kind, name, value, w))
-        if len(out) >= MAX_ELEMENTS:
-            break
+        for w in kids:
+            visited += 1
+            frontier.append(w)
+            try:
+                info = w.element_info
+                kind = info.control_type
+                if kind not in INTERACTIVE:
+                    continue
+                if not w.is_visible() or info.rectangle.width() <= 0:
+                    continue
+                name = (info.name or "").strip().replace("\n", " ")[:80]
+                value = _value_of(w)
+                if not name and not value and kind not in ("Edit", "Document"):
+                    continue
+                key = (kind, name, info.rectangle.left, info.rectangle.top)
+            except Exception:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(_Element(len(out) + 1, kind, name, value, w))
+            if len(out) >= MAX_ELEMENTS:
+                break
+    if frontier and time.monotonic() >= end:
+        log.info("UIA snapshot stopped at the %.0fs budget with %d controls", budget_s, len(out))
     return out
 
 

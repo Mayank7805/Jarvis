@@ -173,6 +173,11 @@ def _files(c: str) -> Step | None:
 
 
 def _message(c: str) -> Step | None:
+    m = re.match(r"^(?P<verb>send|type|text|whatsapp|bhejo)\s+(an?\s+)?(?P<wa>whatsapp\s+)?(?P<kind>message|text|msg)?\s*"
+                 r"((to|for)\s+)?(?P<who>[a-z][\w .'-]{0,40}?|\+?[\d ]{10,16})\s+(on whatsapp\s+)?"
+                 r"(saying|that|telling (him|her|them)( that)?|:)\s+(?P<msg>.+)$", c)
+    if m and (m.group("kind") or m.group("wa") or m.group("verb") == "whatsapp"):
+        return {"tool": "whatsapp_send", "args": {"contact": m.group("who").strip(), "message": m.group("msg").strip()}}
     m = re.match(r"^(draft|write|compose)\s+(a\s+)?(message|text|whatsapp|msg|reply)\s+(to|for)\s+(.+?)\s+(saying|about|that|asking|telling)\s+(.+)$", c)
     if m:
         return {"tool": "draft_message", "args": {"recipient": m.group(5), "intent": f"{m.group(6)} {m.group(7)}"}}

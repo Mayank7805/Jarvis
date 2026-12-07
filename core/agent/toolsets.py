@@ -22,7 +22,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "browser": ("web_search", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key",
                 "browser_nav"),
     "communication": ("email_summary", "email_draft", "email_send", "email_send_draft", "calendar_today",
-                      "calendar_add", "draft_message"),
+                      "calendar_add", "draft_message", "whatsapp_send", "save_contact"),
     "files": ("find_files", "open_file", "write_file", "delete_file", "add_note", "read_notes", "clear_notes",
               "list_folder", "largest_files", "make_folder", "move_files"),
     "system": ("top_processes", "set_brightness", "power", "cancel_timers", "run_command", "git_status", "open_project",
@@ -35,7 +35,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
 DESCRIPTIONS = {
     "desktop": "operate apps: read controls, click, type, keys, windows, screenshot, clipboard",
     "browser": "own browser: open/read sites, charts, click, forms; YouTube search",
-    "communication": "Gmail, Calendar, message drafts",
+    "communication": "Gmail, Calendar, WhatsApp send, message drafts",
     "files": "files, folders, notes, disk space",
     "system": "brightness, power, processes, network, commands, git projects",
     "market": "trading predictions, watchlist, orders, positions",
@@ -101,7 +101,7 @@ USE_TOOLS = {
     "name": "use_tools",
     "description": "Load more tools. Groups: "
                    + "; ".join(f"{g} = {d}" for g, d in DESCRIPTIONS.items()),
-    "parameters": {"type": "object", "additionalProperties": False, "required": ["groups"],
+    "parameters": {"type": "object", "additionalProperties": False,
                    "properties": {"groups": {"type": "array", "minItems": 1,
                                              "items": {"type": "string", "enum": sorted(DESCRIPTIONS)}}}},
 }

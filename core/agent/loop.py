@@ -65,7 +65,8 @@ utterance is unclear, ask. Views come from the prediction service's signal: say 
 PC_RULES = """Operating apps and sites:
 - Desktop apps: open_app or window_action(focus), read_window for numbered controls, then click_element /
   set_text by number; read again after changes; click_on_screen if a control isn't listed. To type into a new
-  editor: open_app, new_document, type_text.
+  editor: open_app, new_document, type_text(window=...).
+- WhatsApp messages: whatsapp_send(contact, message) does the whole send; don't drive WhatsApp by hand.
 - Sites: browser_open, browser_read, then browser_click / browser_type by number. Never browser_open a search
   engine (captcha): use web_lookup. Report what the app or page actually shows, read back.
 - Never buy, pay, send, post, delete or submit anything the user didn't clearly ask for."""
@@ -435,7 +436,9 @@ class AgentLoop:
                 continue
             if fc.name == "use_tools":   # the model asked for more tool groups: offer them from the next turn
                 from core.agent.toolsets import GROUPS
-                wanted = [g for g in (args.get("groups") or []) if g in GROUPS]
+                asked = args.get("groups") or []
+                asked = [asked] if isinstance(asked, str) else asked
+                wanted = [g for g in asked if g in GROUPS]
                 new = set(wanted) - (st.groups or set())
                 st.groups = None if st.groups is None else st.groups | set(wanted)
                 st.task = True
@@ -444,7 +447,8 @@ class AgentLoop:
                 self.event_cb("agent_thought", {"text": f"Loading tools: {', '.join(wanted) or 'none'}"})
                 st.responses.append(self._response_part(fc, ToolResult(
                     bool(wanted), (f"Loaded: {', '.join(wanted)}. Those tools are available now."
-                                   + (f"\n{extra}" if extra else "")) if wanted else "Unknown group.")))
+                                   + (f"\n{extra}" if extra else "")) if wanted else
+                    "Say which groups, e.g. use_tools(groups=[\"desktop\"]). Groups: " + ", ".join(sorted(GROUPS)))))
                 continue
             tool = self.registry.get(fc.name)
             tier = autonomy.tier_of(self.registry, fc.name, args, st.goal)

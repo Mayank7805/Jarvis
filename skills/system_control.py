@@ -177,14 +177,25 @@ def _foreground_title() -> str:
         return ""
 
 
-def type_text(text: str, press_enter: bool = False) -> ToolResult:
-    """Type into the focused window. ASCII is typed key-by-key; anything else
-    (Hindi, emoji, long text) is pasted via the clipboard, which is restored."""
+def is_jarvis_title(title: str) -> bool:
+    """True for Jarvis's own windows, however the title is punctuated ("J.A.R.V.I.S — HUD")."""
+    letters = re.sub(r"[^a-z]", "", (title or "").lower())
+    return "jarvis" in letters
+
+
+def type_text(text: str, press_enter: bool = False, window: str = "") -> ToolResult:
+    """Type into the focused window (or first focus `window`). ASCII is typed key-by-key; anything
+    else (Hindi, emoji, long text) is pasted via the clipboard, which is restored."""
     import pyautogui
     pyautogui.FAILSAFE = False
+    if window and not focus_window(window, timeout=4):
+        return ToolResult(False, f"I couldn't bring {window} to the front, so I didn't type anything.")
     title = _foreground_title()
-    if "jarvis" in title.lower() and "hud" in title.lower():
-        return ToolResult(False, "The Jarvis window has focus, so I didn't type there.")
+    if is_jarvis_title(title):
+        return ToolResult(False, "My own window has focus, so I didn't type there. "
+                                 "Say which window to type in (type_text window=...).")
+    if window and window.lower() not in title.lower():
+        return ToolResult(False, f"{title or 'Another window'} is in front instead of {window}, so I didn't type.")
     time.sleep(0.15)
     if text.isascii() and len(text) <= 200 and "\n" not in text:
         pyautogui.write(text, interval=0.012)
@@ -201,6 +212,9 @@ def type_text(text: str, press_enter: bool = False) -> ToolResult:
         if old is not None:
             threading.Timer(0.6, lambda: pyperclip.copy(old)).start()
     if press_enter:
+        now = _foreground_title()
+        if now != title:     # focus moved while typing: never press Enter in the wrong place
+            return ToolResult(False, f"Focus moved to {now or 'another window'} while typing, so I didn't press Enter.")
         pyautogui.press("enter")
     where = f" into {title}" if title else ""
     return ToolResult(True, f"Typed it{where}.")
