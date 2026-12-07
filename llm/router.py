@@ -226,6 +226,7 @@ class Router:
         session.lang = lang
         reply_parts: list[str] = []
         self._turn_tools, self._turn_outcome = [], None
+        secret = self.expects_code(session)
         try:
             for sentence in self._route(text, session, lang):
                 if sentence:
@@ -233,9 +234,12 @@ class Router:
                     yield sentence
         finally:
             reply = " ".join(reply_parts)
-            session.add_turn(text, reply)
-            self._after_turn(text, reply)
-            self.learner.record(text, self.last_route or "", self._turn_tools, self._turn_outcome, reply)
+            if secret:      # the security code: keep it out of history, memory and learning
+                session.add_turn("[security code]", reply)
+            else:
+                session.add_turn(text, reply)
+                self._after_turn(text, reply)
+                self.learner.record(text, self.last_route or "", self._turn_tools, self._turn_outcome, reply)
 
     def _after_turn(self, text: str, reply: str) -> None:
         if self.memory is None:
@@ -265,6 +269,14 @@ class Router:
             session.pending = None
             if not pending.expired:
                 answer = classify_confirmation(low)
+                guarded = self._needs_code(pending)
+                if guarded and answer != "no":
+                    answer, said = self._check_code(guarded, low, pending, session)
+                    if said:
+                        yield self.localize(said, lang)
+                    if answer is None:          # wrong code, try again: the action stays pending
+                        self.last_route = "confirm"
+                        return
                 if pending.agent_state is not None and self.agent is not None and answer in ("yes", "no"):
                     self.last_route = "agent"
                     yield from self._drive_agent(self.agent.resume(pending.agent_state, approved=answer == "yes"),
@@ -418,6 +430,8 @@ class Router:
         if result.status == "needs_confirmation":
             session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
                                                   agent_state=result.state)
+            if self._needs_code(session.pending):
+                yield self.localize("Please say your security code.", lang)
             self._emit("confirm_request", {"prompt": result.prompt})
         elif result.audit is not None:
             self._learn(result.audit)
@@ -500,6 +514,50 @@ class Router:
                 self._emit("lesson", {"kind": "correction", "text": lesson[:300]})
         return None
 
+    # ── security code (core/security.py) ─────
+
+    @staticmethod
+    def _pending_action(pending) -> tuple[str, dict]:
+        st = getattr(pending, "agent_state", None)
+        if st is not None and getattr(st, "pending", None):
+            fc = st.pending[0]
+            return fc.name, dict(fc.args or {})
+        if pending.steps:
+            return pending.steps[0].get("tool", ""), dict(pending.steps[0].get("args") or {})
+        return "", {}
+
+    def expects_code(self, session: Session) -> bool:
+        """The next utterance may be the security code: never log, show or store it."""
+        p = session.pending
+        return bool(p is not None and not p.expired and self._needs_code(p))
+
+    def _needs_code(self, pending) -> str | None:
+        from core import security
+        return security.protected(*self._pending_action(pending))
+
+    def _check_code(self, category: str, low: str, pending, session: Session) -> tuple[str | None, str]:
+        """(answer, what to say): "yes" for the right code, "no" to cancel, None to keep waiting."""
+        from core import security
+        addr = current_address()
+        if not security.has_pin():
+            return "no", (f"For safety, {category} needs a security code, {addr}, and none is set yet. Run "
+                          "'python -m core.security --set-pin' on the PC. I've cancelled it.")
+        if not security.spoken_digits(low):
+            pending.created = time.monotonic()
+            session.pending = pending
+            return None, f"I need your security code for this, {addr}, not a yes. Say the code, or say no."
+        result = security.verify(low)
+        if result == "ok":
+            log.info("Security code accepted for %s", category)
+            return "yes", ""
+        if result == "locked":
+            self._emit("proactive_alert", {"type": "security", "severity": "warning",
+                                           "message": "Security code entered wrong 3 times: locked for 10 minutes."})
+            return "no", f"Too many wrong codes, {addr}. {category.capitalize()} is locked for 10 minutes. Cancelled."
+        pending.created = time.monotonic()     # wrong: give them another go
+        session.pending = pending
+        return None, "That code isn't right. Say it again, or say no to cancel."
+
     def _forge_call(self, action: str, name: str | None = None) -> str:
         try:
             from core.agent.skill_forge import get_forge
@@ -564,6 +622,8 @@ class Router:
                                                   results=outcome.done_messages, lang=lang)
             self._emit("confirm_request", {"prompt": outcome.speech})
         speech = outcome.speech
+        if outcome.status == "needs_confirmation" and self._needs_code(session.pending):
+            speech += " Please say your security code."
         if lang != "en" and not any(r.data and isinstance(r.data, dict) and r.data.get("path") for r in outcome.results):
             speech = self.localize(speech, lang)
         for s in split_sentences(speech) or [speech]:

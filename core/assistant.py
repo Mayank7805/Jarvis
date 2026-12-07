@@ -190,9 +190,10 @@ class Assistant:
     def respond(self, text: str, timer: TurnTimer | None = None, ack: bool = True) -> Iterator[str]:
         """Route and stream sentences; broadcasts UI events."""
         audio_state.touch()
-        self.bus.broadcast("transcribed", {"text": text})
-        self.state.update(last_query=text, status="thinking")
-        self.state.add_message("user", text)
+        shown = self._shown(text)
+        self.bus.broadcast("transcribed", {"text": shown})
+        self.state.update(last_query=shown, status="thinking")
+        self.state.add_message("user", shown)
         self.bus.broadcast("thinking", {})
         first = True
         for sentence in _acknowledged(self.router.handle(text, self.session), self.ack_after_s if ack else 0):
@@ -207,6 +208,15 @@ class Assistant:
                 first = False
             self.bus.broadcast("partial_response", {"text": sentence})
             yield sentence
+
+    def _shown(self, text: str) -> str:
+        """What may be logged / shown of the user's words: the security code is masked."""
+        try:
+            if self.router is not None and self.router.expects_code(self.session):
+                return "[security code]"
+        except Exception:  # noqa: BLE001
+            pass
+        return text
 
     def kill(self) -> str:
         """Kill switch ("Jarvis, stop", HUD STOP): stop speaking, halt the running task and roll back what
@@ -311,6 +321,7 @@ class Assistant:
                         break
                     continue
                 self._set_status("transcribing")
+                self.stt.redact = self.router is not None and self.router.expects_code(self.session)
                 text = self.stt.transcribe(audio)
                 timer.mark("stt")
                 if not text:
@@ -319,7 +330,7 @@ class Assistant:
                         break
                     continue
                 idle_rounds = 0
-                log.info("Heard: %s", text)
+                log.info("Heard: %s", self._shown(text))
                 low = text.lower().strip(" .!?")
                 if EXIT_RE.match(low):
                     self.bus.broadcast("transcribed", {"text": text})

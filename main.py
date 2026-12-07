@@ -130,6 +130,10 @@ def main() -> int:
     assistant.warm_up()
     assistant.ready.set()
     log.info("Startup complete in %.1fs", time.perf_counter() - t0)
+    from core import security
+    if not security.has_pin():
+        log.warning("No security code set: trades and unlocking doors are refused. "
+                    "Set one with: venv\\Scripts\\python -m core.security --set-pin")
     event_bus.broadcast("boot", {"stage": "ready", "voice": assistant.voice_enabled})
     _ensure_desktop_shortcut()
 

@@ -135,6 +135,7 @@ def _clean(text: str | None) -> str | None:
 
 
 class STT:
+    redact = False                         # the user is saying the security code: don't log the words
     last_confidence: float | None = None   # Groq's confidence for the latest transcript (None = n/a)
 
     def __init__(self, model_size: str = "tiny.en", device: str = "cpu", compute_type: str = "int8",
@@ -204,7 +205,8 @@ class STT:
         text, conf, why = _accept_groq(result)
         self.last_confidence = conf
         if why and why != "empty":
-            log.info("STT dropped %r (%s, confidence %s)", (result.get("text") or "")[:80], why,
+            log.info("STT dropped %r (%s, confidence %s)",
+                     "[security code]" if self.redact else (result.get("text") or "")[:80], why,
                      "n/a" if conf is None else f"{conf:.2f}")
         return text
 
@@ -266,7 +268,8 @@ class STT:
                 text = self._transcribe_groq(audio)
                 self.last_engine = "groq"
                 log.info("Groq STT %.2fs, confidence %s: %r", time.perf_counter() - t0,
-                         "n/a" if self.last_confidence is None else f"{self.last_confidence:.2f}", text)
+                         "n/a" if self.last_confidence is None else f"{self.last_confidence:.2f}",
+                         "[security code]" if self.redact else text)
                 return text
             except Exception as e:  # noqa: BLE001 - offline, quota, timeout
                 self._groq_off_until = time.time() + 60
@@ -283,7 +286,7 @@ class STT:
             try:
                 text = self._transcribe_cloud(audio)
                 self.last_engine = f"cloud:{self._cloud.last_model_used}"
-                log.debug("Cloud STT %.2fs: %r", time.perf_counter() - t0, text)
+                log.debug("Cloud STT %.2fs: %r", time.perf_counter() - t0, "[security code]" if self.redact else text)
                 return text
             except Exception as e:  # noqa: BLE001 - offline, quota, timeout
                 # Back off so every command doesn't pay the timeout while the network is down.
