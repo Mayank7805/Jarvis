@@ -155,6 +155,10 @@ telegram:
   allow_commands: true           # message the bot like you talk to Jarvis; confirmations are answered with "yes"
   forward_alerts: ["market", "battery_critical"]   # proactive alerts also sent to your phone
   daily_report_hour: 21          # market report every day after this hour (null to turn off)
+  voice_replies: true            # a voice note gets a voice note back (plus the text)
+  screenshot_after_tasks: true   # after a task on the PC screen, a screenshot of the result is sent
+  keep_awake: true               # keep the PC from sleeping while Jarvis runs (screen can still turn off)
+  allow_remote_unlock: false     # doors / locks / gates from the phone: off for safety
 
 server:
   host: "127.0.0.1"              # local only; the API can control your PC

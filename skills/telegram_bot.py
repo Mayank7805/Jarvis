@@ -4,7 +4,12 @@ skills/telegram_bot.py — Jarvis on your phone via a Telegram bot.
   * Alerts: market signals (and other configured alert kinds) are pushed to your phone.
   * Daily report: a market report at telegram.daily_report_hour.
   * Commands: message the bot like you talk to Jarvis ("BTC ka 4h prediction batao",
-    "market report"). Actions that need confirmation are confirmed by replying "yes".
+    "market report"), typed or as a voice note. Actions that need confirmation are confirmed by
+    replying "yes" (or saying it).
+  * Voice notes are transcribed (Groq Whisper) and answered with a voice note as well as text.
+  * /screen (or "send me a screenshot") sends the PC's screen; after a task on the PC's screen a
+    screenshot of the result is sent automatically.
+  * The security code: the message carrying it is deleted from the chat as soon as it is read.
 
 Security: only messages from TELEGRAM_CHAT_ID are obeyed; anything else is ignored and logged.
 
@@ -26,6 +31,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
 
+import re
+
 import requests
 
 log = logging.getLogger(__name__)
@@ -33,10 +40,13 @@ log = logging.getLogger(__name__)
 _API = "https://api.telegram.org/bot{token}/{method}"
 _MAX_LEN = 4000  # Telegram limit is 4096 characters
 _SHORTCUTS = {"/report": "market report", "/watchlist": "show my watchlist"}
-_HELP = ("I'm Jarvis. Message me like you talk to me, for example:\n"
-         "- BTC ka 4 hour prediction batao\n- Is EUR/USD bullish?\n- Watch gold on the daily chart\n"
+_SCREEN = re.compile(r"^(/screen\b|/screenshot\b|(send|show) (me )?(a |the |my )?(screen ?shot|screen)\b|"
+                     r"screen ?shot( please| bhejo)?$|what'?s on (my|the) screen\??$)", re.I)
+_HELP = ("I'm Jarvis, running on your PC. Message me or send a voice note, like you talk to me:\n"
+         "- Send a message to Amit saying come by 10:30\n- Turn off the bedroom light\n"
+         "- BTC ka 4 hour prediction batao\n- /screen  see the PC's screen\n"
          "- /report  market report\n- /watchlist  your watchlist\n"
-         "Actions that need confirmation: reply yes or no.")
+         "Actions that need confirmation: reply (or say) yes or no.")
 
 
 class TelegramBot:
@@ -46,6 +56,12 @@ class TelegramBot:
         self.poll_timeout_s = poll_timeout_s
         self._offset = 0
         self._stop = threading.Event()
+        # optional hooks, wired in main.py (all None = text only, as before)
+        self.transcribe: Callable[[bytes], str | None] | None = None   # voice note (OGG/Opus) -> text
+        self.speak_to_file: Callable[[str], str | None] | None = None  # reply -> mp3 path
+        self.screenshot: Callable[[], object] | None = None           # -> image path or None
+        self.is_secret: Callable[[], bool] | None = None              # Jarvis is waiting for the security code
+        self.wants_screenshot: Callable[[], bool] | None = None       # the last command worked on the screen
 
     @classmethod
     def from_env(cls) -> "TelegramBot | None":
@@ -75,6 +91,41 @@ class TelegramBot:
         except Exception as e:  # noqa: BLE001 - network, bad token, blocked bot
             log.warning("Telegram send failed: %s", e)
             return False
+
+    def _upload(self, method: str, field: str, path, **params) -> bool:
+        try:
+            with open(path, "rb") as f:
+                r = requests.post(_API.format(token=self.token, method=method),
+                                  data={"chat_id": self.chat_id, **params}, files={field: f}, timeout=60)
+            ok = r.ok and r.json().get("ok")
+            if not ok:
+                log.warning("Telegram %s failed: %s", method, r.text[:200])
+            return bool(ok)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Telegram %s failed: %s", method, e)
+            return False
+
+    def send_photo(self, path, caption: str = "") -> bool:
+        return self._upload("sendPhoto", "photo", path, caption=caption[:1000])
+
+    def send_voice(self, path) -> bool:
+        return self._upload("sendVoice", "voice", path)      # Telegram plays MP3 voice notes too
+
+    def _download_voice(self, msg: dict) -> bytes | None:
+        media = msg.get("voice") or msg.get("audio") or {}
+        if not media.get("file_id") or int(media.get("file_size") or 0) > 20_000_000:
+            return None
+        info = self._call("getFile", file_id=media["file_id"])
+        r = requests.get(f"https://api.telegram.org/file/bot{self.token}/{info['file_path']}", timeout=30)
+        r.raise_for_status()
+        return r.content
+
+    def _delete(self, msg: dict) -> None:
+        try:
+            self._call("deleteMessage", chat_id=self.chat_id, message_id=msg.get("message_id"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Couldn't delete the message with the security code: %s", e)
+            self.send("I couldn't delete your code message; please delete it from this chat yourself.")
 
     # ── incoming ──────────────────────────────
 
@@ -116,24 +167,66 @@ class TelegramBot:
         msg = upd.get("message") or {}
         chat = str((msg.get("chat") or {}).get("id", ""))
         text = (msg.get("text") or "").strip()
-        if not text:
+        is_voice = bool(msg.get("voice") or msg.get("audio"))
+        if not text and not is_voice:
             return None
         if chat != self.chat_id:
             log.warning("Telegram: ignored message from unauthorised chat %s", chat)
             return None
+        secret = bool(self.is_secret and self.is_secret())
+        if is_voice:
+            text = self._voice_text(msg, secret)
+            if text is None:
+                return None
+        if secret:
+            self._delete(msg)                 # the code must not stay in the chat history
         cmd = text.split()[0].split("@")[0].lower()
         if cmd in ("/start", "/help"):
             reply = _HELP
+        elif _SCREEN.match(text.strip()):
+            shot = self.screenshot() if self.screenshot else None
+            if shot and self.send_photo(shot, caption="Your PC's screen right now."):
+                return "[screenshot]"
+            reply = "I couldn't take a screenshot just now."
         else:
             text = _SHORTCUTS.get(cmd, text)
-            log.info("Telegram command: %s", text)
+            log.info("Telegram command: %s", "[security code]" if secret else text)
             try:
                 reply = handler(text) or "Done."
             except Exception as e:  # noqa: BLE001
                 log.exception("Telegram command failed")
                 reply = f"That failed: {e}"
         self.send(reply)
+        if is_voice and self.speak_to_file:
+            path = self.speak_to_file(reply)
+            if path:
+                self.send_voice(path)
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        if self.wants_screenshot and self.screenshot and self.wants_screenshot():
+            shot = self.screenshot()
+            if shot:
+                self.send_photo(shot, caption="Result on your PC.")
         return reply
+
+    def _voice_text(self, msg: dict, secret: bool) -> str | None:
+        if self.transcribe is None:
+            self.send("Voice notes aren't set up on the PC (Groq speech-to-text is needed). Please type it.")
+            return None
+        try:
+            audio = self._download_voice(msg)
+            text = self.transcribe(audio) if audio else None
+        except Exception as e:  # noqa: BLE001
+            log.warning("Telegram voice note failed: %s", e)
+            text = None
+        if not text:
+            self.send("I couldn't make out that voice note. Try again, or type it.")
+            return None
+        if not secret:
+            self.send(f"Heard: {text}")
+        return text
 
 
 # ── daily report bookkeeping ─────────────────────────────────────────────

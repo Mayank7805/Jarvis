@@ -48,10 +48,17 @@ class Services:
             return self.groq or None
 
     def get_brain(self):
-        """Conversation + agent brain: Groq models first (big free quota), then Gemini."""
+        """Conversation + agent brain: Groq first, then any extra free providers in .env (Cerebras,
+        OpenRouter, ...), then Gemini."""
         if self.brain is None:
             from llm.brain import Brain
-            self.brain = Brain([self.get_groq(), self.get_gemini()])
+            from core.config import get_config
+            from llm.gemini_client import build_system_prompt
+            from llm.groq_client import extra_providers
+            cfg = get_config()
+            extras = extra_providers(timeout_s=max(cfg.llm.request_timeout_s, 15),
+                                     system_prompt=build_system_prompt(cfg.user.name))
+            self.brain = Brain([self.get_groq(), *extras, self.get_gemini()])
         return self.brain
 
 

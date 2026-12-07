@@ -64,8 +64,67 @@ def _start_telegram(cfg, assistant) -> None:
         log.info("Telegram not configured (python -m skills.telegram_bot --setup)")
         return
     services.telegram = bot
+    _wire_phone(cfg, assistant, bot)
+    if cfg.telegram.keep_awake:
+        _keep_awake()
     if cfg.telegram.allow_commands:
-        bot.start(lambda text: assistant.process_text(text, speak=False))
+        bot.start(lambda text: assistant.process_text(text, speak=False, remote=True))
+
+
+# Tools whose result is visible on the PC's screen: after them the phone gets a screenshot
+_SCREEN_TOOLS = {"open_app", "type_text", "whatsapp_send", "click_element", "set_text", "press_keys", "window_action",
+                 "new_document", "click_on_screen", "browser_open", "browser_click", "browser_type", "browser_nav",
+                 "open_url", "open_file", "show_in_monitor", "show_on_map", "play_music"}
+
+
+def _wire_phone(cfg, assistant, bot) -> None:
+    """Voice notes in, voice replies out, screenshots, and hiding the security code on the phone."""
+    from core.services import services
+    from skills import screenshot
+
+    def transcribe(audio: bytes):
+        groq = services.get_groq()
+        if groq is None:
+            return None
+        text = groq.transcribe(audio, filename="voice.ogg", model=cfg.stt.groq_model,
+                               language=cfg.stt.groq_language, timeout=30)
+        return (text or "").strip() or None
+
+    def speak_to_file(text: str):
+        if not cfg.telegram.voice_replies or assistant.tts is None or not text:
+            return None
+        from core.text import detect_language
+        return assistant.tts.to_file(text, detect_language(text))
+
+    def is_secret() -> bool:
+        router = assistant.router
+        return router is not None and router.expects_code(assistant.session)
+
+    def wants_screenshot() -> bool:
+        router = assistant.router
+        used = set(getattr(router, "_turn_tools", None) or [])
+        return cfg.telegram.screenshot_after_tasks and bool(used & _SCREEN_TOOLS)
+
+    bot.transcribe = transcribe
+    bot.speak_to_file = speak_to_file
+    bot.screenshot = screenshot.phone_screenshot
+    bot.is_secret = is_secret
+    bot.wants_screenshot = wants_screenshot
+
+
+def _keep_awake() -> None:
+    """Stop Windows sleeping while Jarvis runs, so phone commands always reach it. The display can still
+    turn off. (Closing a laptop lid follows its own power setting.)"""
+    import ctypes
+    import threading
+
+    def hold() -> None:
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        if ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+            log.info("Keeping the PC awake for phone commands")
+        threading.Event().wait()      # the request lasts as long as this thread lives
+
+    threading.Thread(target=hold, name="keep-awake", daemon=True).start()
 
 
 def _text_console(assistant) -> None:

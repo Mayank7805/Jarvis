@@ -39,7 +39,7 @@ def test_shortcuts_and_help():
     bot.handle_update(_upd(111, "/watchlist@JarvisBot"), lambda t: seen.append(t) or "ok")
     assert seen == ["market report", "show my watchlist"]
     bot.handle_update(_upd(111, "/help"), seen.append)
-    assert "Message me like you talk to me" in bot.sent[-1]
+    assert "like you talk to me" in bot.sent[-1]
 
 
 def test_handler_error_is_reported_not_raised():

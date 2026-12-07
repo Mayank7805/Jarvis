@@ -236,21 +236,31 @@ class Assistant:
             self.bus.broadcast("responding", {"text": reply, "route": "kill"})
         return reply
 
-    def process_text(self, text: str, speak: bool = False) -> str:
-        """Handle a typed command (HUD / API / Telegram). Optionally speak the reply."""
+    def process_text(self, text: str, speak: bool = False, remote: bool = False) -> str:
+        """Handle a typed command (HUD / API / Telegram). Optionally speak the reply.
+        remote=True: it came from the phone (doors and locks are refused, see Router._remote_refusal)."""
         if self.router is not None and self.router.is_kill(text):
             self.bus.broadcast("transcribed", {"text": text})
             return self.kill()
         with self._turn_lock:
-            timer = TurnTimer("text")
-            gen = self.respond(text, timer, ack=speak and self.tts is not None)
-            if speak and self.tts is not None:
-                self._set_status("speaking")
-                reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"))
-            else:
-                reply = " ".join(gen)
-            self._finish_turn(reply, timer, route=self.router.last_route)
-            return reply
+            if self.router is not None:
+                self.router.remote = remote
+            try:
+                return self._process_text(text, speak)
+            finally:
+                if self.router is not None:
+                    self.router.remote = False
+
+    def _process_text(self, text: str, speak: bool) -> str:
+        timer = TurnTimer("text")
+        gen = self.respond(text, timer, ack=speak and self.tts is not None)
+        if speak and self.tts is not None:
+            self._set_status("speaking")
+            reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"))
+        else:
+            reply = " ".join(gen)
+        self._finish_turn(reply, timer, route=self.router.last_route)
+        return reply
 
     def _finish_turn(self, reply: str, timer: TurnTimer, route: str) -> None:
         reply = _ACK_TEXT.sub("", reply or "")     # the acknowledgement was only spoken

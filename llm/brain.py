@@ -35,7 +35,7 @@ class Brain:
     def models(self) -> list[str]:
         out = []
         for p in self.providers:
-            prefix = "groq:" if type(p).__name__ == "GroqClient" else ""
+            prefix = f"{p.prefix}:" if getattr(p, "prefix", "") else ""
             out += [prefix + m for m in p.models]
         return out
 
@@ -47,8 +47,13 @@ class Brain:
     def _order(self, prefer: str | None) -> list:
         if not prefer:
             return list(self.providers)
-        is_groq = prefer.startswith("groq:")
-        first = [p for p in self.providers if (type(p).__name__ == "GroqClient") == is_groq]
+        def owns(p) -> bool:
+            prefix = getattr(p, "prefix", "")
+            if prefix:
+                return prefer.startswith(prefix + ":")
+            return not any(prefer.startswith(getattr(q, "prefix", "") + ":") for q in self.providers
+                           if getattr(q, "prefix", ""))
+        first = [p for p in self.providers if owns(p)]
         return first + [p for p in self.providers if p not in first]
 
     def _run(self, method: str, *args, order_hint: str | None = None, **kw) -> Iterator:

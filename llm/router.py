@@ -432,6 +432,11 @@ class Router:
         if result.status == "needs_confirmation":
             session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
                                                   agent_state=result.state)
+            refusal = self._remote_refusal(session.pending)
+            if refusal:
+                session.pending = None
+                yield self.localize(refusal, lang)
+                return
             if self._needs_code(session.pending):
                 yield self.localize("Please say your security code.", lang)
             self._emit("confirm_request", {"prompt": result.prompt})
@@ -537,10 +542,26 @@ class Router:
         from core import security
         return security.protected(*self._pending_action(pending))
 
+    remote = False      # True while handling a command from the phone (set by Assistant.process_text)
+
+    def _remote_refusal(self, pending) -> str | None:
+        """Doors, locks and gates are never opened from the phone unless the user allowed it in settings."""
+        if not self.remote or pending is None or self._needs_code(pending) != "home security":
+            return None
+        from core.config import get_config
+        if get_config().telegram.allow_remote_unlock:
+            return None
+        log.warning("Refused a door/lock action that came from the phone")
+        return ("For safety, doors and locks can't be opened from the phone, "
+                f"{current_address()}. That needs you at home, with your code and voice.")
+
     def _check_code(self, category: str, low: str, pending, session: Session) -> tuple[str | None, str]:
         """(answer, what to say): "yes" for the right code, "no" to cancel, None to keep waiting."""
         from core import security
         addr = current_address()
+        refusal = self._remote_refusal(pending)
+        if refusal:
+            return "no", refusal
         if not security.has_pin():
             return "no", (f"For safety, {category} needs a security code, {addr}, and none is set yet. Run "
                           "'python -m core.security --set-pin' on the PC. I've cancelled it.")
@@ -631,7 +652,11 @@ class Router:
                                                   results=outcome.done_messages, lang=lang)
             self._emit("confirm_request", {"prompt": outcome.speech})
         speech = outcome.speech
-        if outcome.status == "needs_confirmation" and self._needs_code(session.pending):
+        refusal = self._remote_refusal(session.pending) if outcome.status == "needs_confirmation" else None
+        if refusal:
+            session.pending = None
+            speech = refusal
+        elif outcome.status == "needs_confirmation" and self._needs_code(session.pending):
             speech += " Please say your security code."
         if lang != "en" and not any(r.data and isinstance(r.data, dict) and r.data.get("path") for r in outcome.results):
             speech = self.localize(speech, lang)

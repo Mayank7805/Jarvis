@@ -84,7 +84,7 @@ class FakeProvider:
         self.available, self.models, self.system_prompt = True, [name], "SYS"
         self.last_model_used = None
         if groq:
-            self.__class__ = type("GroqClient", (FakeProvider,), {})
+            self.__class__ = type("GroqClient", (FakeProvider,), {"prefix": "groq"})
 
     def stream_turn(self, contents, system, tools, thinking_budget=None, prefer=None):
         if self.fail:
@@ -155,3 +155,46 @@ def test_use_tools_call_widens_the_next_turn():
     collect(r.handle("what is 2 plus 2 and tell me more", Session()))
     resp = [p.function_response for c in g.seen[1] for p in c.parts if p.function_response][0]
     assert resp.name == "use_tools" and "browser" in resp.response["result"]
+
+
+def test_brain_routes_by_provider_prefix():
+    groq, gem = FakeProvider("groq", groq=True), FakeProvider("gemini")
+    extra = FakeProvider("openrouter")
+    extra.prefix = "openrouter"
+    b = Brain([groq, extra, gem])
+    assert [v for k, v in b.stream_turn([], "s", [], prefer="openrouter:meta/llama:free") if k == "text"] == ["from openrouter"]
+    assert [v for k, v in b.stream_turn([], "s", [], prefer="gemini-2.5-flash") if k == "text"] == ["from gemini"]
+
+
+def test_extra_providers_come_from_env(monkeypatch):
+    from llm.groq_client import extra_providers
+    for k in ("CEREBRAS_API_KEY", "OPENROUTER_API_KEY", "EXTRA_LLM_KEY", "EXTRA_LLM_URL", "EXTRA_LLM_MODELS",
+              "CEREBRAS_MODELS"):
+        monkeypatch.delenv(k, raising=False)
+    assert extra_providers(system_prompt="s") == []
+    monkeypatch.setenv("CEREBRAS_API_KEY", "k")
+    monkeypatch.setenv("CEREBRAS_MODELS", "gpt-oss-120b")
+    monkeypatch.setenv("EXTRA_LLM_KEY", "k2")
+    monkeypatch.setenv("EXTRA_LLM_URL", "http://localhost:20128/v1/")
+    monkeypatch.setenv("EXTRA_LLM_MODELS", "a, b")
+    got = {c.prefix: (c.api_url, c.models) for c in extra_providers(system_prompt="s")}
+    assert got == {"cerebras": ("https://api.cerebras.ai/v1", ["gpt-oss-120b"]),
+                   "extra": ("http://localhost:20128/v1", ["a", "b"])}
+
+
+def test_extra_provider_posts_to_its_own_url(monkeypatch):
+    from llm import groq_client
+    seen = {}
+
+    class R:
+        status_code, ok, text, headers = 200, True, "", {}
+
+    def post(url, json=None, headers=None, **kw):
+        seen.update(url=url, body=json, auth=headers["Authorization"])
+        return R()
+    monkeypatch.setattr(groq_client.requests, "post", post)
+    c = groq_client.OpenAICompatClient("cerebras", "https://api.cerebras.ai/v1", "X_KEY", ["gpt-oss-120b"],
+                                       api_key="secret", system_prompt="s")
+    c._post("gpt-oss-120b", {"messages": []}, stream=False)
+    assert seen["url"] == "https://api.cerebras.ai/v1/chat/completions" and seen["auth"] == "Bearer secret"
+    assert "reasoning_effort" not in seen["body"]      # Groq-only extras aren't sent elsewhere

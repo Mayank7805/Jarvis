@@ -101,12 +101,16 @@ def to_openai_tools(tools: list) -> list[dict]:
 
 
 class GroqClient:
+    prefix = "groq"                 # model ids in the brain are "<prefix>:<model>"
+    api_url = API
+    key_env = "GROQ_API_KEY"
+
     def __init__(self, models: list[str] | None = None, api_key: str | None = None, timeout_s: float = 20.0,
                  system_prompt: str | None = None) -> None:
         self.models = list(models or ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"])
         self.timeout_s = timeout_s
         self.system_prompt = system_prompt or build_system_prompt()
-        self._api_key = (api_key or os.getenv("GROQ_API_KEY") or "").strip()
+        self._api_key = (api_key or os.getenv(self.key_env) or "").strip()
         self._cooldown_until: dict[str, float] = {}
         self._dead: set[str] = set()
         self._lock = threading.Lock()
@@ -125,16 +129,17 @@ class GroqClient:
         now = time.time()
         live = [m for m in self.models if m not in self._dead and self._cooldown_until.get(m, 0) <= now]
         if prefer:
-            p = prefer.removeprefix("groq:")
+            p = prefer.removeprefix(f"{self.prefix}:")
             if p in live:
                 live = [p] + [m for m in live if m != p]
         return live
 
     def _post(self, model: str, body: dict, stream: bool) -> requests.Response:
         if not self._api_key:
-            raise GeminiUnavailable("GROQ_API_KEY is not set")
-        r = requests.post(f"{API}/chat/completions", json={"model": model, **_model_extras(model), **body,
-                                                            "stream": stream},
+            raise GeminiUnavailable(f"{self.key_env} is not set")
+        extras = _model_extras(model) if self.prefix == "groq" else {}
+        r = requests.post(f"{self.api_url}/chat/completions", json={"model": model, **extras, **body,
+                                                                    "stream": stream},
                           headers={"Authorization": f"Bearer {self._api_key}"}, timeout=self.timeout_s, stream=stream)
         if r.status_code in (429, 413) or r.status_code >= 500:
             retry = r.headers.get("retry-after")
@@ -155,7 +160,7 @@ class GroqClient:
     def _fail(self, model: str, err: _RetryableError) -> None:
         if err.cooldown:
             self._cooldown_until[model] = time.time() + err.cooldown
-        log.warning("Groq model %s failed (%s) - cooling down %.0fs", model, str(err)[:140], err.cooldown)
+        log.warning("%s model %s failed (%s) - cooling down %.0fs", self.prefix, model, str(err)[:140], err.cooldown)
 
     @staticmethod
     def _sse(r: requests.Response) -> Iterator[dict]:
@@ -195,7 +200,7 @@ class GroqClient:
                         err = str(chunk["error"])
                         if _TOOL_ERROR.search(err):   # the model's own mistake: no cooldown
                             if yielded:
-                                raise ToolCallRejected(f"groq {model}: {err[:400]}")
+                                raise ToolCallRejected(f"{self.prefix} {model}: {err[:400]}")
                             raise _RetryableError(err[:160], 0)
                         raise _RetryableError(err[:160], 20)
                     usage = (chunk.get("x_groq") or {}).get("usage") or chunk.get("usage")
@@ -235,7 +240,7 @@ class GroqClient:
                 if not parts:
                     errors.append(f"{model}: empty turn")
                     continue
-                self.last_model_used = f"groq:{model}"
+                self.last_model_used = f"{self.prefix}:{model}"
                 yield ("done", types.Content(role="model", parts=parts))
                 return
             except GeneratorExit:
@@ -245,16 +250,16 @@ class GroqClient:
             except _RetryableError as e:
                 if yielded:
                     if _TOOL_ERROR.search(str(e)):
-                        raise ToolCallRejected(f"groq {model}: {e}") from e
-                    raise GeminiUnavailable(f"groq {model} broke mid-turn: {e}") from e
+                        raise ToolCallRejected(f"{self.prefix} {model}: {e}") from e
+                    raise GeminiUnavailable(f"{self.prefix} {model} broke mid-turn: {e}") from e
                 self._fail(model, e)
                 errors.append(f"{model}: {str(e)[:100]}")
             except (requests.RequestException, GeminiUnavailable) as e:
                 if yielded:
-                    raise GeminiUnavailable(f"groq {model} broke mid-turn: {e}") from e
+                    raise GeminiUnavailable(f"{self.prefix} {model} broke mid-turn: {e}") from e
                 self._cooldown_until[model] = time.time() + 20
                 errors.append(f"{model}: {str(e)[:100]}")
-        raise GeminiUnavailable("Groq: " + ("; ".join(errors) or "all models cooling down"))
+        raise GeminiUnavailable(f"{self.prefix}: " + ("; ".join(errors) or "all models cooling down"))
 
     # ── chat (same contract as GeminiClient) ──
 
@@ -270,7 +275,7 @@ class GroqClient:
              extra_system: str = "") -> str:
         text = " ".join(self.stream_chat(prompt, history, memory_context, extra_system)).strip()
         if not text:
-            raise GeminiUnavailable("Groq returned an empty response")
+            raise GeminiUnavailable(f"{self.prefix} returned an empty response")
         return text
 
     def generate_json(self, prompt: str, system: str | None = None, schema: dict | None = None):
@@ -281,15 +286,16 @@ class GroqClient:
                         + [{"role": "user", "content": prompt}],
                         "response_format": {"type": "json_object"}, "max_tokens": 1024, "temperature": 0}
                 r = self._post(model, body, stream=False)
-                self.last_model_used = f"groq:{model}"
+                self.last_model_used = f"{self.prefix}:{model}"
                 return parse_json_loose(r.json()["choices"][0]["message"].get("content") or "")
             except _RetryableError as e:
                 self._fail(model, e)
                 errors.append(str(e)[:100])
-        raise GeminiUnavailable("Groq: " + "; ".join(errors))
+        raise GeminiUnavailable(f"{self.prefix}: " + "; ".join(errors))
 
     def transcribe(self, wav: bytes, prompt: str = "", model: str = "whisper-large-v3-turbo",
-                   language: str | None = None, timeout: float = 6.0, verbose: bool = False):
+                   language: str | None = None, timeout: float = 6.0, verbose: bool = False,
+                   filename: str = "audio.wav"):
         """Speech-to-text with Groq's hosted Whisper. Returns the text, or with verbose=True the whole
         verbose_json answer (text, language, segments with avg_logprob / compression_ratio)."""
         if not self._api_key:
@@ -300,10 +306,54 @@ class GroqClient:
         if language:
             data["language"] = language
         r = requests.post(f"{API}/audio/transcriptions", headers={"Authorization": f"Bearer {self._api_key}"},
-                          files={"file": ("audio.wav", wav, "audio/wav")}, data=data, timeout=timeout)
+                          files={"file": (filename, wav, "application/octet-stream")}, data=data, timeout=timeout)
         if not r.ok:
             raise GeminiUnavailable(f"Groq STT {r.status_code}: {r.text[:160]}")
         return r.json() if verbose else (r.json().get("text") or "").strip()
 
 
 __all__ = ["GroqClient", "to_openai_messages", "to_openai_tools"]
+
+
+# ── other OpenAI-compatible providers (extra free quota) ─────────────────
+
+# Free tiers that speak the same API. Models that disappear answer 404 and are skipped for the session.
+EXTRA_PROVIDERS = {
+    "cerebras": {"url": "https://api.cerebras.ai/v1", "key_env": "CEREBRAS_API_KEY", "models_env": "CEREBRAS_MODELS",
+                 "models": ["gpt-oss-120b", "qwen-3-235b-a22b-instruct-2507", "llama-3.3-70b"]},
+    "openrouter": {"url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY", "models_env": "OPENROUTER_MODELS",
+                   "models": ["openai/gpt-oss-120b:free", "meta-llama/llama-3.3-70b-instruct:free",
+                              "qwen/qwen3-235b-a22b:free"]},
+    # any other OpenAI-compatible service (OmniRoute, a local LiteLLM, ...): EXTRA_LLM_URL / _KEY / _MODELS
+    "extra": {"url_env": "EXTRA_LLM_URL", "key_env": "EXTRA_LLM_KEY", "models_env": "EXTRA_LLM_MODELS", "models": []},
+}
+
+
+class OpenAICompatClient(GroqClient):
+    """The Groq client pointed at another OpenAI-compatible provider."""
+
+    def __init__(self, name: str, api_url: str, key_env: str, models: list[str], **kw) -> None:
+        self.prefix, self.api_url, self.key_env = name, api_url.rstrip("/"), key_env
+        super().__init__(models=models, **kw)
+
+    @property
+    def available(self) -> bool:
+        return bool(self._api_key and self.api_url and self.models)
+
+    def transcribe(self, *a, **kw):
+        raise GeminiUnavailable(f"{self.prefix} has no speech-to-text here")
+
+
+def extra_providers(**kw) -> list[OpenAICompatClient]:
+    """Clients for every extra provider whose key is in .env. <NAME>_MODELS (comma list) overrides the models."""
+    out = []
+    for name, spec in EXTRA_PROVIDERS.items():
+        if not os.getenv(spec["key_env"], "").strip():
+            continue
+        url = os.getenv(spec["url_env"], "").strip() if "url_env" in spec else spec["url"]
+        override = os.getenv(spec["models_env"], "").strip()
+        models = [m.strip() for m in override.split(",") if m.strip()] if override else list(spec["models"])
+        client = OpenAICompatClient(name, url, spec["key_env"], models, **kw)
+        if client.available:
+            out.append(client)
+    return out

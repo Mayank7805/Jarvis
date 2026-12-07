@@ -125,6 +125,22 @@ class TTS:
                 t.join(timeout=10)
         return " ".join(spoken)
 
+    def to_file(self, text: str, lang: str = "en") -> str | None:
+        """Synthesize text to one mp3 file (for a phone voice reply). None if edge-tts is unavailable."""
+        import asyncio
+        import tempfile
+        try:
+            import edge_tts
+            fd, path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_reply_")
+            os.close(fd)
+            comm = edge_tts.Communicate(text, voice=self.voices.get(lang, self.voices["en"]), rate=self.rate,
+                                        volume=self.volume)
+            asyncio.run(comm.save(path))
+            return path
+        except Exception as e:  # noqa: BLE001
+            log.warning("Voice reply synthesis failed: %s", e)
+            return None
+
     def warm_up(self) -> None:
         """Open the edge-tts connection path once so the first reply is faster."""
         loop = asyncio.new_event_loop()

@@ -182,6 +182,10 @@ class TelegramCfg(_Section):
     # Active only when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set in .env
     enabled: bool = True
     allow_commands: bool = True          # obey commands from your chat (confirmations still apply)
+    allow_remote_unlock: bool = False    # doors / locks / gates from the phone (with the code) - off for safety
+    voice_replies: bool = True           # answer a voice note with a voice note too
+    screenshot_after_tasks: bool = True  # after a task on the PC's screen, send a screenshot of the result
+    keep_awake: bool = True              # stop the PC sleeping while Jarvis runs, so phone commands arrive
     # Proactive alert kinds also pushed to the phone
     forward_alerts: list[str] = ["market", "battery_critical"]
     daily_report_hour: int | None = Field(21, ge=0, le=23)   # null = no daily report

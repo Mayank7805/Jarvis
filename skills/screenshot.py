@@ -50,6 +50,20 @@ def _prune() -> None:
             pass
 
 
+def phone_screenshot() -> Path | None:
+    """The screen as a compact JPEG for sending to the phone."""
+    try:
+        SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        img = _grab()
+        img.thumbnail((1600, 1600))
+        path = SCREENSHOTS_DIR / "phone_latest.jpg"
+        img.save(path, "JPEG", quality=80)
+        return path
+    except Exception as e:  # noqa: BLE001
+        log.warning("Phone screenshot failed: %s", e)
+        return None
+
+
 def take_screenshot() -> ToolResult:
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     img = _grab()
