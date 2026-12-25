@@ -116,7 +116,7 @@ export function App() {
         e.preventDefault(); setTyping(true); setTimeout(() => input.current?.focus(), 0);
       } else if (e.key === "Escape") {
         if (inField) { setTyping(false); input.current?.blur(); }
-        else if (j.status === "speaking" || j.agent.active) j.stopSpeaking();
+        else if (j.status === "speaking" || j.agent.active || j.countdown) j.stopSpeaking();
         else if (drawer) setDrawer(false);
       } else if (e.key.toLowerCase() === "m" && e.ctrlKey) {
         e.preventDefault(); if (!external) setDrawer((v) => !v);
@@ -126,7 +126,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [j.status, j.dashboardOpen, j.agent.active, drawer, external]);
+  }, [j.status, j.dashboardOpen, j.agent.active, j.countdown, drawer, external]);
 
   const send = (t: string) => {
     if (!t.trim()) return;
@@ -204,6 +204,16 @@ export function App() {
           )}
         </div>
 
+        <AnimatePresence>
+          {j.countdown && (
+            <motion.div key={j.countdown.at} className="hud__countdown" initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+              <span>{j.countdown.what} in {j.countdown.seconds} s</span>
+              <i style={{ animationDuration: `${j.countdown.seconds}s` }} />
+              <button onClick={() => j.stopSpeaking()}>Cancel</button>
+            </motion.div>
+          )}
+        </AnimatePresence>
         <AnimatePresence>
           {j.confirmPrompt && (
             <motion.div className="hud__confirm" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}

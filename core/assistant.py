@@ -20,6 +20,7 @@ import numpy as np
 
 from core.audio_state import audio_state
 from core.config import JarvisConfig
+from core.persona import current_address, line
 from core.services import services
 from core.session import Session
 from core.text import detect_language
@@ -122,12 +123,38 @@ class Assistant:
         self.router = Router(registry, brain, services.ollama, services.memory, skills, self.bus, self.cfg.user.name,
                              agent_cfg=self.cfg.agent)
         self.state.update(skills=sorted(registry.names() + skills.loaded_skills))
+        self._init_control()
         # Background: semantic file index (never blocks startup)
         try:
             from skills.file_search import get_index
             get_index().build_async()
         except Exception as e:
             log.warning("File index not started: %s", e)
+
+    def _init_control(self) -> None:
+        """Mouse takeover, Escape twice, the last-chance pause and smooth cursor (core/input_watch.py)."""
+        c = self.cfg.control
+        r = self.router
+        r.hold_seconds = c.pause_before_send_s
+        r.speech_stopped = lambda: self.tts is not None and self.tts.stopped
+        r.speech_busy = lambda: self.tts is not None and (self.tts.audible or self.tts.paused)
+        self.input_watch = None
+        try:
+            from core.input_watch import InputWatch, configure_motion
+            agent = r.agent
+
+            def running() -> bool:
+                return agent is not None and agent.running.is_set()
+
+            def busy() -> bool:
+                return running() or r.holding.is_set() or self.session.pending is not None or audio_state.is_speaking
+
+            self.input_watch = InputWatch(busy=busy, driving=running, on_takeover=r.takeover, on_escape=self.kill,
+                                          takeover=c.takeover, escape=c.escape_twice,
+                                          move_px=c.takeover_move_px).start()
+            configure_motion(c.cursor_speed, self.input_watch)
+        except Exception as e:  # noqa: BLE001 - Jarvis works without it, just without these extras
+            log.warning("Input watch not started: %s", e)
 
     def init_voice(self) -> None:
         """Audio models. Failures here leave text mode working."""
@@ -141,7 +168,7 @@ class Assistant:
         from core import audio_capture
         audio_capture.level_listener = lambda v: self.bus.broadcast("audio_level", {"v": round(v, 3)})
         self.tts = TTS(voice=c.tts.voice, rate=c.tts.rate, volume=c.tts.volume,
-                       voice_hindi=c.tts.voice_hindi, voice_hinglish=c.tts.voice_hinglish)
+                       offline_voice=c.tts.offline_voice)
         services.tts = self.tts
         try:
             self.stt = STT(model_size=c.stt.model, device=c.stt.device, compute_type=c.stt.compute_type,
@@ -311,40 +338,54 @@ class Assistant:
                 time.sleep(1)
 
     def _conversation(self) -> None:
-        """Active conversation: keep listening without the wake word until idle/exit."""
+        """Two-way conversation: after the wake word, keep talking back and forth without it until the user
+        goes quiet or says goodbye. The user can talk over a reply to interrupt it (core/barge_in.py); what
+        they said then becomes the next turn directly."""
         from core.audio_capture import record_speech
         a = self.cfg.audio
+        conv = self.cfg.conversation
         audio_state.in_conversation = True
-        idle_rounds = 0
+        quiet_s = 0.0          # silence since the user last said something
+        unclear = 0            # utterances in a row that couldn't be made out
+        asked = False          # Jarvis's last reply asked the user something
+        heard = None           # audio already recorded by an interruption
         try:
             self.beep()
             while True:
                 timer = TurnTimer("voice")
                 self._set_status("listening")
-                audio = record_speech(sample_rate=a.sample_rate, channels=a.channels, block_size=a.block_size,
-                                      silence_threshold=self.silence_threshold, silence_duration=a.silence_duration,
-                                      opening_pause=a.opening_pause, max_record_seconds=a.max_record_seconds, no_speech_timeout=a.no_speech_timeout)
+                if heard is not None:
+                    audio, heard = heard, None
+                else:
+                    audio = record_speech(sample_rate=a.sample_rate, channels=a.channels, block_size=a.block_size,
+                                          silence_threshold=self.silence_threshold, silence_duration=a.silence_duration,
+                                          opening_pause=a.opening_pause, max_record_seconds=a.max_record_seconds,
+                                          no_speech_timeout=a.no_speech_timeout)
                 timer.mark("record")
                 if audio is None:
-                    idle_rounds += 1
-                    waiting = self.session.pending is not None
-                    if idle_rounds >= (5 if waiting else 2):   # ~12 s of silence ends it; ~30 s if a yes/no is due
+                    quiet_s += a.no_speech_timeout
+                    waiting = asked or self.session.pending is not None
+                    if quiet_s >= (conv.end_after_question_s if waiting else conv.end_after_silence_s):
                         break
                     continue
                 self._set_status("transcribing")
                 self.stt.redact = self.router is not None and self.router.expects_code(self.session)
-                self.stt.expect_answer = self.session.pending is not None
+                self.stt.expect_answer = self.session.pending is not None or asked
                 text = self.stt.transcribe(audio)
                 if self.stt.redact and text:      # the security code: also check it's the owner's voice
                     from core import voice_id
                     self.router.voice_check = voice_id.get().verify(audio) if voice_id.get().enrolled() else None
                 timer.mark("stt")
                 if not text:
-                    idle_rounds += 1
-                    if idle_rounds >= 3:
+                    unclear += 1
+                    if getattr(self.stt, "last_unclear", False) and unclear < 3:
+                        # Speech was heard but not made out: say so, rather than silently listening again.
+                        with self._turn_lock:
+                            self.tts.speak(line("not_caught", current_address()))
+                    if unclear >= 3:
                         break
                     continue
-                idle_rounds = 0
+                quiet_s, unclear = 0.0, 0
                 log.info("Heard: %s", self._shown(text))
                 low = text.lower().strip(" .!?")
                 if EXIT_RE.match(low):
@@ -371,9 +412,48 @@ class Assistant:
                         log.info("Latency end-of-speech -> first audio: %.2fs",
                                  sum(v for k, v in timer.stages.items() if k != "record"))
 
-                    reply = self.tts.speak_stream(gen, on_first_audio=first_audio)
+                    reply, cut = self._speak_interruptible(gen, on_first_audio=first_audio)
                     self._finish_turn(reply, timer, route=self.router.last_route)
+                asked = cut is None and (reply or "").rstrip().endswith("?")
+                if cut is not None:
+                    self.bus.broadcast("interrupted", {"by": cut.kind})
+                    if cut.kind == "speech":
+                        heard = cut.audio
         finally:
             audio_state.in_conversation = False
             self._set_status("idle")
             self.beep(freq=440)
+
+    def _speak_interruptible(self, sentences, on_first_audio=None):
+        """Speak a reply while listening for the user talking over it. Returns (spoken text, Interruption|None)."""
+        monitor = self._barge_monitor()
+        if monitor is not None:
+            monitor.start()
+        try:
+            reply = self.tts.speak_stream(sentences, on_first_audio=on_first_audio)
+        finally:
+            cut = monitor.finish() if monitor is not None else None
+        return reply, cut
+
+    def _barge_monitor(self):
+        conv, a = self.cfg.conversation, self.cfg.audio
+        if not conv.barge_in or self.tts is None:
+            return None
+        from core.barge_in import BargeInMonitor
+        agent = getattr(self.router, "agent", None)
+        return BargeInMonitor(
+            self.tts, self.silence_threshold, sample_rate=a.sample_rate, block_size=a.block_size,
+            echo_ratio=conv.barge_in_ratio, sustain_s=conv.barge_in_hold_s, silence_duration=a.silence_duration,
+            opening_pause=a.opening_pause, max_record_seconds=a.max_record_seconds,
+            is_stop=self._is_stop_word,
+            # a task that has started doing things is never cut off between steps; say "Jarvis, stop" instead
+            can_interrupt=lambda: agent is None or not agent.acting.is_set(),
+            on_interrupt=lambda: self._set_status("listening"))
+
+    def _is_stop_word(self, audio) -> bool:
+        """A short sound over the reply: was it "stop" / "ruko"? (Anything else and the reply resumes.)"""
+        if self.stt is None:
+            return False
+        self.stt.redact, self.stt.expect_answer = False, True
+        text = (self.stt.transcribe(audio) or "").lower().strip(" .!?")
+        return bool(text) and bool(STOP_RE.match(text) or EXIT_RE.match(text))

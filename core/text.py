@@ -4,6 +4,7 @@ core/text.py — Text helpers shared by router, LLM clients and TTS.
     detect_language(text)   -> "en" | "hi" | "hinglish"
     language_instruction()  -> prompt line telling the LLM which language to reply in
     clean_for_speech(text)  -> strip markdown/URLs/emoji so TTS reads plain speech
+    romanize_hindi(text)    -> Devanagari to Roman-script Hinglish, so the one voice can say it
     SentenceSplitter        -> incremental sentence splitter for streaming
     limit_sentences(text,n) -> keep first n sentences
 """
@@ -11,6 +12,7 @@ core/text.py — Text helpers shared by router, LLM clients and TTS.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 
@@ -39,7 +41,9 @@ def detect_language(text: str) -> str:
 
 def language_instruction(lang: str) -> str:
     if lang == "hi":
-        return "The user spoke Hindi. Reply in Hindi using Devanagari script."
+        # Jarvis has one Hinglish voice and it reads Roman script, so Hindi is written in Roman too.
+        return ("The user spoke Hindi. Reply in natural Hindi written in Roman script (Hinglish), "
+                "never in Devanagari.")
     if lang == "hinglish":
         return ("The user spoke Hinglish (Hindi in Roman script mixed with English). "
                 "Reply in natural Hinglish written in Roman script.")
@@ -59,6 +63,75 @@ _MD_PATTERNS = [
     (re.compile(r"[|>#*]"), " "),
     (re.compile(r"[\U0001F300-\U0001FAFF☀-➿]"), ""),      # emoji
 ]
+
+
+# ── Devanagari -> Roman (Hinglish spelling) ──
+_CONSONANTS = dict(zip(
+    "कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसह",
+    "k kh g gh n ch chh j jh n t th d dh n t th d dh n p ph b bh m y r l v sh sh s h".split()))
+_NUKTA = {"क": "q", "ख": "kh", "ग": "g", "ज": "z", "फ": "f", "ड": "r", "ढ": "rh", "य": "y"}
+_MATRAS = dict(zip("ािीुूृेैोौॅॉ", "aa i ee u oo ri e ai o au e o".split()))
+_VOWELS = dict(zip("अआइईउऊऋएऐओऔऍऑ", "a aa i ee u oo ri e ai o au e o".split()))
+_DIGITS = dict(zip("०१२३४५६७८९", "0123456789"))
+_VIRAMA, _NUKTA_SIGN = "्", "़"
+# Everyday words whose usual Hinglish spelling the letter rules miss.
+_HI_WORDS = {"में": "mein", "मैं": "main", "हैं": "hain", "नहीं": "nahi", "यह": "yeh", "वह": "woh",
+             "ये": "ye", "वो": "wo", "क्या": "kya", "और": "aur", "कि": "ki", "जी": "ji", "हाँ": "haan",
+             "हां": "haan", "आप": "aap", "अभी": "abhi", "सर": "sir", "ठीक": "theek", "मुझे": "mujhe"}
+_DEVANAGARI_RUN = re.compile(r"[ऀ-ॣ०-ॿ]+")
+
+
+def _roman_word(word: str) -> str:
+    if word in _HI_WORDS:
+        return _HI_WORDS[word]
+    w = unicodedata.normalize("NFD", word)    # क़ -> क + nukta
+    out: list[str] = []
+    pending = False          # a consonant still waiting for its vowel (the inherent "a")
+    i = 0
+    while i < len(w):
+        c = w[i]
+        if c in _CONSONANTS:
+            if pending:
+                out.append("a")
+            sound = _CONSONANTS[c]
+            if i + 1 < len(w) and w[i + 1] == _NUKTA_SIGN:
+                sound = _NUKTA.get(c, sound)
+                i += 1
+            out.append(sound)
+            pending = True
+        elif c in _MATRAS:
+            out.append(_MATRAS[c])
+            pending = False
+        elif c == _VIRAMA:
+            pending = False
+        else:
+            if pending:
+                out.append("a")
+                pending = False
+            if c in _VOWELS:
+                out.append(_VOWELS[c])
+            elif c in "ंँ":
+                out.append("n")
+            elif c == "ः":
+                out.append("h")
+            elif c in _DIGITS:
+                out.append(_DIGITS[c])
+        i += 1
+    if pending and len(out) == 1:     # the final "a" is silent in Hindi, except in one-letter words ("न")
+        out.append("a")
+    s = "".join(out)
+    for long_v, short_v in (("aa", "a"), ("ee", "i"), ("oo", "u")):
+        if s.endswith(long_v) and len(s) > 2:      # "kyaa" -> "kya", "nahee" -> "nahi"
+            s = s[: -len(long_v)] + short_v
+    return s
+
+
+def romanize_hindi(text: str) -> str:
+    """Rewrite Devanagari as Roman-script Hinglish ("नमस्ते सर" -> "namaste sir"). Other text is kept."""
+    if not text or not _DEVANAGARI.search(text):
+        return text
+    text = text.replace("॥", ".").replace("।", ".")
+    return _DEVANAGARI_RUN.sub(lambda m: _roman_word(m.group()), text)
 
 
 def clean_for_speech(text: str) -> str:

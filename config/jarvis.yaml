@@ -36,6 +36,14 @@ audio:
   no_speech_timeout: 6           # give up if you don't start talking within this many seconds
   echo_guard_ms: 500             # ignore the mic this long after Jarvis stops speaking
 
+# ── Conversation (two-way voice mode after "Hey Jarvis") ──
+conversation:
+  barge_in: true                 # talk over Jarvis to interrupt it; it stops and listens to you
+  barge_in_ratio: 1.8            # raise (2.5) if Jarvis interrupts itself, lower (1.4) if it misses you
+  barge_in_hold_s: 0.3           # how long you must talk over it before it pauses
+  end_after_silence_s: 20        # silence that ends the conversation
+  end_after_question_s: 40       # ...when Jarvis asked you something or awaits a yes/no
+
 # ── Speech-to-Text ──────────────────────────
 stt:
   # "cloud": Gemini transcribes each command (English + Hinglish, Hindi written in Roman script),
@@ -50,7 +58,7 @@ stt:
   # Hinglish for Norwegian / Estonian. "whisper-large-v3-turbo" is the older, less accurate model.
   groq_model: "whisper-large-v3"
   groq_language: "en"
-  vocabulary: "Jarvis, Mayank, Bitcoin, BTC, ETH, USDT, EUR/USD, GBP/USD, USD/JPY, XAU/USD, gold, forex, crypto, bullish, bearish, candle, timeframe, stop loss, take profit, Binance, MetaTrader, Intel Core i7, VS Code, Chrome, Spotify, YouTube, WhatsApp"
+  vocabulary: "Jarvis, Mayank, Bitcoin, BTC, ETH, USDT, EUR/USD, GBP/USD, USD/JPY, XAU/USD, gold, forex, crypto, bullish, bearish, candle, timeframe, stop loss, take profit, Binance, MetaTrader, Intel Core i7, VS Code, Chrome, Spotify, YouTube, WhatsApp, TV, pair the TV, turn on the TV, Google TV, Netflix, Prime Video, Hotstar"
   # Local Whisper (offline fallback, or the only engine when engine is "local")
   model: "tiny.en"               # fastest; transcribes Hindi speech as romanized Hinglish (tested).
                                  # multilingual "base" was 3x slower and wrote Hindi in Urdu script.
@@ -71,10 +79,12 @@ beep:
 
 # ── Text-to-Speech (edge-tts, falls back to Windows SAPI offline) ──
 tts:
-  voice: "en-US-GuyNeural"
-  voice_hindi: "hi-IN-MadhurNeural"
-  voice_hinglish: "en-IN-PrabhatNeural"
-  rate: "+10%"
+  # ONE voice for everything (English, Hinglish, Hindi; cloud or local brain). Ava (female,
+  # conversational) was picked by ear for Roman-script Hinglish. Hindi in Devanagari is turned
+  # into Roman script before speaking.
+  voice: "en-US-AvaMultilingualNeural"
+  offline_voice: "Heera"         # Windows "Microsoft Heera - English (India)", used when offline
+  rate: "+5%"
   volume: "+0%"
 
 # ── LLM ─────────────────────────────────────
@@ -111,6 +121,14 @@ agent:
   dry_run: false                 # true = every task is simulated (read-only tools still run)
   allow_skill_creation: true     # may write new skills (sandbox-tested; kept only when you say "keep that skill")
   confidence_threshold: 0.6      # keyword skills below this confidence hand the request to the agent
+
+# ── You stay in charge while Jarvis drives the PC ──
+control:
+  takeover: true                 # move the mouse / press a key while Jarvis clicks or types: it stops at once
+  takeover_move_px: 30           # how far you must move the mouse (raise if a bumped touchpad stops it)
+  escape_twice: true             # Esc Esc in any app stops Jarvis: speech, a task or a countdown
+  pause_before_send_s: 3         # after "yes" to send / delete / order / shut down: seconds to say "stop" (0 = off)
+  cursor_speed: smooth           # smooth | fast | instant: how Jarvis moves the pointer
 
 # ── Skills ──────────────────────────────────
 skills:
@@ -159,6 +177,15 @@ telegram:
   screenshot_after_tasks: true   # after a task on the PC screen, a screenshot of the result is sent
   keep_awake: true               # keep the PC from sleeping while Jarvis runs (screen can still turn off)
   allow_remote_unlock: false     # doors / locks / gates from the phone: off for safety
+
+# ── TV (any Google TV / Android TV on the WiFi the PC is on) ─────
+# Jarvis finds TVs by itself. Pair each one once: say "pair the TV", then read out the code it shows.
+tv:
+  enabled: true
+  auto_discover: true            # look for TVs whenever the PC joins a network; a new TV is announced
+  streaming_on_tv: true          # with a TV on this WiFi, "open Netflix" / "play X on Prime" go to the TV
+  host: null                     # force one TV's IP; null = found by itself (and again if its address changes)
+  apps: {}                       # extra apps: spoken name -> Android package (the id= part of the app's Play Store link)
 
 server:
   host: "127.0.0.1"              # local only; the API can control your PC

@@ -16,7 +16,7 @@ sounddevice==0.5.5          # microphone capture
 faster-whisper==1.2.1       # speech-to-text (CTranslate2, int8 on CPU)
 openwakeword==0.6.0         # "hey jarvis" wake word
 onnxruntime==1.26.0         # runs openWakeWord and the MiniLM embedding model
-edge-tts==7.3.1             # neural TTS voices (online)
+edge-tts==7.4.2            # neural TTS voices (online)
 pygame==2.6.1               # plays TTS audio
 pywin32==311                # offline TTS fallback (Windows SAPI) + COM
 
@@ -43,6 +43,7 @@ playwright==1.65.2          # Jarvis's own browser (drives installed Edge/Chrome
 pypdf==7.1.1                # PDF text for semantic file search (small, pure Python)
 google-auth==2.53.0         # Google Calendar REST calls
 google-auth-oauthlib==1.5.0 # one-time browser consent for Google Calendar
+androidtvremote2==0.3.3     # living-room Google TV over WiFi (Android TV Remote protocol v2)
 
 # ── dev ───────────────────────────────────────────
 pytest==9.2.0

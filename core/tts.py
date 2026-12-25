@@ -1,8 +1,11 @@
 """
 core/tts.py — Text-to-speech.
 
-Primary: edge-tts neural voices (online). Fallback: Windows SAPI via pywin32
-(offline, already installed). Voice is chosen per language (en / hi / hinglish).
+Jarvis speaks with ONE voice whatever the language or brain (cloud agent or local model):
+a female conversational voice (Ava Multilingual) that says English and Roman-script Hinglish.
+Primary: edge-tts neural voice (online). Fallback: a female Windows offline voice
+(Microsoft Heera, en-IN) via SAPI. Devanagari is rewritten in Roman script first,
+because neither voice can read it (edge-tts returns no audio at all).
 
 All playback runs inside `audio_state.speaking()` so the mic ignores it, and
 under `audio_state.speech_lock` so replies, alerts and timers never overlap.
@@ -15,13 +18,14 @@ import asyncio
 import logging
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
 from typing import Callable, Iterable
 
 from core.audio_state import audio_state
-from core.text import clean_for_speech, detect_language
+from core.text import clean_for_speech, romanize_hindi
 
 log = logging.getLogger(__name__)
 
@@ -38,12 +42,15 @@ def _duck(on: bool) -> None:
 
 
 class TTS:
-    def __init__(self, voice: str = "en-US-GuyNeural", rate: str = "+0%", volume: str = "+0%",
-                 voice_hindi: str = "hi-IN-MadhurNeural", voice_hinglish: str = "en-IN-PrabhatNeural") -> None:
-        self.voices = {"en": voice, "hi": voice_hindi, "hinglish": voice_hinglish}
+    def __init__(self, voice: str = "en-US-AvaMultilingualNeural", rate: str = "+0%", volume: str = "+0%",
+                 offline_voice: str = "Heera") -> None:
+        self.voice = voice
+        self.offline_voice = offline_voice   # part of the Windows voice's name; "" = Windows default
         self.rate = rate
         self.volume = volume
         self._stop = threading.Event()
+        self._paused = threading.Event()    # barge-in: hold playback while checking if the user is talking
+        self._audible = threading.Event()   # set while the neural voice is actually coming out of the speaker
         self._mixer_ready = False
         self._edge_ok_until = 0.0  # after an edge failure, skip straight to SAPI for a while
 
@@ -53,8 +60,30 @@ class TTS:
     def is_speaking(self) -> bool:
         return audio_state.is_speaking
 
+    @property
+    def audible(self) -> bool:
+        """True while the (pausable) neural voice is playing; False in gaps, when paused, or offline."""
+        return self._audible.is_set()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
+    @property
+    def stopped(self) -> bool:
+        """The current reply was stopped (talked over with "stop", Esc, the kill switch)."""
+        return self._stop.is_set()
+
     def stop(self) -> None:
         self._stop.set()
+        self._paused.clear()
+
+    def pause(self) -> None:
+        """Hold the reply where it is (resume() continues it, stop() ends it)."""
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
 
     def speak(self, text: str, lang: str | None = None) -> None:
         self.speak_stream([text], lang=lang)
@@ -62,11 +91,11 @@ class TTS:
     def speak_stream(self, sentences: Iterable[str], lang: str | None = None,
                      on_first_audio: Callable[[], None] | None = None) -> str:
         """Synthesize sentences in a producer thread while playing the previous one.
-        Returns the full spoken text."""
+        Returns the full spoken text. `lang` is accepted for callers but no longer changes the voice."""
         spoken: list[str] = []
         q: queue.Queue = queue.Queue()
         self._stop.clear()
-        state = {"lang": lang}
+        self._paused.clear()
 
         def producer() -> None:
             loop = asyncio.new_event_loop()
@@ -76,23 +105,25 @@ class TTS:
                     if self._stop.is_set():
                         break
                     text = clean_for_speech(raw or "")
-                    if not text:
+                    if not _SPEAKABLE.search(text):   # "..." or a lone dash: edge-tts returns no audio for it
                         continue
                     spoken.append(text)
-                    if state["lang"] is None:
-                        state["lang"] = detect_language(text)
+                    say = romanize_hindi(text)
                     # The first sentence starts playing after ~1 s of audio has streamed in,
                     # instead of after the whole sentence is synthesized (saves 0.3-0.8 s).
                     emitted = []
 
-                    def emit(path, t=text, emitted=emitted):
+                    def emit(path, t=say, emitted=emitted):
                         # 2nd+ pieces of one sentence are "part"s, chained gaplessly by the player
                         q.put(("part" if emitted else "text", t, path))
                         emitted.append(path)
-                    parts = self._synthesize_parts(loop, text, state["lang"], early_split=first_sentence, emit=emit)
+                    parts = self._synthesize_parts(loop, say, early_split=first_sentence, emit=emit)
                     if parts == 0:
-                        q.put(("text", text, None))  # offline -> SAPI
+                        q.put(("text", say, None))  # offline -> SAPI
                     first_sentence = False
+                close = getattr(sentences, "close", None)
+                if self._stop.is_set() and close:
+                    close()   # interrupted: end the reply's generator so its turn is saved as far as it got
             except Exception as e:
                 log.error("TTS producer failed: %s", e)
             finally:
@@ -110,6 +141,8 @@ class TTS:
                     if item is None:
                         break
                     _, text, path = item
+                    while self._paused.is_set() and not self._stop.is_set():
+                        time.sleep(0.01)
                     if self._stop.is_set():
                         self._cleanup(path)
                         continue
@@ -125,7 +158,7 @@ class TTS:
                 t.join(timeout=10)
         return " ".join(spoken)
 
-    def to_file(self, text: str, lang: str = "en") -> str | None:
+    def to_file(self, text: str, lang: str = "en") -> str | None:  # noqa: ARG002 - same voice for every language
         """Synthesize text to one mp3 file (for a phone voice reply). None if edge-tts is unavailable."""
         import asyncio
         import tempfile
@@ -133,7 +166,7 @@ class TTS:
             import edge_tts
             fd, path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_reply_")
             os.close(fd)
-            comm = edge_tts.Communicate(text, voice=self.voices.get(lang, self.voices["en"]), rate=self.rate,
+            comm = edge_tts.Communicate(romanize_hindi(text), voice=self.voice, rate=self.rate,
                                         volume=self.volume)
             asyncio.run(comm.save(path))
             return path
@@ -145,7 +178,7 @@ class TTS:
         """Open the edge-tts connection path once so the first reply is faster."""
         loop = asyncio.new_event_loop()
         try:
-            path = self._synthesize(loop, "Ready.", "en")
+            path = self._synthesize(loop, "Ready.")
             self._cleanup(path)
             self._ensure_mixer()
         finally:
@@ -153,22 +186,22 @@ class TTS:
 
     # ── internals ─────────────────────────────
 
-    def _synthesize(self, loop, text: str, lang: str) -> str | None:
+    def _synthesize(self, loop, text: str) -> str | None:
         """Whole sentence to one mp3 path, or None to signal 'use SAPI'."""
         paths: list[str] = []
-        self._synthesize_parts(loop, text, lang, early_split=False, emit=paths.append)
+        self._synthesize_parts(loop, text, early_split=False, emit=paths.append)
         return paths[0] if paths else None
 
     BYTES_PER_SECOND = 6000   # edge-tts default: 24 kHz, 48 kbit/s mono mp3
     EARLY_SPLIT_BYTES = 6000  # start playing after ~1 s of audio has arrived
 
-    def _synthesize_parts(self, loop, text: str, lang: str, early_split: bool, emit) -> int:
+    def _synthesize_parts(self, loop, text: str, early_split: bool, emit) -> int:
         """Stream edge-tts audio. Emits mp3 file paths as they are ready (2 parts when
         early_split, split on an MP3 frame boundary). Returns the number of parts emitted."""
         if time.monotonic() < self._edge_ok_until:
             return 0
         import edge_tts
-        voice = self.voices.get(lang, self.voices["en"])
+        voice = self.voice
         emitted = 0
         buf = bytearray()
 
@@ -211,7 +244,11 @@ class TTS:
         try:
             loop.run_until_complete(asyncio.wait_for(run(), timeout=10))
         except Exception as e:
-            if emitted == 0:
+            if emitted == 0 and type(e).__name__ == "NoAudioReceived":
+                # The service is up but could not voice this text: only this sentence goes to the offline
+                # voice. On 24 Dec one such sentence switched every reply to the offline voice for a minute.
+                log.warning("edge-tts had no audio for %r — offline voice for this sentence only", text[:60])
+            elif emitted == 0:
                 log.warning("edge-tts failed (%s) — using offline SAPI voice", e)
                 self._edge_ok_until = time.monotonic() + 60
             else:
@@ -242,8 +279,23 @@ class TTS:
         try:
             pygame.mixer.music.load(path)
             pygame.mixer.music.play()
+            self._audible.set()
             chained = False
-            while pygame.mixer.music.get_busy() and not self._stop.is_set():
+            held = False
+            while not self._stop.is_set():
+                if self._paused.is_set():        # barge-in: freeze mid-word, keep the position
+                    if not held:
+                        pygame.mixer.music.pause()
+                        self._audible.clear()
+                        held = True
+                    time.sleep(0.01)
+                    continue
+                if held:
+                    pygame.mixer.music.unpause()
+                    self._audible.set()
+                    held = False
+                if not pygame.mixer.music.get_busy():
+                    break
                 if not chained:
                     with q.mutex:
                         nxt = q.queue[0] if q.queue else None
@@ -260,6 +312,7 @@ class TTS:
             log.warning("Playback error: %s", e)
             self._mixer_ready = False
         finally:
+            self._audible.clear()
             for f in files:
                 self._cleanup(f)
 
@@ -287,18 +340,42 @@ class TTS:
                 if not self._ensure_mixer():
                     return
 
-    @staticmethod
-    def _sapi_speak(text: str) -> None:
+    # Windows keeps its newer voices (Ravi, Heera) in the OneCore list, which SAPI does not show by default.
+    _SAPI_VOICE_LISTS = (r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices",
+                         r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices")
+
+    def _sapi_speak(self, text: str) -> None:
         try:
             import pythoncom
             import win32com.client
             pythoncom.CoInitialize()
             try:
-                win32com.client.Dispatch("SAPI.SpVoice").Speak(text)
+                v = win32com.client.Dispatch("SAPI.SpVoice")
+                self._pick_sapi_voice(v, win32com.client)
+                v.Speak(text)
             finally:
                 pythoncom.CoUninitialize()
         except Exception as e:
             log.error("Offline TTS failed too: %s", e)
+
+    def _pick_sapi_voice(self, v, client) -> None:
+        """Use the Windows voice whose name contains `offline_voice`, so offline Jarvis sounds the same."""
+        want = (self.offline_voice or "").lower()
+        if not want:
+            return
+        for list_id in self._SAPI_VOICE_LISTS:
+            try:
+                cat = client.Dispatch("SAPI.SpObjectTokenCategory")
+                cat.SetId(list_id, False)
+                for token in cat.EnumerateTokens():
+                    if want in token.GetDescription().lower():
+                        v.Voice = token
+                        return
+            except Exception as e:  # noqa: BLE001
+                log.debug("Windows voice list %s unreadable: %s", list_id, e)
+        if not getattr(self, "_warned_voice", False):
+            self._warned_voice = True
+            log.warning("Offline voice '%s' is not installed; using the Windows default voice", self.offline_voice)
 
     @staticmethod
     def _cleanup(path: str | None) -> None:
@@ -307,6 +384,9 @@ class TTS:
                 os.remove(path)
             except OSError:
                 pass
+
+
+_SPEAKABLE = re.compile(r"[^\W_]")   # a letter or digit, in any script
 
 
 def _frame_boundary(data: bytearray, start: int) -> int | None:

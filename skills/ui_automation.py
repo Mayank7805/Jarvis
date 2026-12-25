@@ -282,6 +282,17 @@ def read_window(window: str = "") -> ToolResult:
     return _worker.call(work, timeout=30)
 
 
+def _glide_to(wrapper) -> None:
+    """Move the pointer smoothly onto the control first, so you can see where Jarvis is clicking."""
+    try:
+        r = wrapper.rectangle()
+        from core.input_watch import glide_to
+        glide_to((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+    except Exception as e:  # noqa: BLE001 - UserTookOver passes through; a missing rectangle doesn't matter
+        if type(e).__name__ == "UserTookOver":
+            raise
+
+
 def click_element(target: str, window: str = "", double: bool = False) -> ToolResult:
     def work():
         el = _resolve(target, window or None)
@@ -289,24 +300,30 @@ def click_element(target: str, window: str = "", double: bool = False) -> ToolRe
             return ToolResult(False, f"I couldn't find '{target}' in the window. Call read_window to see what's there.")
         w = el.wrapper
         how = "clicked"
+
+        def click(dbl: bool = False):
+            _glide_to(w)
+            (w.double_click_input if dbl else w.click_input)()
         try:
             if double:
-                w.double_click_input()
+                click(dbl=True)
             elif el.kind in ("Button", "MenuItem", "Hyperlink", "SplitButton", "MenuBarItem"):
                 try:
                     w.invoke()
                 except Exception:
-                    w.click_input()
+                    click()
             elif el.kind in ("ListItem", "TabItem", "TreeItem", "DataItem"):
                 try:
                     w.select()
                 except Exception:
-                    w.click_input()
+                    click()
             elif el.kind in ("CheckBox",):
                 w.toggle()
             else:
-                w.click_input()
+                click()
         except Exception as e:
+            if type(e).__name__ == "UserTookOver":
+                return ToolResult(False, "Stopped: the user took over the mouse.")
             return ToolResult(False, f"Clicking '{el.name or target}' failed: {str(e)[:120]}")
         time.sleep(0.4)
         return ToolResult(True, f"{how.capitalize()} {el.kind.lower()} '{el.name or target}'.")
@@ -323,12 +340,18 @@ def set_text(target: str, text: str, window: str = "", press_enter: bool = False
             try:
                 w.iface_value.SetValue(text)
             except Exception:
+                _glide_to(w)
                 w.click_input()
                 w.type_keys("^a{BACKSPACE}", set_foreground=True)
                 w.type_keys(text, with_spaces=True, with_newlines=True, pause=0.01)
             if press_enter:
+                from core.input_watch import stopped
+                if stopped():      # you took over while it typed: never press Enter for you
+                    return ToolResult(False, "Stopped before pressing Enter: the user took over.")
                 w.type_keys("{ENTER}", set_foreground=True)
         except Exception as e:
+            if type(e).__name__ == "UserTookOver":
+                return ToolResult(False, "Stopped: the user took over the mouse.")
             return ToolResult(False, f"Typing into '{el.name or target}' failed: {str(e)[:120]}")
         return ToolResult(True, f"Entered text into '{el.name or target}'.")
     return _worker.call(work)
@@ -384,6 +407,11 @@ def click_on_screen(description: str, double: bool = False) -> ToolResult:
     x = mon["left"] + (x0 + x1) / 2 / 1000 * mon["width"]
     y = mon["top"] + (y0 + y1) / 2 / 1000 * mon["height"]
     pyautogui.FAILSAFE = False
+    from core.input_watch import UserTookOver, glide_to
+    try:
+        glide_to(int(x), int(y))
+    except UserTookOver:
+        return ToolResult(False, "Stopped: the user took over the mouse.")
     (pyautogui.doubleClick if double else pyautogui.click)(int(x), int(y))
     time.sleep(0.4)
     return ToolResult(True, f"Clicked '{label or description}' on screen.", data={"x": int(x), "y": int(y)})

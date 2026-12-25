@@ -77,6 +77,8 @@ export interface JarvisState {
   uiMode: UiMode;
   codingMode: boolean;
   confirmPrompt: string;
+  /** the last-chance pause after a yes ("Sending it in 3 s"), while it runs */
+  countdown: { what: string; seconds: number; at: number } | null;
   agentStep: string;
   agent: AgentRun;
   monitor: MonitorState;
@@ -102,7 +104,7 @@ const INITIAL: JarvisState = {
   transcript: [], lastQuery: "", lastResponse: "",
   systemInfo: { cpu: 0, ram: 0, battery: -1 }, skillMatched: "",
   worldMonitor: { type: "idle", payload: {} }, dashboardOpen: false, monitorPanel: null, expandedNewsIndex: null, expandedSummary: "",
-  alerts: [], toasts: [], uiMode: "normal", codingMode: false, confirmPrompt: "", agentStep: "", agent: NO_AGENT,
+  alerts: [], toasts: [], uiMode: "normal", codingMode: false, confirmPrompt: "", countdown: null, agentStep: "", agent: NO_AGENT,
   monitor: EMPTY_MONITOR,
 };
 
@@ -190,6 +192,7 @@ export function useJarvis(): JarvisApi {
         return;
       }
       if (msg.event === "error") toast(d.message || "Something went wrong.");
+      if (msg.event === "takeover") toast("You took over: Jarvis stopped.", "info");
       if (msg.event === "proactive_alert") {
         const id = nextId++;
         const sev = (d.severity || "info") as ProactiveAlert["severity"];
@@ -223,6 +226,10 @@ export function useJarvis(): JarvisApi {
                      confirmPrompt: s.confirmPrompt && d.text !== s.confirmPrompt ? "" : s.confirmPrompt };
           case "confirm_request":
             return { ...s, confirmPrompt: d.prompt || "" };
+          case "countdown":
+            return { ...s, confirmPrompt: "", countdown: { what: d.what || "Going ahead", seconds: Number(d.seconds) || 3, at: Date.now() } };
+          case "countdown_end":
+            return { ...s, countdown: null };
           case "monitor_view":
             return { ...s, monitor: { ...EMPTY_MONITOR, view: { kind: d.kind === "image" ? "image" : "embed", url: d.url || "", title: d.title || "" } } };
           case "monitor_location":

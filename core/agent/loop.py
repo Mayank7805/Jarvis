@@ -79,6 +79,12 @@ result against the goal. No tool fits: combine tools, use_tools for more, web_lo
 skill (use_tools build, create_skill). Results starting "DRY RUN" were simulated: never claim they were done."""
 
 
+TV_RULES = """The TV on this WiFi: tv_control / tv_status / tv_pair. "On the TV" / "TV pe" means the TV, never the PC, a
+browser or the World Monitor; so do Netflix, Prime Video, Hotstar etc. unless the user names the PC or a browser.
+A title on an app: tv_control(action="watch", value=title, app=app). A YouTube video or song: action="youtube".
+Not paired yet: tv_pair, then ask the user for the code on the TV screen and call tv_pair(code=...)."""
+
+
 def rules_for(groups, task: bool) -> str:
     """The rules a request needs: the base always, the rest only when its tools are offered."""
     parts = [AGENT_RULES]
@@ -86,6 +92,8 @@ def rules_for(groups, task: bool) -> str:
         parts.append(TRADING_RULES)
     if groups is None or {"desktop", "browser"} & set(groups):
         parts.append(PC_RULES)
+    if groups is None or "tv" in groups:
+        parts.append(TV_RULES)
     if task:
         parts.append(AUTONOMY_RULES)
     return "\n".join(parts)
@@ -188,7 +196,12 @@ class AgentLoop:
         self.thinking_budget = thinking_budget
         self.audit = audit or AuditTrail()
         self.cancel_event = threading.Event()
+        # False when the user took the mouse over: stop where we are, keep what was done (no rollback)
+        self.rollback_on_cancel = True
         self.running = threading.Event()
+        # set once a tool has run in the current task: from then on the user talking over Jarvis
+        # must not cut the task off between steps (core/barge_in.py); a plain chat reply stays interruptible
+        self.acting = threading.Event()
         self._tools: dict = {}
         # undo entries of the last task that finished (done or limit): "undo that" takes them back
         self.last_journal: list = []
@@ -204,7 +217,13 @@ class AgentLoop:
 
     # ── public ────────────────────────────────
 
-    def cancel(self) -> None:
+    def cancel(self, rollback: bool = True) -> None:
+        """Stop at the next step. rollback=False (the user grabbed the mouse): keep what was done.
+        A later cancel that asks for a rollback (kill switch) still gets one."""
+        if not self.cancel_event.is_set():
+            self.rollback_on_cancel = rollback
+        elif rollback:
+            self.rollback_on_cancel = True
         self.cancel_event.set()
 
     def undo_last(self) -> tuple[list[str], list[str]]:
@@ -223,6 +242,7 @@ class AgentLoop:
     def run(self, text: str, lang: str = "en", history: list[dict] | None = None, system: str = "",
             max_sentences: int = 2, dry_run: bool = False) -> Iterator[str]:
         self.cancel_event.clear()
+        self.rollback_on_cancel = True
         from core.agent.toolsets import select_groups
         contents = self.gemini._contents(text, _trim_history(history))
         recent = " ".join(m["content"] for m in (history or [])[-4:] if m.get("role") == "user")
@@ -244,6 +264,7 @@ class AgentLoop:
 
     def resume(self, st: AgentState, approved: bool) -> Iterator[str]:
         self.cancel_event.clear()
+        self.rollback_on_cancel = True
         st.started = time.monotonic()  # the wait for "yes" doesn't count against the time limit
         if not st.pending:
             return (yield from self._guarded(st))
@@ -264,6 +285,7 @@ class AgentLoop:
             paused = yield from self._run_calls(st, rest)
         finally:
             self.running.clear()
+            self.acting.clear()
         if paused is not None:
             return paused
         st.turn += 1
@@ -276,6 +298,7 @@ class AgentLoop:
             result: AgentResult = yield from self._loop(st)
         finally:
             self.running.clear()
+            self.acting.clear()
         result.audit = st.audit
         return result
 
@@ -311,6 +334,12 @@ class AgentLoop:
         used_tools = st.steps > 0
         while True:
             if self.cancel_event.is_set():
+                if not self.rollback_on_cancel:      # the user took over: hand the PC back as it is
+                    self.audit.finish(st.audit, "cancelled", taken_over=True, steps_used=st.steps)
+                    self._remember_finished(st)      # "undo that" can still take the steps back
+                    self.event_cb("agent_done", {"status": "cancelled", "taken_over": True})
+                    yield "Okay, it's all yours. I've stopped."
+                    return AgentResult("cancelled", used_tools)
                 undone, failed = autonomy.rollback(st.journal)
                 self.audit.finish(st.audit, "cancelled", rolled_back=undone, rollback_failed=failed)
                 self.event_cb("agent_done", {"status": "cancelled", "rolled_back": undone})
@@ -486,6 +515,7 @@ class AgentLoop:
         tier = autonomy.tier_of(self.registry, fc.name, args, st.goal)
         self.event_cb("agent_step", {"index": st.steps, "tool": fc.name, "args": _safe_args(args), "status": "running",
                                      "tier": tier})
+        self.acting.set()
         st.steps += 1
         autonomy.capture(st.journal)
         try:

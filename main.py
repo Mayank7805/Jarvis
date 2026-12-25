@@ -112,6 +112,20 @@ def _wire_phone(cfg, assistant, bot) -> None:
     bot.wants_screenshot = wants_screenshot
 
 
+def _start_tv_watch(cfg, monitor, bus) -> None:
+    """Look for Google TVs whenever the PC joins a network; a new one is announced (spoken when idle)."""
+    if not (cfg.tv.enabled and cfg.tv.auto_discover):
+        return
+    from skills import tv
+
+    def announce(text: str) -> None:
+        if monitor is not None:
+            monitor.queue("tv", text, ttl=900, force=True)
+        else:
+            bus.broadcast("proactive_alert", {"type": "tv", "message": text, "severity": "info"})
+    tv.start_watcher(announce)
+
+
 def _keep_awake() -> None:
     """Stop Windows sleeping while Jarvis runs, so phone commands always reach it. The display can still
     turn off. (Closing a laptop lid follows its own power setting.)"""
@@ -199,9 +213,12 @@ def main() -> int:
 
     _start_telegram(cfg, assistant)
 
+    monitor = None
     if cfg.proactive.enabled and not text_mode:
-        ProactiveMonitor(cfg.proactive, assistant.tts, event_bus, cfg.user.name, cfg.user.city,
-                         speak_lock=assistant._turn_lock).start()
+        monitor = ProactiveMonitor(cfg.proactive, assistant.tts, event_bus, cfg.user.name, cfg.user.city,
+                                   speak_lock=assistant._turn_lock)
+        monitor.start()
+    _start_tv_watch(cfg, monitor, event_bus)
 
     try:
         if text_mode:

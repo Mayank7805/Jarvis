@@ -399,6 +399,20 @@ def build_registry() -> ToolRegistry:
              _s(**{"device?": OPT_STR}), home.home_status))
     add(Tool("home_devices", "List the home devices Jarvis can control, by room (optionally one room).",
              _s(**{"area?": OPT_STR}), home.home_devices))
+    from skills import tv
+    add(Tool("tv_control", "Control the TV on this WiFi (Google TV) directly. Anything the user wants ON THE TV goes "
+             "here, never to the PC, browser or World Monitor. action: on/off/toggle; volume (value 0-100), "
+             "volume_up/volume_down (value = how much, default 10); mute/unmute; channel (value = number), "
+             "channel_up/channel_down; input (value = HDMI number); app (value = youtube, netflix, prime video, hotstar, "
+             "spotify...); watch (value = film/show/song title, app = netflix, prime video, hotstar...: opens it and "
+             "plays the title); youtube (value = what to play or a YouTube link); ask (value = any request for the "
+             "TV's Google Assistant, e.g. 'turn on subtitles'); type (value = text for the TV's search box); "
+             "play/pause/play_pause/stop/next/previous/rewind/forward; home/back/up/down/left/right/ok.",
+             _s(action={"type": "string", "enum": list(tv.ACTIONS)},
+                **{"value?": {"type": ["number", "string"]}, "app?": OPT_STR}), tv.tv_control))
+    add(Tool("tv_status", "Is the TV on, which app is on its screen, its volume.", _s(), tv.tv_status))
+    add(Tool("tv_pair", "Pair with a TV on this WiFi. Call with no code to start (the TV then shows a 6-character "
+             "code); call again with the code the user reads out.", _s(**{"code?": OPT_STR}), tv.tv_pair))
     add(Tool("weather","Current weather for a city (default: home city).", _s(**{"city?": OPT_STR}), weather))
     add(Tool("news", "Latest headlines, optionally on a topic.", _s(**{"topic?": OPT_STR}), news))
     add(Tool("clipboard", "Read the clipboard or copy text to it.",

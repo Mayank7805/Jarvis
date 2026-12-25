@@ -378,12 +378,18 @@ def _home(c: str) -> Step | None:
     return parse_command(c)
 
 
+def _tv(c: str) -> Step | None:
+    """'turn off the tv', 'tv pe youtube kholo', 'play lofi on the tv' -> the living-room TV (skills/tv.py)."""
+    from skills.tv import parse_command
+    return parse_command(c)
+
+
 def _location(c: str) -> Step | None:
     """'where am I', 'show me my location' -> my_location (Windows location, shown on the HUD map)."""
     return {"tool": "my_location", "args": {}} if _LOCATION_Q.search(c) else None
 
 
-_CLAUSE_PARSERS = (_location, _home, _misc, _price, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
+_CLAUSE_PARSERS = (_location, _tv, _home, _misc, _price, _market, _volume, _brightness, _power, _timer, _email, _calendar, _dev, _message, _memory,
                    _music, _files, _keys, _search)
 
 
@@ -412,6 +418,10 @@ def parse_local(text: str, lang: str = "en") -> list[Step] | None:
     if not cleaned:
         return None
     whole = parse_clause(cleaned, lang)
+    # "open netflix and play tom and jerry", a pairing code: one TV request, not clauses to split on "and"
+    if whole and (whole["tool"] == "tv_pair" or whole["args"].get("action") in ("watch", "ask", "youtube")
+                  and whole["tool"] == "tv_control"):
+        return [whole]
     parts = _SPLIT.split(cleaned)  # [clause, sep, clause, sep, ...]
     clauses = [(parts[i], parts[i - 1] if i else "") for i in range(0, len(parts), 2) if parts[i].strip()]
     if len(clauses) <= 1:
@@ -419,7 +429,9 @@ def parse_local(text: str, lang: str = "en") -> list[Step] | None:
 
     steps: list[Step] = []
     for clause, sep in clauses:
-        step = parse_clause(clause, lang)
+        # "tv pe youtube kholo aur volume 20 karo": a clause after a TV step is about the TV too
+        step = _tv(_clean(clause).lower() + " tv") if steps and steps[-1]["tool"] == "tv_control" else None
+        step = step or parse_clause(clause, lang)
         if step is None:
             # "type hello and goodbye": an unparsable fragment continues the previous free-text step
             if steps and steps[-1]["tool"] in _CONTINUATION_TOOLS:

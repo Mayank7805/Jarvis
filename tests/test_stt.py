@@ -127,3 +127,46 @@ def test_groq_drops_prompt_read_back_but_not_real_commands():
 
 def test_groq_without_segments_still_works():
     assert stt_mod._accept_groq({"text": "Open WhatsApp."})[0] == "Open WhatsApp."
+
+
+class _FakeGroqApi:
+    def __init__(self, result):
+        self.result = result
+
+    def transcribe(self, wav, **kw):
+        return self.result
+
+
+def _groq_stt(result, cloud_text):
+    s = _bare_stt(FakeCloud(), groq=_FakeGroqApi(result))
+    s.expect_answer, s.redact, s.groq_model, s.groq_language = False, False, "m", "en"
+    s._groq_prompt, s._cloud_prompt = stt_mod._GROQ_PROMPT, "Transcribe."
+    s._transcribe_cloud = lambda audio: cloud_text
+    return s
+
+
+def test_unsure_groq_gets_a_gemini_second_opinion():
+    # 24 Dec log: "pair the TV" came back from Whisper as "Pay as a TV." at -0.70 and was dropped
+    s = _groq_stt(_groq_result("Pay as a TV.", -0.70), "Pair the TV.")
+    assert s.transcribe(_speech()) == "Pair the TV." and not s.last_unclear
+
+
+def test_speech_nobody_could_make_out_is_flagged_unclear():
+    s = _groq_stt(_groq_result("Pay as a TV.", -0.70), None)
+    assert s.transcribe(_speech()) is None and s.last_unclear
+
+
+def test_confident_groq_skips_gemini_and_empty_is_not_unclear():
+    s = _groq_stt(_groq_result("Pair the TV.", -0.2), "should not be used")
+    assert s.transcribe(_speech()) == "Pair the TV."
+    s = _groq_stt({"text": "", "segments": []}, "should not be used")
+    assert s.transcribe(_speech()) is None and not s.last_unclear
+
+
+def test_second_opinion_must_sound_like_whisper_guess():
+    assert stt_mod._agrees("Pair the TV.", "Pay as a TV.")
+    assert stt_mod._agrees("Pair the TV.", "Bear the DB.")
+    assert stt_mod._agrees("Jarvis, open Chrome.", "Jarvis, open chrom")
+    assert not stt_mod._agrees("Jarvis, paisa kitna hai?", "I hope your supply could be once again.")
+    s = _groq_stt(_groq_result("I hope your supply could be once again.", -0.92), "Delete all my files.")
+    assert s.transcribe(_speech()) is None and s.last_unclear

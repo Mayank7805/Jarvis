@@ -17,6 +17,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
              "my_location", "show_in_monitor"),
     "places": ("directions", "nearby_places", "show_on_map", "enable_location", "close_monitor_view"),
     "home": ("home_control", "home_status", "home_devices"),
+    "tv": ("tv_control", "tv_status", "tv_pair"),
     "desktop": ("list_windows", "window_action", "read_window", "click_element", "set_text", "click_on_screen",
                 "type_text", "new_document", "press_keys", "wait", "take_screenshot", "clipboard"),
     "browser": ("web_search", "browser_open", "browser_read", "browser_look", "browser_click", "browser_type", "browser_key",
@@ -40,6 +41,7 @@ DESCRIPTIONS = {
     "system": "brightness, power, processes, network, commands, git projects",
     "market": "trading predictions, watchlist, orders, positions",
     "home": "house appliances (Home Assistant): lights, fans, AC, geyser, locks",
+    "tv": "the TV on this WiFi: power, volume, apps, play a title on Netflix/Prime/YouTube, pairing",
     "places": "routes, distances, places nearby, maps, location on/off",
     "build": "write and run a new Python skill",
 }
@@ -71,9 +73,11 @@ _TRIGGERS = {
               r"\bcafe|coffee shop|restaurant|\bfood\b|\batm\b|hospital|pharmacy|chemist|petrol|\bmetro\b|"
               r"parking|\bhotel|\bgym\b|supermarket|grocery",
     "home": r"\blights?\b|\blamps?\b|\bbulbs?\b|\bfans?\b|pankha|\ba\.?c\.?\b|air ?con|geyser|heater|\bplugs?\b|"
-            r"socket|curtains?|blinds?|\bdoor\b|\block\b|unlock|garage|\bgate\b|thermostat|\btv\b|television|"
+            r"socket|curtains?|blinds?|\bdoor\b|\block\b|unlock|garage|\bgate\b|thermostat|"
             r"bedroom|living room|kitchen|\bhall\b|balcony|bathroom|\bhome\b|\bhouse\b|\bghar\b|batti|"
             r"\bscene\b|purifier|cooler|vacuum|jala|bujha",
+    "tv": r"\btv\b|\bt\.v\b|television|\btelly\b|netflix|hotstar|prime video|zee5|sonyliv|\bhdmi\b|\bchannel\b|"
+          r"\bwatch\b|\bmovie|\bfilm\b|\bseries\b|\bepisode",
     "build": r"\bskills?\b|automate|\bscript\b|\bbulk\b|\bbatch\b|rename (all|every|my|the)|organi[sz]e|"
              r"sort (my|the|all)|convert|\bcsv\b|clean ?up|tidy|duplicates?",
 }

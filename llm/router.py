@@ -29,7 +29,7 @@ from typing import Iterator
 from core.agent import autonomy
 from core.agent.autonomy import Budget
 from core.agent.executor import Executor, Outcome, classify_confirmation
-from core.agent.loop import AgentLoop, AgentResult
+from core.agent.loop import AgentLoop, AgentResult, autonomy_args as autonomy_args_safe
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
 from core.persona import current_address, line
 from core.session import PendingConfirmation, Session
@@ -99,7 +99,7 @@ def _is_simple_command(steps: list[dict], low: str) -> bool:
         return False   # let the agent show it in the World Monitor
     if steps and steps[0]["tool"] == "open_app" and " in " in str(steps[0]["args"].get("name", "")):
         return False   # "open youtube in chrome" is a site in a browser, not an app called that
-    if steps and all(s["tool"] in ("home_control", "home_status") for s in steps):
+    if steps and all(s["tool"] in ("home_control", "home_status", "tv_control", "tv_status", "tv_pair") for s in steps):
         return True    # appliance commands run instantly, even when the cloud models are rate-limited
     return (len(steps) == 1 and steps[0]["tool"] not in _NEEDS_THINKING and not _COMPOUND.search(low)
             and len(low.split()) <= _MAX_SIMPLE_WORDS)
@@ -157,11 +157,25 @@ class Router:
         self._turn_outcome: str | None = None
         self.skill_threshold = float(getattr(agent_cfg, "confidence_threshold", 0.6) if agent_cfg is not None else 0.6)
         self.last_route = ""
+        # Last-chance pause before sends, deletes, orders and shutdowns (see _last_chance)
+        self.hold_seconds = 0.0          # set from control.pause_before_send_s (Assistant._init_control)
+        self.holding = threading.Event()
+        self._hold_cancel = threading.Event()
+        self.speech_stopped = None      # () -> bool: the reply was stopped (talked over with "stop")
+        self.speech_busy = None         # () -> bool: the countdown line is still playing (or paused)
 
     def cancel(self) -> None:
-        """Stop a running agent task at the next step (HUD STOP button)."""
+        """Stop a running agent task at the next step (HUD STOP button), or a countdown."""
+        self._hold_cancel.set()
         if self.agent is not None:
             self.agent.cancel()
+
+    def takeover(self) -> None:
+        """The user grabbed the mouse or keyboard while Jarvis was driving: stop, keep what was done."""
+        self._hold_cancel.set()
+        if self.agent is not None and self.agent.running.is_set():
+            self.agent.cancel(rollback=False)
+        self._emit("takeover", {})
 
     @staticmethod
     def is_kill(text: str) -> bool:
@@ -170,7 +184,7 @@ class Router:
     def kill(self, session: Session | None = None) -> str:
         """Kill switch: halt the running task (it rolls itself back at its next step), drop a task that
         is waiting for a yes and roll that one back too. Safe to call from any thread, mid-turn."""
-        running = self.agent is not None and self.agent.running.is_set()
+        running = (self.agent is not None and self.agent.running.is_set()) or self.holding.is_set()
         self.cancel()
         undone, failed = [], []
         pending = session.pending if session is not None else None
@@ -278,6 +292,10 @@ class Router:
                         yield self.localize(said, lang)
                     if answer is None:          # wrong code, try again: the action stays pending
                         self.last_route = "confirm"
+                        return
+                if answer == "yes":
+                    go = yield from self._last_chance(pending, lang)
+                    if not go:
                         return
                 if pending.agent_state is not None and self.agent is not None and answer in ("yes", "no"):
                     self.last_route = "agent"
@@ -419,6 +437,56 @@ class Router:
                 return
         self.last_route = "chat"
         yield from self._chat(text, session, lang, use_gemini=False)
+
+    def _last_chance(self, pending, lang: str) -> Iterator[str]:
+        """After a yes to something that can't be taken back (a message, a delete, an order, a shutdown),
+        announce it and wait a few seconds: "stop" (said over Jarvis), Escape twice or the HUD's Cancel
+        still stops it. Returns True to go ahead. Not for phone commands: there is no way to see it."""
+        name, args = self._pending_action(pending)
+        st = getattr(pending, "agent_state", None)
+        what = autonomy.hold_phrase(self.registry, name, args, getattr(st, "goal", "") or "")
+        secs = float(self.hold_seconds or 0)
+        if not what or secs <= 0 or self.remote:
+            return True
+        self._hold_cancel.clear()
+        self.holding.set()
+        stopped = self.speech_stopped or (lambda: False)
+        busy = self.speech_busy or (lambda: False)
+        was_stopped = bool(stopped())
+        cancelled = False
+        self._emit("countdown", {"what": what, "seconds": secs})
+        try:
+            yield self.localize(f"{what} in {secs:g} seconds. Say stop to cancel.", lang)
+            start = quiet = time.monotonic()
+            while True:
+                if self._hold_cancel.is_set() or (not was_stopped and stopped()):
+                    cancelled = True
+                    break
+                now = time.monotonic()
+                if busy():
+                    quiet = now
+                # the full pause, and the announcement finished with a moment to answer it
+                if now - start >= secs and now - quiet >= 0.8:
+                    break
+                if now - start >= secs + 12:     # a stuck speaker never holds the action forever
+                    break
+                time.sleep(0.05)
+        finally:
+            self.holding.clear()
+            self._emit("countdown_end", {"cancelled": cancelled})
+        if not cancelled:
+            return True
+        log.info("Last-chance pause: %s cancelled", name)
+        if st is not None and self.agent is not None:
+            self.agent.audit.step(st.audit, tool=name, args=autonomy_args_safe(args), tier=3, reason=st.reason,
+                                  ok=False, result="cancelled in the last-chance pause", declined=True)
+            self.agent.audit.finish(st.audit, "cancelled")
+            self._emit("agent_done", {"status": "cancelled"})
+        self.last_route = "confirm"
+        self._turn_outcome = "cancelled"
+        yield self.localize("Cancelled. Nothing was sent." if name in ("whatsapp_send", "email_send",
+                            "email_send_draft") else "Cancelled. Nothing was done.", lang)
+        return False
 
     def _drive_agent(self, gen, session: Session, lang: str) -> Iterator[str]:
         """Speak an agent run's sentences, then record its outcome (pause for a yes, routes, lesson)."""
@@ -787,7 +855,7 @@ class Router:
             except Exception as e:
                 log.warning("Ollama failed too: %s", e)
 
-        yield {"hi": "माफ़ कीजिए, अभी मेरा दिमाग़ ऑफ़लाइन है। थोड़ी देर बाद फिर कोशिश करें।",
+        yield {"hi": "Maaf kijiye sir, abhi mera dimaag offline hai. Thodi der baad phir koshish kijiye.",
                "hinglish": "Sorry, abhi mera brain offline hai. Thodi der baad try karo."}.get(
             lang, "Sorry, I can't reach my language models right now. Check the internet or start Ollama.")
 

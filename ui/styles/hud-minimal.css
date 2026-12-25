@@ -412,3 +412,16 @@ body::before, body::after { display: none; }          /* no grid, no scanlines *
 @media (prefers-reduced-motion: reduce) {
   .hud__status, .hud__reply.is-partial::after, .hud__task .agent__state--active { animation: none; }
 }
+
+/* ── last-chance pause after a yes (send / delete / order / shut down) ── */
+.hud__countdown { margin-top: 16px; display: flex; align-items: center; gap: 12px; position: relative;
+  padding: 7px 8px 9px 16px; border: 1px solid rgba(255, 176, 61, 0.45); border-radius: 18px; overflow: hidden;
+  color: var(--fg); font: 500 12px var(--font-ui); letter-spacing: .4px; }
+.hud__countdown i { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; background: rgba(255, 176, 61, 0.8);
+  transform-origin: left; animation: hud-countdown linear forwards; }
+.hud__countdown button { padding: 4px 14px; border-radius: 14px; border: 1px solid rgba(255, 90, 115, 0.45);
+  background: transparent; color: var(--fg); font: 500 12px var(--font-ui); cursor: pointer; transition: background .2s; }
+.hud__countdown button:hover { background: rgba(255, 90, 115, 0.14); }
+.hud__countdown button:focus-visible { outline: 1px solid var(--blue); outline-offset: 2px; }
+@keyframes hud-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .hud__countdown i { animation: none; } }

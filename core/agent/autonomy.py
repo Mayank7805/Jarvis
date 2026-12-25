@@ -41,6 +41,7 @@ READ_ONLY = {
     "list_windows", "read_window", "browser_open", "browser_read", "browser_look", "browser_nav", "email_summary",
     "calendar_today", "read_notes", "git_status", "market_predict", "market_watchlist", "market_report",
     "market_positions", "wait", "my_location", "list_skills", "list_folder", "largest_files", "network_usage",
+    "tv_status",
 }
 DESTRUCTIVE = {"delete_file", "clear_notes", "market_order", "market_close"}
 _RISKY_CLICKS = {"click_element", "click_on_screen", "browser_click"}
@@ -112,6 +113,29 @@ def needs_yes(registry: ToolRegistry, name: str, args: dict, goal: str = "") -> 
     if tool is None or registry.validate(name, args):
         return False                               # invalid calls fail without asking
     return tool.safety_for(args) == Safety.CONFIRM or tier_of(registry, name, args, goal) >= 2
+
+
+# ── last-chance pause ────────────────────────────────────────────────────
+# After the "yes", these wait a few seconds before running, so a misheard yes (or a change of mind)
+# can still be stopped: "stop", Escape twice, or the HUD's Cancel. Only actions that can't be taken
+# back once done: messages leave, files go, money moves, the PC goes off.
+
+_SENDS = {"whatsapp_send": "Sending it", "email_send": "Sending the email", "email_send_draft": "Sending the email"}
+_HOLD_VERBS = {"delete_file": "Deleting it", "clear_notes": "Clearing your notes",
+               "market_order": "Placing the order", "market_close": "Closing the position"}
+
+
+def hold_phrase(registry: ToolRegistry, name: str, args: dict, goal: str = "") -> str:
+    """What to announce before a pause ("Sending it"), or "" when this action runs straight away."""
+    if name in _SENDS:
+        return _SENDS[name]
+    if name in _HOLD_VERBS:
+        return _HOLD_VERBS[name]
+    if name == "power" and args.get("action") in ("shutdown", "restart"):
+        return "Shutting down" if args.get("action") == "shutdown" else "Restarting"
+    if name in _RISKY_CLICKS and tier_of(registry, name, args, goal) >= 3:
+        return "Clicking it"
+    return ""
 
 
 def describe_call(name: str, args: dict) -> str:

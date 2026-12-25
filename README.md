@@ -66,6 +66,7 @@ flowchart LR
 | `skills/browser.py` | Jarvis's own browser (Playwright driving your installed Edge, separate profile in `data/browser_profile`): open, read the page as text with numbered elements, click, type |
 | `skills/shell.py` | `run_command`: read-only commands run directly, anything else needs a "yes", destructive system commands are blocked |
 | `skills/market.py` | Forex/crypto predictions from your prediction service ([contract](docs/PREDICTOR_API.md)), the watchlist and background signal alerts |
+| `skills/tv.py` | The Google TV on whatever WiFi the PC is on (Android TV Remote protocol): finds TVs by itself, pairs by voice, power, volume, apps, plays a title on Netflix / Prime / YouTube via the TV's own Google Assistant; plain commands run without the model |
 | `skills/telegram_bot.py` | Telegram: phone alerts, daily report, and commands from your chat only (confirmations answered with "yes") |
 | `predictor_stub/server.py` | Stand-in prediction service (indicator vote, live Binance/Yahoo data) until the real algorithm replaces it |
 | `server/app.py` | FastAPI: `/health`, `/command`, `/world-data`, `/news-summary`, `/ws` |
@@ -108,6 +109,13 @@ cd ui && npm install && cd ..
    `market.trading_enabled: true`, and every order asks for a "yes".
 8. **Your folders for file search:** set `skills.file_search_folders` in `config/jarvis.yaml`.
    OneDrive files that are cloud-only are skipped, so indexing never triggers downloads.
+9. **TV (optional, any Google TV / Android TV):** nothing to configure. When the PC joins a WiFi, Jarvis looks
+   for TVs on it and tells you about a new one. Say **"pair the TV"** and read out the 6-character code the TV
+   shows (or run `venv\Scripts\python -m skills.tv --pair`). Each TV is remembered, so it works on whichever
+   WiFi you're on. Then: "open Netflix and play Stranger Things", "TV pe YouTube kholo", "play lofi on the TV",
+   "TV volume 20", "mute the TV", "switch the TV to HDMI 2", "ask the TV to turn on subtitles".
+   With a TV on the WiFi, "open Netflix" goes to the TV unless you say PC or browser (`tv.streaming_on_tv`).
+   For "TV on" from standby, turn on the TV's "Network standby" / "Wake on LAN" setting.
 
 **Run:** double-click **`launch_jarvis.bat`**. It starts the supervised backend, waits for
 `/health`, builds the HUD and opens it. A Desktop shortcut "Jarvis AI" is created on first run.
@@ -177,6 +185,9 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   | Say | What happens |
   |---|---|
   | "Jarvis, stop" (or the HUD's STOP / Esc) | **Kill switch**: halts the running task, drops a task waiting for a yes, and undoes the reversible steps (volume, brightness, files it created). Works mid-task from the HUD, typed commands and Telegram |
+  | Move the mouse or press a key while Jarvis clicks or types | **Takeover**: Jarvis stops at once (mid-word if it was typing) and says the PC is yours. Nothing is undone; "undo that" still can. Only your real hand counts: Windows marks Jarvis's own input as synthetic |
+  | Esc twice, in any app | Same as "Jarvis, stop": stops speech, a task or a countdown, whichever window is in front |
+  | (after a "yes" to send, delete, order or shut down) | **Last-chance pause**: "Sending it in 3 seconds. Say stop to cancel." Say stop over it, press Esc twice or hit the HUD's Cancel. Not for phone commands |
   | "Undo that" | Rolls back the reversible steps of the last finished task |
   | "Why did you do that?" | Honest answer from the audit log (`data/logs/autonomy.jsonl`), which records the reason given at every step |
   | "Dry run: clean up my desktop" | Plans and simulates: only read-only steps run, the rest are shown as "simulated" with their tier |
@@ -192,8 +203,13 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   STT about 1.7–2.3 s with cloud transcription (0.35 s with `stt.engine: local`, which is less accurate), first spoken audio about 1.1 s after the first sentence is ready, and Gemini's
   first sentence 0.7–1.2 s when the service isn't overloaded. With local STT that's 2.4–2.9 s from
   the end of your speech to Jarvis's first word; cloud STT adds about 1.5 s.
-- **Conversation:** after the wake word you can keep talking without repeating it. About 12 s of
-  silence or "goodbye" ends it. History lasts across turns (15 min idle reset; "reset" clears it).
+- **Conversation:** after the wake word it is a two-way voice chat: keep talking without repeating it,
+  and Jarvis asks short questions back when that helps. 20 s of silence (40 s after it asked you
+  something) or "goodbye" ends it. History lasts across turns (15 min idle reset; "reset" clears it).
+- **Interrupt it:** talk over a reply and Jarvis pauses. If you keep talking it stops and takes what
+  you said as the next turn; "ruko" / "stop" just ends the reply; a cough or a door and it carries on.
+  A task that has started doing things is not cut off between steps (say "Jarvis, stop" for that).
+  Settings are under `conversation:` in `config/jarvis.yaml`.
 - **Never interrupts:** proactive alerts wait until you're not talking and Jarvis isn't speaking.
   Critical battery alerts still go through, but never over a reply.
 - **Degrades gracefully:** offline uses Ollama and Windows SAPI; a dead or over-quota Gemini model
@@ -220,6 +236,10 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
 | "Port 8765 is already in use" | Jarvis is already running; `launch_jarvis.bat` just opens the HUD. Otherwise end the old `python.exe main.py`. |
 | Backend exits with "Configuration problem" | Fix the key named in the message in `config/jarvis.yaml`. The supervisor deliberately doesn't restart on config errors. |
 | Wakes up by itself / misses you | Raise or lower `wake_word.threshold` (0.5 → 0.6 or 0.4). For claps, adjust `activation.clap_spike_threshold`. |
+| Interrupts itself while speaking | Raise `conversation.barge_in_ratio` (1.8 → 2.5), lower the volume, or use headphones. `conversation.barge_in: false` turns interrupting off. |
+| Doesn't stop when you talk over it | Lower `conversation.barge_in_ratio` (1.8 → 1.4) or `conversation.barge_in_hold_s` (0.3 → 0.2). |
+| A bumped touchpad stops tasks | Raise `control.takeover_move_px` (30 → 80), or `control.takeover: false`. Try it with `python -m core.input_watch`. |
+| The pause before sending is too long / short | `control.pause_before_send_s` (3; 0 turns it off). The pointer's speed: `control.cursor_speed` (smooth, fast, instant). |
 | Answers itself after speaking | Raise `audio.echo_guard_ms` (e.g. 800) or use headphones. |
 | Cuts you off mid-sentence | Raise `audio.silence_duration` (0.7 → 1.0). |
 | Hindi comes out as Roman script | Expected with `tiny.en`, and Jarvis replies in Hinglish. Multilingual models were tested: `base` was 3× slower and wrote Hindi in Urdu script. |

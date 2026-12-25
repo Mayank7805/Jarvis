@@ -64,6 +64,20 @@ class AudioCfg(_Section):
     echo_guard_ms: int = Field(500, ge=0, le=5000)
 
 
+class ConversationCfg(_Section):
+    """Two-way voice conversation after the wake word (see core/barge_in.py)."""
+    # Talk over Jarvis to interrupt it. Works best with the laptop volume moderate, or headphones.
+    barge_in: bool = True
+    # Your voice must be this many times louder than Jarvis's own echo in the mic to interrupt.
+    # Raise (e.g. 2.5) if Jarvis interrupts itself; lower (e.g. 1.4) if it doesn't hear you.
+    barge_in_ratio: float = Field(1.8, ge=1.1, le=10)
+    barge_in_hold_s: float = Field(0.3, ge=0.1, le=2)   # how long you must talk over it
+    # Silence that ends the conversation (back to waiting for "Hey Jarvis")...
+    end_after_silence_s: float = Field(20, ge=3, le=600)
+    # ...and after Jarvis asked you something or is waiting for a yes/no.
+    end_after_question_s: float = Field(40, ge=3, le=600)
+
+
 class STTCfg(_Section):
     model: str = "tiny.en"
     device: str = "cpu"
@@ -87,10 +101,9 @@ class STTCfg(_Section):
 
 
 class TTSCfg(_Section):
-    voice: str = "en-US-GuyNeural"
-    voice_hindi: str = "hi-IN-MadhurNeural"
-    voice_hinglish: str = "en-IN-PrabhatNeural"
-    rate: str = "+10%"
+    voice: str = "en-US-AvaMultilingualNeural"   # the one voice for English, Hinglish and Hindi
+    offline_voice: str = "Heera"          # Windows voice used when edge-tts is unreachable
+    rate: str = "+5%"
     volume: str = "+0%"
 
 
@@ -191,6 +204,24 @@ class TelegramCfg(_Section):
     daily_report_hour: int | None = Field(21, ge=0, le=23)   # null = no daily report
 
 
+class TVCfg(_Section):
+    # The Google TV on whatever WiFi the PC is on (skills/tv.py). Pair by saying "pair the TV".
+    enabled: bool = True
+    auto_discover: bool = True           # look for TVs whenever the PC joins a network; announce new ones
+    streaming_on_tv: bool = True         # "open Netflix" goes to the TV when one is on this WiFi (unless you say PC)
+    host: str | None = None              # force one TV's IP; normally found by itself (data/tv/tvs.json)
+    apps: dict[str, str] = {}            # extra TV apps: spoken name -> Android package id
+
+
+class ControlCfg(_Section):
+    """You stay in charge while Jarvis drives the PC (core/input_watch.py)."""
+    takeover: bool = True                 # move the mouse or press a key while Jarvis works: it stops
+    takeover_move_px: int = Field(30, ge=5, le=400)    # how far you must move the mouse
+    escape_twice: bool = True             # Esc Esc in any app stops Jarvis (speech, task, countdown)
+    pause_before_send_s: float = Field(3, ge=0, le=15)  # after "yes" to send/delete/order/shutdown; 0 = off
+    cursor_speed: Literal["smooth", "fast", "instant"] = "smooth"   # how Jarvis moves the pointer
+
+
 class ServerCfg(_Section):
     host: str = "127.0.0.1"
     port: int = Field(8765, ge=1024, le=65535)
@@ -202,15 +233,18 @@ class JarvisConfig(_Section):
     activation: ActivationCfg = ActivationCfg()
     wake_word: WakeWordCfg = WakeWordCfg()
     audio: AudioCfg = AudioCfg()
+    conversation: ConversationCfg = ConversationCfg()
     stt: STTCfg = STTCfg()
     tts: TTSCfg = TTSCfg()
     beep: dict = {"frequency": 880, "duration": 0.1, "volume": 0.5}
     llm: LLMCfg = LLMCfg()
     agent: AgentCfg = AgentCfg()
+    control: ControlCfg = ControlCfg()
     skills: SkillsCfg = SkillsCfg()
     proactive: ProactiveCfg = ProactiveCfg()
     market: MarketCfg = MarketCfg()
     telegram: TelegramCfg = TelegramCfg()
+    tv: TVCfg = TVCfg()
     server: ServerCfg = ServerCfg()
 
     @property

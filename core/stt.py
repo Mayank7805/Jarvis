@@ -18,6 +18,7 @@ The local model is always loaded so the fallback is instant.
 
 from __future__ import annotations
 
+import difflib
 import io
 import logging
 import re
@@ -122,6 +123,23 @@ def _accept_groq(result: dict, expect_answer: bool = False) -> tuple[str | None,
     return text, conf, ""
 
 
+_FILLER = {"jarvis", "the", "a", "an", "to", "is", "it", "of", "and", "please", "hey", "ok", "okay"}
+
+
+def _agrees(second: str, guess: str) -> bool:
+    """Gemini's reading of a clip Whisper was unsure about is used only if it sounds like Whisper's guess
+    ("Pair the TV." for "Pay as a TV."). On a noise-only test clip Gemini once invented "paisa kitna hai?";
+    acting on an unrelated invented command is worse than asking again."""
+    a, b = _norm(second), _norm(guess)
+    if not a or not b:
+        return False
+    words_a, words_b = set(a.split()) - _FILLER, set(b.split()) - _FILLER
+    if words_a & words_b:
+        return True
+    strip = lambda t: " ".join(w for w in t.split() if w != "jarvis")  # noqa: E731
+    return difflib.SequenceMatcher(None, strip(a), strip(b)).ratio() >= 0.6
+
+
 def _is_network_error(e: Exception) -> bool:
     """Connection refused / DNS / TLS handshake / timeouts, as opposed to an API answer like 429."""
     import requests
@@ -157,6 +175,9 @@ class STT:
     redact = False                         # the user is saying the security code: don't log the words
     expect_answer = False                  # Jarvis asked yes/no (or for the code): keep short answers
     last_confidence: float | None = None   # Groq's confidence for the latest transcript (None = n/a)
+    # True when the latest clip had speech that could not be made out (dropped as a guess), as opposed to
+    # silence or noise. The assistant then says it didn't catch that instead of silently listening again.
+    last_unclear = False
 
     def __init__(self, model_size: str = "tiny.en", device: str = "cpu", compute_type: str = "int8",
                  beam_size: int = 1, no_speech_threshold: float = 0.6, language: str | None = None,
@@ -219,12 +240,31 @@ class STT:
         resp = self._cloud.generate(contents, system=self._cloud_prompt, temperature=0.0)
         return _clean(resp.text)
 
+    def _second_opinion(self, audio: np.ndarray) -> str | None:
+        if self._cloud is None or time.time() < self._cloud_off_until:
+            return None
+        t0 = time.perf_counter()
+        try:
+            text = self._transcribe_cloud(audio)
+        except Exception as e:  # noqa: BLE001 - offline, quota, timeout
+            self._cloud_off_until = time.time() + 60
+            log.warning("Gemini second opinion failed (%s)", str(e)[:160])
+            return None
+        if text and _echoes_prompt(text, self._cloud_prompt):
+            text = None
+        if text:
+            self.last_engine = f"cloud:{self._cloud.last_model_used}"
+        log.info("Gemini second opinion %.2fs: %r", time.perf_counter() - t0, "[security code]" if self.redact else text)
+        return text
+
     def _transcribe_groq(self, audio: np.ndarray) -> str | None:
         prompt = _ANSWER_PROMPT if self.expect_answer else self._groq_prompt
         result = self._groq.transcribe(_to_wav_bytes(audio), prompt=prompt, model=self.groq_model,
                                        language=self.groq_language, verbose=True)
         text, conf, why = _accept_groq(result, expect_answer=self.expect_answer)
         self.last_confidence = conf
+        self._groq_dropped = why.startswith("low confidence")
+        self._groq_guess = result.get("text") or ""
         if why and why != "empty":
             log.info("STT dropped %r (%s, confidence %s)",
                      "[security code]" if self.redact else (result.get("text") or "")[:80], why,
@@ -279,6 +319,7 @@ class STT:
     def transcribe(self, audio: np.ndarray | None) -> str | None:
         if audio is None or len(audio) == 0:
             return None
+        self.last_unclear = False
         audio = audio.astype(np.float32, copy=False)
         if float(np.sqrt(np.mean(audio ** 2))) < _SILENCE_RMS:
             return None
@@ -286,12 +327,24 @@ class STT:
         if self._groq is not None and time.time() >= self._groq_off_until:
             t0 = time.perf_counter()
             try:
+                self._groq_dropped = False
                 text = self._transcribe_groq(audio)
                 self.last_engine = "groq"
                 log.info("Groq STT %.2fs, confidence %s: %r", time.perf_counter() - t0,
                          "n/a" if self.last_confidence is None else f"{self.last_confidence:.2f}",
                          "[security code]" if self.redact else text)
-                return text
+                if text or not self._groq_dropped:
+                    return text
+                # Speech Whisper could only guess at (a quiet or distant voice: "pair the TV" came out as
+                # "Pay as a TV" on 24 Dec). Gemini listens to the same clip before the command is given up.
+                text = self._second_opinion(audio)
+                if text and _agrees(text, self._groq_guess):
+                    return text
+                if text:
+                    log.info("Second opinion %r ignored: it does not match what Whisper heard",
+                             "[security code]" if self.redact else text)
+                self.last_unclear = True
+                return None
             except Exception as e:  # noqa: BLE001 - offline, quota, timeout
                 self._groq_off_until = time.time() + 60
                 if _is_network_error(e):

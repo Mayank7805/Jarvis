@@ -45,3 +45,38 @@ def test_has_word_is_whole_word():
     assert has_word("take a note", "note")
     assert not has_word("open notepad", "note")
     assert not has_word("open the program", "ram")
+
+
+def test_romanize_hindi_for_the_single_voice():
+    from core.text import romanize_hindi
+    assert romanize_hindi("नमस्ते सर, आज मौसम अच्छा है।") == "namaste sir, aaj mausam achchha hai."
+    assert romanize_hindi("क्या हाल है? धन्यवाद") == "kya haal hai? dhanyavaad"
+    assert romanize_hindi("माफ़ कीजिए") == "maaf keejie"
+    assert romanize_hindi("Chrome खोल दिया") == "Chrome khol diya"
+    assert romanize_hindi("Already Hinglish, sir") == "Already Hinglish, sir"
+
+
+def test_tts_uses_one_voice_for_every_language():
+    from core.tts import TTS
+    tts = TTS(voice="en-IN-PrabhatNeural")
+    used = []
+    tts._synthesize_parts = lambda loop, text, early_split, emit: used.append((tts.voice, text)) or 0
+    tts._sapi_speak = lambda text: None
+    tts.speak_stream(["Done, I've opened Chrome.", "Ji sir, ho gaya.", "ठीक है"])
+    assert {v for v, _ in used} == {"en-IN-PrabhatNeural"}
+    assert used[-1][1] == "theek hai"          # Devanagari is spoken in Roman script
+
+
+def test_tts_skips_unspeakable_text_and_keeps_online_voice():
+    from core.tts import TTS
+    tts = TTS()
+    seen, sapi = [], []
+
+    def synth(loop, text, early_split, emit):
+        seen.append(text)
+        return 1 if text != "Weird" else 0
+    tts._synthesize_parts = synth
+    tts._sapi_speak = sapi.append
+    tts._play_chain = lambda path, q: None
+    tts.speak_stream(["...", "—", "Ji sir.", "Weird"])
+    assert seen == ["Ji sir.", "Weird"] and sapi == ["Weird"]
