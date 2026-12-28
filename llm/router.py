@@ -33,7 +33,8 @@ from core.agent.loop import AgentLoop, AgentResult, autonomy_args as autonomy_ar
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
 from core.persona import current_address, line
 from core.session import PendingConfirmation, Session
-from core.text import detect_language, language_instruction, limit_sentences, parse_ordinal, split_sentences
+from core.text import (detect_language, language_instruction, language_reminder, limit_sentences, parse_ordinal,
+                       split_sentences)
 from llm.gemini_client import GeminiUnavailable
 
 log = logging.getLogger(__name__)
@@ -825,7 +826,8 @@ class Router:
         if use_gemini and self._gemini_ok():
             try:
                 n = 0
-                for s in self.gemini.stream_chat(text, history=history, memory_context=memory_context, extra_system=extra):
+                for s in self.gemini.stream_chat(text + language_reminder(lang), history=history,
+                                                 memory_context=memory_context, extra_system=extra):
                     n += 1
                     if n > max_sentences:
                         break
@@ -855,8 +857,8 @@ class Router:
             except Exception as e:
                 log.warning("Ollama failed too: %s", e)
 
-        yield {"hi": "Maaf kijiye sir, abhi mera dimaag offline hai. Thodi der baad phir koshish kijiye.",
-               "hinglish": "Sorry, abhi mera brain offline hai. Thodi der baad try karo."}.get(
+        yield {"hi": "माफ़ कीजिए सर, अभी मेरा दिमाग़ offline है। थोड़ी देर बाद फिर कोशिश कीजिए।",
+               "hinglish": "Sorry, अभी मेरा brain offline है। थोड़ी देर बाद try करो।"}.get(
             lang, "Sorry, I can't reach my language models right now. Check the internet or start Ollama.")
 
 

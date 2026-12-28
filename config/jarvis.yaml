@@ -79,10 +79,11 @@ beep:
 
 # ── Text-to-Speech (edge-tts, falls back to Windows SAPI offline) ──
 tts:
-  # ONE voice for everything (English, Hinglish, Hindi; cloud or local brain). Ava (female,
-  # conversational) was picked by ear for Roman-script Hinglish. Hindi in Devanagari is turned
-  # into Roman script before speaking.
+  # English replies: Ava (female, conversational). Hindi and Hinglish replies are written with the
+  # Hindi words in Devanagari and read by Swara, a native Hindi voice (female), so they sound clear;
+  # the HUD and Telegram still show them in Roman Hinglish. hindi_voice: "" = Ava reads them in Roman.
   voice: "en-US-AvaMultilingualNeural"
+  hindi_voice: "hi-IN-SwaraNeural"
   offline_voice: "Heera"         # Windows "Microsoft Heera - English (India)", used when offline
   rate: "+5%"
   volume: "+0%"

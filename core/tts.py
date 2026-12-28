@@ -25,7 +25,7 @@ import time
 from typing import Callable, Iterable
 
 from core.audio_state import audio_state
-from core.text import clean_for_speech, romanize_hindi
+from core.text import clean_for_speech, has_devanagari, romanize_hindi
 
 log = logging.getLogger(__name__)
 
@@ -43,8 +43,9 @@ def _duck(on: bool) -> None:
 
 class TTS:
     def __init__(self, voice: str = "en-US-AvaMultilingualNeural", rate: str = "+0%", volume: str = "+0%",
-                 offline_voice: str = "Heera") -> None:
+                 offline_voice: str = "Heera", hindi_voice: str = "hi-IN-SwaraNeural") -> None:
         self.voice = voice
+        self.hindi_voice = hindi_voice      # reads sentences with Hindi (Devanagari) in them
         self.offline_voice = offline_voice   # part of the Windows voice's name; "" = Windows default
         self.rate = rate
         self.volume = volume
@@ -85,6 +86,15 @@ class TTS:
     def resume(self) -> None:
         self._paused.clear()
 
+    def voice_for(self, text: str) -> tuple[str, str]:
+        """(what to send, which voice): Hindi goes to the Hindi voice as written; with no Hindi voice
+        it is turned into Roman script for the English one."""
+        if has_devanagari(text):
+            if self.hindi_voice:
+                return text, self.hindi_voice
+            return romanize_hindi(text), self.voice
+        return text, self.voice
+
     def speak(self, text: str, lang: str | None = None) -> None:
         self.speak_stream([text], lang=lang)
 
@@ -108,7 +118,7 @@ class TTS:
                     if not _SPEAKABLE.search(text):   # "..." or a lone dash: edge-tts returns no audio for it
                         continue
                     spoken.append(text)
-                    say = romanize_hindi(text)
+                    say, voice = self.voice_for(text)
                     # The first sentence starts playing after ~1 s of audio has streamed in,
                     # instead of after the whole sentence is synthesized (saves 0.3-0.8 s).
                     emitted = []
@@ -117,9 +127,9 @@ class TTS:
                         # 2nd+ pieces of one sentence are "part"s, chained gaplessly by the player
                         q.put(("part" if emitted else "text", t, path))
                         emitted.append(path)
-                    parts = self._synthesize_parts(loop, say, early_split=first_sentence, emit=emit)
+                    parts = self._synthesize_parts(loop, say, early_split=first_sentence, emit=emit, voice=voice)
                     if parts == 0:
-                        q.put(("text", say, None))  # offline -> SAPI
+                        q.put(("text", romanize_hindi(say), None))  # offline -> SAPI (English voice: Roman)
                     first_sentence = False
                 close = getattr(sentences, "close", None)
                 if self._stop.is_set() and close:
@@ -166,8 +176,8 @@ class TTS:
             import edge_tts
             fd, path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_reply_")
             os.close(fd)
-            comm = edge_tts.Communicate(romanize_hindi(text), voice=self.voice, rate=self.rate,
-                                        volume=self.volume)
+            say, voice = self.voice_for(text)
+            comm = edge_tts.Communicate(say, voice=voice, rate=self.rate, volume=self.volume)
             asyncio.run(comm.save(path))
             return path
         except Exception as e:  # noqa: BLE001
@@ -195,13 +205,13 @@ class TTS:
     BYTES_PER_SECOND = 6000   # edge-tts default: 24 kHz, 48 kbit/s mono mp3
     EARLY_SPLIT_BYTES = 6000  # start playing after ~1 s of audio has arrived
 
-    def _synthesize_parts(self, loop, text: str, early_split: bool, emit) -> int:
+    def _synthesize_parts(self, loop, text: str, early_split: bool, emit, voice: str | None = None) -> int:
         """Stream edge-tts audio. Emits mp3 file paths as they are ready (2 parts when
         early_split, split on an MP3 frame boundary). Returns the number of parts emitted."""
         if time.monotonic() < self._edge_ok_until:
             return 0
         import edge_tts
-        voice = self.voice
+        voice = voice or self.voice
         emitted = 0
         buf = bytearray()
 

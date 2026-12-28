@@ -94,6 +94,7 @@ def _wire_phone(cfg, assistant, bot) -> None:
         if not cfg.telegram.voice_replies or assistant.tts is None or not text:
             return None
         from core.text import detect_language
+        text = assistant.spoken_form(text)       # Swara reads the Devanagari, not the Roman shown in chat
         return assistant.tts.to_file(text, detect_language(text))
 
     def is_secret() -> bool:

@@ -23,7 +23,7 @@ from core.config import JarvisConfig
 from core.persona import current_address, line
 from core.services import services
 from core.session import Session
-from core.text import detect_language
+from core.text import detect_language, hinglish_for_display
 from core.timing import TurnTimer
 
 log = logging.getLogger(__name__)
@@ -168,7 +168,7 @@ class Assistant:
         from core import audio_capture
         audio_capture.level_listener = lambda v: self.bus.broadcast("audio_level", {"v": round(v, 3)})
         self.tts = TTS(voice=c.tts.voice, rate=c.tts.rate, volume=c.tts.volume,
-                       offline_voice=c.tts.offline_voice)
+                       offline_voice=c.tts.offline_voice, hindi_voice=c.tts.hindi_voice)
         services.tts = self.tts
         try:
             self.stt = STT(model_size=c.stt.model, device=c.stt.device, compute_type=c.stt.compute_type,
@@ -233,7 +233,7 @@ class Assistant:
             if first and timer:
                 timer.mark("first_sentence")
                 first = False
-            self.bus.broadcast("partial_response", {"text": sentence})
+            self.bus.broadcast("partial_response", {"text": hinglish_for_display(sentence)})
             yield sentence
 
     def _shown(self, text: str) -> str:
@@ -259,8 +259,8 @@ class Assistant:
         busy = (agent is not None and agent.running.is_set()) or self.session.pending is not None
         reply = self.router.kill(self.session)
         if busy:   # the HUD's Esc / STOP while idle just silences speech: no transcript noise
-            self.state.add_message("assistant", reply)
-            self.bus.broadcast("responding", {"text": reply, "route": "kill"})
+            self.state.add_message("assistant", hinglish_for_display(reply))
+            self.bus.broadcast("responding", {"text": hinglish_for_display(reply), "route": "kill"})
         return reply
 
     def process_text(self, text: str, speak: bool = False, remote: bool = False) -> str:
@@ -287,10 +287,16 @@ class Assistant:
         else:
             reply = " ".join(gen)
         self._finish_turn(reply, timer, route=self.router.last_route)
-        return reply
+        self._last_spoken = reply
+        return hinglish_for_display(reply)     # the phone / API get Roman Hinglish, like the HUD
+
+    def spoken_form(self, shown: str) -> str:
+        """The reply as it was said (Hindi in Devanagari, for the Hindi voice) for text from process_text()."""
+        raw = getattr(self, "_last_spoken", "") or ""
+        return raw if raw and hinglish_for_display(raw) == shown else shown
 
     def _finish_turn(self, reply: str, timer: TurnTimer, route: str) -> None:
-        reply = _ACK_TEXT.sub("", reply or "")     # the acknowledgement was only spoken
+        reply = hinglish_for_display(_ACK_TEXT.sub("", reply or ""))   # the acknowledgement was only spoken
         self.state.update(last_response=reply, status="idle")
         self.state.add_message("assistant", reply)
         self.bus.broadcast("responding", {"text": reply, "route": route})
@@ -392,7 +398,7 @@ class Assistant:
                     self.bus.broadcast("transcribed", {"text": text})
                     with self._turn_lock:
                         farewell = {"hi": "ठीक है, ज़रूरत हो तो बुला लेना।",
-                                    "hinglish": "Theek hai, zaroorat ho toh bula lena."}
+                                    "hinglish": "ठीक है, ज़रूरत हो तो बुला लेना।"}
                         self.tts.speak(farewell.get(detect_language(text), "Going quiet. Call me when you need me."))
                     break
                 if STOP_RE.match(low) or (self.router is not None and self.router.is_kill(low)):

@@ -51,20 +51,47 @@ def test_romanize_hindi_for_the_single_voice():
     from core.text import romanize_hindi
     assert romanize_hindi("नमस्ते सर, आज मौसम अच्छा है।") == "namaste sir, aaj mausam achchha hai."
     assert romanize_hindi("क्या हाल है? धन्यवाद") == "kya haal hai? dhanyavaad"
-    assert romanize_hindi("माफ़ कीजिए") == "maaf keejie"
+    assert romanize_hindi("माफ़ कीजिए") == "maaf keejiye"
     assert romanize_hindi("Chrome खोल दिया") == "Chrome khol diya"
     assert romanize_hindi("Already Hinglish, sir") == "Already Hinglish, sir"
 
 
-def test_tts_uses_one_voice_for_every_language():
+def test_hindi_goes_to_the_hindi_voice_and_english_to_ava():
     from core.tts import TTS
-    tts = TTS(voice="en-IN-PrabhatNeural")
+    tts = TTS(voice="en-US-AvaMultilingualNeural", hindi_voice="hi-IN-SwaraNeural")
     used = []
-    tts._synthesize_parts = lambda loop, text, early_split, emit: used.append((tts.voice, text)) or 0
+    tts._synthesize_parts = lambda loop, text, early_split, emit, voice=None: used.append((voice, text)) or 0
     tts._sapi_speak = lambda text: None
-    tts.speak_stream(["Done, I've opened Chrome.", "Ji sir, ho gaya.", "ठीक है"])
-    assert {v for v, _ in used} == {"en-IN-PrabhatNeural"}
-    assert used[-1][1] == "theek hai"          # Devanagari is spoken in Roman script
+    tts.speak_stream(["Done, I've opened Chrome.", "जी सर, TV on कर दिया।"])
+    assert used == [("en-US-AvaMultilingualNeural", "Done, I've opened Chrome."),
+                    ("hi-IN-SwaraNeural", "जी सर, TV on कर दिया।")]     # Swara reads the Devanagari as written
+
+
+def test_without_a_hindi_voice_hindi_is_read_in_roman():
+    from core.tts import TTS
+    tts = TTS(voice="en-IN-PrabhatNeural", hindi_voice="")
+    used, sapi = [], []
+    tts._synthesize_parts = lambda loop, text, early_split, emit, voice=None: used.append((voice, text)) or 0
+    tts._sapi_speak = sapi.append
+    tts.speak_stream(["ठीक है"])
+    assert used == [("en-IN-PrabhatNeural", "theek hai")] and sapi == ["theek hai"]
+
+
+def test_offline_voice_gets_hindi_in_roman():
+    from core.tts import TTS
+    tts = TTS()
+    sapi = []
+    tts._synthesize_parts = lambda loop, text, early_split, emit, voice=None: 0    # edge-tts unreachable
+    tts._sapi_speak = sapi.append
+    tts.speak_stream(["ठीक है, हो गया।"])
+    assert sapi == ["theek hai, ho gaya."]
+
+
+def test_replies_are_shown_in_roman_hinglish():
+    from core.text import hinglish_for_display
+    assert hinglish_for_display("जी सर, TV on कर दिया। और कुछ चाहिए?") == "Ji sir, TV on kar diya. Aur kuchh chaahiye?"
+    assert hinglish_for_display("Done, sir.") == "Done, sir."
+    assert hinglish_for_display("") == ""
 
 
 def test_tts_skips_unspeakable_text_and_keeps_online_voice():
@@ -72,7 +99,7 @@ def test_tts_skips_unspeakable_text_and_keeps_online_voice():
     tts = TTS()
     seen, sapi = [], []
 
-    def synth(loop, text, early_split, emit):
+    def synth(loop, text, early_split, emit, voice=None):
         seen.append(text)
         return 1 if text != "Weird" else 0
     tts._synthesize_parts = synth
@@ -80,3 +107,35 @@ def test_tts_skips_unspeakable_text_and_keeps_online_voice():
     tts._play_chain = lambda path, q: None
     tts.speak_stream(["...", "—", "Ji sir.", "Weird"])
     assert seen == ["Ji sir.", "Weird"] and sapi == ["Weird"]
+
+
+def test_roman_spelling_drops_the_unspoken_a():
+    from core.text import romanize_hindi
+    words = {"सकती": "sakti", "आपने": "aapne", "करती": "karti", "मुझसे": "mujhse", "कमरा": "kamra",
+             "बचपन": "bachpan", "समझ": "samajh", "समय": "samay", "घर": "ghar", "नमस्ते": "namaste",
+             "मौसम": "mausam", "चाहिए": "chaahiye", "न": "na"}
+    assert {w: romanize_hindi(w) for w in words} == words
+
+
+def test_display_fixes_unspaced_sentences():
+    from core.text import hinglish_for_display
+    assert hinglish_for_display("नहीं देख सकती, सर।आपने बताया नहीं।") == "Nahi dekh sakti, sir. Aapne bataaya nahi."
+    assert hinglish_for_display('उसने कहा, "जी नहीं।"') == 'Usne kaha, "ji nahi."'
+    assert hinglish_for_display("Done, sir.Chrome is open.") == "Done, sir. Chrome is open."
+
+
+def test_unspaced_danda_still_ends_a_sentence():
+    assert split_sentences("जी सर।आपका काम हो गया।") == ["जी सर।", "आपका काम हो गया।"]
+    sp = SentenceSplitter()
+    assert sp.feed("जी सर।आप") == ["जी सर।"]
+
+
+def test_everyday_commands_count_as_hinglish():
+    assert detect_language("chrome khol do aur youtube chalao") == "hinglish"
+    assert detect_language("Can you do it now") == "en"
+
+
+def test_hindi_replies_are_asked_for_in_devanagari_with_feminine_forms():
+    from core.text import language_reminder
+    assert "Devanagari" in language_instruction("hinglish") and "सकती" in language_instruction("hinglish")
+    assert "Devanagari" in language_reminder("hi") and language_reminder("en") == ""

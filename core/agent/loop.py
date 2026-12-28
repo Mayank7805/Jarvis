@@ -244,7 +244,8 @@ class AgentLoop:
         self.cancel_event.clear()
         self.rollback_on_cancel = True
         from core.agent.toolsets import select_groups
-        contents = self.gemini._contents(text, _trim_history(history))
+        from core.text import language_reminder
+        contents = self.gemini._contents(text + language_reminder(lang), _trim_history(history))
         recent = " ".join(m["content"] for m in (history or [])[-4:] if m.get("role") == "user")
         groups = select_groups(text, recent)
         # a task (vs a question or chat) gets the multi-step rules and the plan tool

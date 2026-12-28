@@ -101,7 +101,8 @@ class STTCfg(_Section):
 
 
 class TTSCfg(_Section):
-    voice: str = "en-US-AvaMultilingualNeural"   # the one voice for English, Hinglish and Hindi
+    voice: str = "en-US-AvaMultilingualNeural"   # English replies
+    hindi_voice: str = "hi-IN-SwaraNeural"        # Hindi and Hinglish replies ("" = Ava reads them in Roman)
     offline_voice: str = "Heera"          # Windows voice used when edge-tts is unreachable
     rate: str = "+5%"
     volume: str = "+0%"

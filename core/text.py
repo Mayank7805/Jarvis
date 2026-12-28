@@ -24,6 +24,9 @@ _HINGLISH_WORDS = {
     "chalao", "band", "bhejo", "likho", "abhi", "aaj", "kal", "wala", "wali", "ko", "ka",
     "ki", "ke", "se", "mein", "main", "hum", "humko", "sab", "kuch", "bahut", "zara", "jara",
     "chahiye", "sunao", "bajao", "lagao", "samjhao", "padho", "toh", "bhi", "raha", "rahi",
+    "aur", "khol", "kholna", "chala", "chalo", "dena", "dedo", "karke", "kaam", "sakte", "sakti", "sakta",
+    "hoon", "hu", "tha", "thi", "gaya", "gayi", "diya", "bolo", "suno", "jao", "kitna", "kitne", "kaun",
+    "kyunki", "lekin", "abhi", "wahan", "yahan", "achha", "sahi", "dekho", "dikha", "rakho", "hata", "hatao",
 }
 
 
@@ -40,14 +43,29 @@ def detect_language(text: str) -> str:
 
 
 def language_instruction(lang: str) -> str:
+    # Hindi words are written in Devanagari because a native Hindi voice reads the reply aloud (an English
+    # voice mangles Roman Hinglish); the user is shown it in Roman script (hinglish_for_display).
     if lang == "hi":
-        # Jarvis has one Hinglish voice and it reads Roman script, so Hindi is written in Roman too.
-        return ("The user spoke Hindi. Reply in natural Hindi written in Roman script (Hinglish), "
-                "never in Devanagari.")
+        return ("The user spoke Hindi. Reply in natural, simple spoken Hindi written in Devanagari "
+                "(names, apps and tech words such as TV, WiFi, Chrome stay in English letters). " + _FEMININE)
     if lang == "hinglish":
-        return ("The user spoke Hinglish (Hindi in Roman script mixed with English). "
-                "Reply in natural Hinglish written in Roman script.")
+        return ("The user spoke Hinglish. Reply in natural, everyday Hinglish, the way people in India talk: "
+                "write the Hindi words in Devanagari and keep English words in English letters "
+                "(\"जी सर, TV on कर दिया\"). Never Roman-script Hindi. " + _FEMININE)
     return "Reply in English."
+
+
+# Jarvis's Hindi voice is a woman's, so its Hindi must use the feminine forms
+_FEMININE = "You speak as a woman in Hindi: \"मैं कर सकती हूँ\", \"मैंने देखा\", never \"सकता हूँ\"."
+
+
+def language_reminder(lang: str) -> str:
+    """A short note added to the user's own message (models follow it far better there than in a long
+    system prompt). Empty for English."""
+    if lang not in ("hi", "hinglish"):
+        return ""
+    return ("\n\n[Reply in " + ("Hindi" if lang == "hi" else "Hinglish") + ": every Hindi word in Devanagari, "
+            "English words in English letters, feminine forms (सकती, करती). Example: \"जी सर, YouTube चला दिया।\"]")
 
 
 _MD_PATTERNS = [
@@ -85,41 +103,42 @@ def _roman_word(word: str) -> str:
     if word in _HI_WORDS:
         return _HI_WORDS[word]
     w = unicodedata.normalize("NFD", word)    # क़ -> क + nukta
-    out: list[str] = []
-    pending = False          # a consonant still waiting for its vowel (the inherent "a")
+    # One unit per letter: [consonant sound, vowel, has_inherent_a, tail (ं ः digits)]
+    units: list[list] = []
     i = 0
     while i < len(w):
         c = w[i]
         if c in _CONSONANTS:
-            if pending:
-                out.append("a")
             sound = _CONSONANTS[c]
             if i + 1 < len(w) and w[i + 1] == _NUKTA_SIGN:
                 sound = _NUKTA.get(c, sound)
                 i += 1
-            out.append(sound)
-            pending = True
-        elif c in _MATRAS:
-            out.append(_MATRAS[c])
-            pending = False
-        elif c == _VIRAMA:
-            pending = False
-        else:
-            if pending:
-                out.append("a")
-                pending = False
-            if c in _VOWELS:
-                out.append(_VOWELS[c])
-            elif c in "ंँ":
-                out.append("n")
-            elif c == "ः":
-                out.append("h")
-            elif c in _DIGITS:
-                out.append(_DIGITS[c])
+            units.append([sound, "a", True, ""])
+        elif c in _MATRAS and units and units[-1][0]:
+            units[-1][1], units[-1][2] = _MATRAS[c], False
+        elif c == _VIRAMA and units:
+            units[-1][1], units[-1][2] = "", False
+        elif c in _VOWELS:
+            units.append(["", _VOWELS[c], False, ""])
+        elif c in "ंँ" and units:
+            units[-1][3] += "n"
+        elif c == "ः" and units:
+            units[-1][3] += "h"
+        elif c in _DIGITS:
+            units.append(["", "", False, _DIGITS[c]])
         i += 1
-    if pending and len(out) == 1:     # the final "a" is silent in Hindi, except in one-letter words ("न")
-        out.append("a")
-    s = "".join(out)
+    if not units:
+        return ""
+    # Hindi doesn't say every written "a" (schwa deletion): never at the end of a word ("घर" -> "ghar"),
+    # nor between a vowel and a consonant that has its own vowel ("करती" -> "karti", "आपने" -> "aapne").
+    if units[-1][2] and len(units) > 1:
+        units[-1][1] = ""
+    for k in range(len(units) - 2, 0, -1):
+        u, nxt, prev = units[k], units[k + 1], units[k - 1]
+        if u[2] and u[1] and not u[3] and nxt[0] and nxt[1] and prev[1]:
+            u[1] = ""
+    s = "".join(c + v + t for c, v, _, t in units)
+    s = re.sub(r"ie$", "iye", s)                       # "बताइए" -> "bataiye", "कीजिए" -> "keejiye"
     for long_v, short_v in (("aa", "a"), ("ee", "i"), ("oo", "u")):
         if s.endswith(long_v) and len(s) > 2:      # "kyaa" -> "kya", "nahee" -> "nahi"
             s = s[: -len(long_v)] + short_v
@@ -134,6 +153,21 @@ def romanize_hindi(text: str) -> str:
     return _DEVANAGARI_RUN.sub(lambda m: _roman_word(m.group()), text)
 
 
+def hinglish_for_display(text: str) -> str:
+    """A reply as the user reads it: Devanagari turned into Roman Hinglish, sentences capitalised."""
+    if not text:
+        return text
+    text = re.sub(r"(?<=[a-z][.!?])(?=[A-Z])", " ", text)           # "sir.Chrome" -> "sir. Chrome"
+    if not _DEVANAGARI.search(text):
+        return text
+    out = romanize_hindi(re.sub(r"।(?=[^\s\"'”’)\]])", "। ", text))     # "सर।आपने" -> "Sir. Aapne"
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+
+
+def has_devanagari(text: str) -> bool:
+    return bool(text) and bool(_DEVANAGARI.search(text))
+
+
 def clean_for_speech(text: str) -> str:
     if not text:
         return ""
@@ -142,7 +176,7 @@ def clean_for_speech(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-_SENT_END = re.compile(r"(?<=[.!?।])\s+")  # । = Devanagari danda
+_SENT_END = re.compile(r"(?<=[.!?])\s+|(?<=।)\s*")  # । = Devanagari danda: a sentence end even unspaced
 
 
 def split_sentences(text: str) -> list[str]:
