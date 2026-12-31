@@ -267,7 +267,7 @@ class Router:
         session.lang = lang
         reply_parts: list[str] = []
         self._turn_tools, self._turn_outcome = [], None
-        secret = self.expects_code(session)
+        secret = getattr(current_turn(), "secret", False) or self.is_code(text, session)
         if not secret:
             self.voice_check = None
         try:
@@ -320,15 +320,16 @@ class Router:
 
         # 1. pending confirmation
         turn = current_turn()
+        late_code = getattr(turn, "secret", False) and self._has_code(low)    # a code nobody is waiting for: no model sees it
         pending = session.take_pending()
         if pending is not None:
             if not self._answers(low, turn, pending):
                 self._drop_pending(pending)
-                if is_answer(low):
+                if is_answer(low) or late_code:
                     yield from self._nothing_to_confirm(lang)
                     return
             else:
-                self._emit("confirm_closed", {"turn": pending.turn_id})
+                self._emit("confirm_closed", {"turn": pending.turn_id, "answered": True})
                 answer = classify_confirmation(low)
                 guarded = self._needs_code(pending)
                 if guarded and answer != "no":
@@ -357,7 +358,8 @@ class Router:
                     self.last_route = "confirm"
                     yield self.localize(line("cancelled", current_address()), lang)
                     return
-        elif (session.answer_closed and is_answer(low)) or getattr(turn, "confirm_only", False):
+        elif ((session.answer_closed and is_answer(low)) or getattr(turn, "confirm_only", False)
+              or late_code):
             yield from self._nothing_to_confirm(lang)      # a yes to something already answered, stopped or replaced
             return
 
@@ -466,7 +468,8 @@ class Router:
         with session.lock:
             pending = session.pending
             low = (text or "").lower().strip(" .!?")
-            if pending is None or self._answers(low, turn, pending) or is_answer(low):
+            if pending is None or self._answers(low, turn, pending) or is_answer(low) or (
+                    getattr(turn, "secret", False) and self._has_code(low)):
                 return                       # handled (or refused) by _route
             session.take_pending()
         self._drop_pending(pending)
@@ -479,6 +482,20 @@ class Router:
             self.agent.audit.finish(st.audit, "cancelled", why="not confirmed")
             self.agent._remember_finished(st)
         self._emit("confirm_closed", {"turn": pending.turn_id})
+
+    def _ask(self, session: Session, pending: PendingConfirmation) -> bool:
+        """Wait for a yes. The question closes itself when its time is up."""
+        pending.secret = bool(self._needs_code(pending))
+        if not session.ask(pending, current_turn()):
+            return False
+
+        def expire() -> None:
+            if pending.expired and session.take_pending(only=pending) is not None:
+                self._drop_pending(pending)
+        t = threading.Timer(pending.ttl + 0.5, expire)
+        t.daemon = True
+        t.start()
+        return True
 
     def _nothing_to_confirm(self, lang: str) -> Iterator[str]:
         self.last_route = "confirm"
@@ -593,12 +610,12 @@ class Router:
         if result.status == "needs_confirmation":
             pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
                                           agent_state=result.state)
-            if not session.ask(pending, turn):   # stopped or replaced while asking: there is nothing to confirm
+            if not self._ask(session, pending):  # stopped or replaced while asking: there is nothing to confirm
                 self._drop_pending(pending)
                 return
             refusal = self._remote_refusal(session.pending)
             if refusal:
-                session.pending = None
+                session.take_pending()
                 yield self.localize(refusal, lang)
                 return
             if self._needs_code(session.pending):
@@ -702,6 +719,18 @@ class Router:
         p = session.pending
         return bool(p is not None and not p.expired and self._needs_code(p))
 
+    @staticmethod
+    def _has_code(text: str) -> bool:
+        from core import security
+        return len(security.spoken_digits(text)) >= 4
+
+    def is_code(self, text: str, session: Session) -> bool:
+        """Could these words be the security code? Also when it is said in the wrong place or a little too late."""
+        if self.expects_code(session):
+            return True
+        late = session.pending or (session.closed if time.monotonic() - session.closed_at < 60 else None)
+        return bool(late is not None and late.secret and self._has_code(text))
+
     def _needs_code(self, pending) -> str | None:
         from core import security
         return security.protected(*self._pending_action(pending))
@@ -756,7 +785,7 @@ class Router:
         return None, "That code isn't right. Say it again, or say no to cancel."
 
     def _ask_again(self, session: Session, pending: PendingConfirmation) -> None:
-        if session.ask(pending, current_turn()):
+        if self._ask(session, pending):
             self._emit("confirm_request", {"prompt": pending.prompt, "turn": pending.turn_id})
 
     def _forge_call(self, action: str, name: str | None = None) -> str:
@@ -821,13 +850,13 @@ class Router:
         if outcome.status == "needs_confirmation":
             pending = PendingConfirmation(prompt=outcome.speech, steps=outcome.pending_steps,
                                           results=outcome.done_messages, lang=lang)
-            if not session.ask(pending, current_turn()):
+            if not self._ask(session, pending):
                 return
             self._emit("confirm_request", {"prompt": outcome.speech, "turn": pending.turn_id})
         speech = outcome.speech
         refusal = self._remote_refusal(session.pending) if outcome.status == "needs_confirmation" else None
         if refusal:
-            session.pending = None
+            session.take_pending()
             speech = refusal
         elif outcome.status == "needs_confirmation" and self._needs_code(session.pending):
             speech += " Please say your security code."

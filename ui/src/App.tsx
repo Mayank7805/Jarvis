@@ -42,8 +42,7 @@ declare global {
 const CONTEXT_TYPES = new Set(["music", "screenshot", "timer", "draft", "files", "weather"]);
 
 const STATUS_WORD: Record<JarvisStatus, string> = {
-  idle: "", wake_detected: "yes, sir", listening: "listening", transcribing: "understanding",
-  thinking: "thinking", speaking: "", offline: "offline",
+  idle: "", listening: "listening", thinking: "thinking", running_tool: "working", speaking: "", offline: "offline",
 };
 
 function useViewport() {
@@ -116,7 +115,7 @@ export function App() {
         e.preventDefault(); setTyping(true); setTimeout(() => input.current?.focus(), 0);
       } else if (e.key === "Escape") {
         if (inField) { setTyping(false); input.current?.blur(); }
-        else if (j.status === "speaking" || j.agent.active || j.countdown) j.stopSpeaking();
+        else if (["speaking", "thinking", "running_tool"].includes(j.status) || j.agent.active || j.countdown || j.confirm) j.stopSpeaking();
         else if (drawer) setDrawer(false);
       } else if (e.key.toLowerCase() === "m" && e.ctrlKey) {
         e.preventDefault(); if (!external) setDrawer((v) => !v);
@@ -126,7 +125,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [j.status, j.dashboardOpen, j.agent.active, j.countdown, drawer, external]);
+  }, [j.status, j.dashboardOpen, j.agent.active, j.countdown, j.confirm, drawer, external]);
 
   const send = (t: string) => {
     if (!t.trim()) return;
@@ -179,7 +178,7 @@ export function App() {
           onDoubleClick={j.activate}
           title="Double-click to talk · click while speaking to stop" />
 
-        <div className="hud__status">{word}</div>
+        <div className="hud__status">{word}{j.status === "running_tool" && j.tool ? ` · ${j.tool.replace(/_/g, " ")}` : ""}</div>
 
         <div className="hud__exchange">
           <AnimatePresence mode="popLayout">
@@ -215,11 +214,11 @@ export function App() {
           )}
         </AnimatePresence>
         <AnimatePresence>
-          {j.confirmPrompt && (
+          {j.confirm && (
             <motion.div className="hud__confirm" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}>
-              <button onClick={() => send("yes")}>Yes</button>
-              <button onClick={() => send("no")}>No</button>
+              <button onClick={() => j.answer("yes")}>Yes</button>
+              <button onClick={() => j.answer("no")}>No</button>
             </motion.div>
           )}
         </AnimatePresence>

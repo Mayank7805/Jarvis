@@ -7,8 +7,9 @@ server/app.py — FastAPI + WebSocket server (runs in a daemon thread).
     GET  /world-data              dashboard data (each widget fetched independently)
     GET  /news-summary?index=1    Gemini summary of a headline (dashboard expand)
     GET  /screenshots/{name}      serve a screenshot to the HUD
-    WS   /ws                      live events; client may send {"type":"command","text":...}
+    WS   /ws                      a full snapshot ("hello"), then numbered live events; client may send {"type":"command","text":...}
                                   or {"type":"confirm","turn":7,"answer":"yes"} (the Yes / No buttons)
+                                  or {"type":"ui","action":"close_dashboard"|"close_monitor"|"ui_mode","mode":...}
                                   or {"type":"activate"} (start listening without the wake word)
                                   or {"type":"stop"} (stop speaking now)
 
@@ -47,25 +48,57 @@ def attach_assistant(assistant) -> None:
     _assistant = assistant
 
 
-class ConnectionManager:
-    def __init__(self) -> None:
-        self.active: list[WebSocket] = []
+class Connection:
+    """One HUD window: its own queue, so events reach it in order and a slow window holds up nobody else."""
 
-    async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
-        self.active.append(ws)
+    MAX_WAITING = 2000
 
-    def disconnect(self, ws: WebSocket) -> None:
-        if ws in self.active:
-            self.active.remove(ws)
+    def __init__(self, ws: WebSocket) -> None:
+        self.ws = ws
+        self.since = 0                      # the snapshot it got already contains everything up to here
+        self.queue: asyncio.Queue[str] = asyncio.Queue(self.MAX_WAITING)
 
-    async def broadcast(self, event: dict) -> None:
-        msg = json.dumps(event, default=str)
-        for ws in list(self.active):
+    async def write(self) -> None:
+        try:
+            while True:
+                await asyncio.wait_for(self.ws.send_text(await self.queue.get()), timeout=5)
+        except Exception:  # noqa: BLE001 - gone or stuck: it reconnects and gets a new snapshot
+            manager.disconnect(self)
             try:
-                await asyncio.wait_for(ws.send_text(msg), timeout=2)
-            except Exception:
-                self.disconnect(ws)
+                await self.ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class ConnectionManager:
+    """Used on the server's event loop only."""
+
+    def __init__(self) -> None:
+        self.active: list[Connection] = []
+
+    async def connect(self, ws: WebSocket) -> Connection:
+        await ws.accept()
+        conn = Connection(ws)
+        info = health()
+        snap = event_bus.snapshot()         # nothing awaits between the snapshot and joining: no event is missed
+        conn.since = snap["seq"]
+        conn.queue.put_nowait(json.dumps({"event": "hello", "data": {**snap, "health": info}}, default=str))
+        self.active.append(conn)
+        return conn
+
+    def disconnect(self, conn: Connection) -> None:
+        if conn in self.active:
+            self.active.remove(conn)
+
+    def publish(self, name: str, seq: int, msg: str) -> None:
+        for conn in list(self.active):
+            if seq <= conn.since or (name == "audio_level" and conn.queue.qsize() > 20):
+                continue
+            try:
+                conn.queue.put_nowait(msg)
+            except asyncio.QueueFull:       # hopelessly behind: cut it off, it resyncs when it reconnects
+                self.disconnect(conn)
+                asyncio.ensure_future(conn.ws.close())
 
 
 manager = ConnectionManager()
@@ -80,10 +113,10 @@ async def _system_info_loop() -> None:
         try:
             b = psutil.sensors_battery()
             online = await asyncio.to_thread(net.online)
-            await manager.broadcast({"event": "system_info", "data": {
+            event_bus.broadcast("system_info", {
                 "cpu": psutil.cpu_percent(interval=None), "ram": psutil.virtual_memory().percent,
                 "battery": int(b.percent) if b else -1, "charging": bool(b and b.power_plugged),
-                "jarvis_mb": round(proc.memory_info().rss / 1e6), "online": online}})
+                "jarvis_mb": round(proc.memory_info().rss / 1e6), "online": online})
         except Exception as e:
             log.debug("system_info broadcast failed: %s", e)
         await asyncio.sleep(5)
@@ -96,6 +129,7 @@ async def lifespan(_app: FastAPI):
     task = asyncio.create_task(_system_info_loop())
     yield
     task.cancel()
+    event_bus.set_loop(None)
 
 
 app = FastAPI(title="Jarvis API", version="2.0.0", lifespan=lifespan)
@@ -200,8 +234,8 @@ def get_screenshot(filename: str):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
-    await manager.connect(ws)
-    await ws.send_text(json.dumps({"event": "hello", "data": {"status": state.status, "health": health()}}, default=str))
+    conn = await manager.connect(ws)
+    writer = asyncio.create_task(conn.write())
     try:
         while True:
             raw = await ws.receive_text()
@@ -211,7 +245,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 continue
             kind = msg.get("type")
             if kind == "ping":
-                await ws.send_text(json.dumps({"event": "pong", "data": {}}))
+                conn.queue.put_nowait(json.dumps({"event": "pong", "data": {}}))
             elif kind == "command" and _assistant is not None and msg.get("text"):
                 loop = asyncio.get_running_loop()
                 loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")), "hud")
@@ -220,6 +254,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 loop = asyncio.get_running_loop()
                 loop.run_in_executor(None, lambda m=msg: _assistant.process_text(
                     m["answer"], speak=True, channel="hud", confirm=int(m.get("turn") or -1)))
+            elif kind == "ui":
+                _ui_action(msg)
             elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
                 _assistant.detector.external_trigger.set()
             elif kind == "stop" and _assistant is not None:
@@ -234,9 +270,27 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     if _assistant.tts is not None:
                         _assistant.tts.stop()
     except WebSocketDisconnect:
-        manager.disconnect(ws)
-    except Exception:
-        manager.disconnect(ws)
+        pass
+    except Exception as e:  # noqa: BLE001
+        log.debug("HUD connection ended: %s", e)
+    finally:
+        manager.disconnect(conn)
+        writer.cancel()
+
+
+def _ui_action(msg: dict) -> None:
+    """A click on something that is only on screen. Not a command: it must not cancel what Jarvis is doing.
+    The HUD changes when the event comes back, so every window agrees."""
+    from core.services import services
+    action = msg.get("action")
+    if action == "close_dashboard":
+        services.state["dashboard_open"] = False
+        event_bus.broadcast("close_dashboard")
+    elif action == "close_monitor":
+        event_bus.broadcast("monitor_close")
+    elif action == "ui_mode" and msg.get("mode") in ("normal", "dark", "minimal", "hidden"):
+        services.state["ui_mode"] = msg["mode"]
+        event_bus.broadcast("ui_mode", {"mode": msg["mode"]})
 
 
 # Browser access to the HUD (http://127.0.0.1:8765/)

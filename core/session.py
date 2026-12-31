@@ -24,6 +24,7 @@ class PendingConfirmation:
     created: float = field(default_factory=time.monotonic)
     ttl: float = 45.0
     turn_id: int = 0             # the turn that asked
+    secret: bool = False         # the answer is the security code: never shown, logged or stored
     channel: str = ""            # ...and where it asked: only an answer from the same place counts
 
     @property
@@ -47,6 +48,8 @@ class Session:
         self.pending: PendingConfirmation | None = None
         # A question was answered or dropped and Jarvis has asked nothing since: a "yes" now is an old one
         self.answer_closed = False
+        self.closed: PendingConfirmation | None = None      # that question, and when it closed
+        self.closed_at = 0.0
         self.lang = "en"
         self.context: dict[str, Any] = {}  # e.g. last dashboard headlines
         self._last_turn = time.monotonic()
@@ -81,12 +84,15 @@ class Session:
             self.pending, self.answer_closed = pending, False
             return True
 
-    def take_pending(self) -> PendingConfirmation | None:
-        """Close the open question and return it: whoever gets it is the only one who can act on it."""
+    def take_pending(self, only: PendingConfirmation | None = None) -> PendingConfirmation | None:
+        """Close the open question and return it: whoever gets it is the only one who can act on it.
+        `only`: close it only if it is still this one."""
         with self.lock:
+            if only is not None and self.pending is not only:
+                return None
             pending, self.pending = self.pending, None
             if pending is not None:
-                self.answer_closed = True
+                self.answer_closed, self.closed, self.closed_at = True, pending, time.monotonic()
             return pending
 
     def get_history(self) -> list[dict[str, str]]:

@@ -48,12 +48,19 @@ class Turn:
         self.cancelled = threading.Event()
         self.reason = ""
         self.rollback = False
-        self.step = ""                     # the tool running right now
+        self.answered = False              # the whole reply has been said; only bookkeeping is left
+        self._steps: list[str] = []        # the tools running right now
         self._lock = threading.Lock()
         self._callbacks: list[Callable[[], None]] = []
 
     def __repr__(self) -> str:
         return f"<Turn {self.id} {self.channel}{' cancelled:' + self.reason if self.reason else ''}>"
+
+    @property
+    def step(self) -> str:
+        """The tool running right now."""
+        steps = self._steps
+        return steps[-1] if steps else ""
 
     @property
     def silenced(self) -> bool:
@@ -74,6 +81,7 @@ class Turn:
                 cb()
             except Exception as e:  # noqa: BLE001
                 log.debug("cancel callback failed: %s", e)
+        turns.changed()
         return first
 
     def on_cancel(self, cb: Callable[[], None]) -> None:
@@ -94,13 +102,18 @@ class Turn:
         with self._lock:
             if self.cancelled.is_set():
                 return False
-            self.step = name
-            return True
+            self._steps = [*self._steps, name]
+        turns.changed()
+        return True
 
     def end_step(self, name: str, result) -> None:
         with self._lock:
-            self.step = ""
+            steps = list(self._steps)
+            if name in steps:
+                steps.remove(name)
+            self._steps = steps
             late = self.cancelled.is_set() and self.reason in (SUPERSEDED, INTERRUPTED)
+        turns.changed()
         if late:
             log.info("%r: %s was already running and finished: %s", self, name, getattr(result, "message", "")[:120])
             if turns.on_late_step is not None:
@@ -118,6 +131,11 @@ class Turns:
         self.current: Turn | None = None       # the newest turn, also after it has ended
         self.active = False                    # ...and whether it is still being worked on
         self.on_late_step: Callable | None = None    # (turn, tool name, ToolResult)
+        self.on_change: Callable[[], None] | None = None     # core/state.py works out the state again
+
+    def changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
 
     def begin(self, channel: str, answers: int | None = None) -> Turn:
         """Start a turn; the newest request wins, so the running one is cancelled."""
@@ -128,12 +146,14 @@ class Turns:
         if old is not None and was_active:
             log.info("%r replaces %r", turn, old)
             old.cancel(SUPERSEDED)
+        self.changed()
         return turn
 
     def finish(self, turn: Turn) -> None:
         with self._lock:
             if self.current is turn:
                 self.active = False
+        self.changed()
 
     def cancel(self, reason: str = STOP, rollback: bool = False) -> Turn | None:
         """Cancel the turn being worked on. Returns it, or None if nothing was running."""

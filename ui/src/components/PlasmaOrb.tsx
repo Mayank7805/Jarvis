@@ -151,10 +151,9 @@ const BLUE2: [number, number, number] = [0.30, 0.86, 1.0];
 
 const LOOKS: Record<JarvisStatus, Look> = {
   idle:          { energy: 0.25, speed: 0.55, c1: BLUE1, c2: BLUE2 },
-  wake_detected: { energy: 1.00, speed: 1.30, c1: BLUE1, c2: [0.55, 0.95, 1.0] },
   listening:     { energy: 0.70, speed: 0.95, c1: BLUE1, c2: [0.40, 0.92, 1.0] },
-  transcribing:  { energy: 0.55, speed: 1.60, c1: [0.02, 0.26, 0.95], c2: [0.40, 0.82, 1.0] },
   thinking:      { energy: 0.55, speed: 2.30, c1: [0.06, 0.22, 0.95], c2: [0.45, 0.78, 1.0] },
+  running_tool:  { energy: 0.65, speed: 1.60, c1: [0.02, 0.26, 0.95], c2: [0.40, 0.82, 1.0] },
   speaking:      { energy: 0.75, speed: 1.05, c1: BLUE1, c2: [0.35, 0.90, 1.0] },
   offline:       { energy: 0.08, speed: 0.20, c1: [0.18, 0.20, 0.26], c2: [0.40, 0.42, 0.50] },
 };
@@ -229,7 +228,7 @@ export function PlasmaOrb({ status, size = 420, onClick, onDoubleClick, title }:
         // The TTS player doesn't expose samples: a syllable-like envelope (4-7 Hz) stands in for it
         const s = now / 1000;
         targetAmp = 0.25 + 0.55 * Math.abs(Math.sin(s * 6.7) * Math.sin(s * 2.9 + 1.3)) + 0.1 * Math.sin(s * 17.0);
-      } else if (st === "wake_detected") targetAmp = 0.8;
+      }
       const k = 1 - Math.exp(-dt * 6);
       cur.energy = ease(cur.energy, look.energy, k);
       cur.speed = ease(cur.speed, look.speed, k);

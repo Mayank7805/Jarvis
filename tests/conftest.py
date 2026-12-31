@@ -18,6 +18,8 @@ def default_config():
     from core.services import services
     from core.turn import turns
     turns.reset()
+    from core.state import state_machine
+    state_machine.reset()
     services.state.clear()
     services.state.update({"coding_mode": False, "ui_mode": "normal"})
     yield

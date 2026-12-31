@@ -24,6 +24,7 @@ import time
 from typing import Callable, Iterable
 
 from core.audio_state import audio_state
+from core.state import state_machine
 from core.speech import REPLY, speech_queue
 from core.text import clean_for_speech, has_devanagari, romanize_hindi
 
@@ -182,6 +183,8 @@ class TTS:
                         on_air = False
                     continue
                 if item is None:
+                    if turn is not None:
+                        turn.answered = True
                     break
                 _, text, path = item
                 if not on_air:
@@ -220,11 +223,13 @@ class TTS:
     def _on_air(self, u: Utterance) -> None:
         self._current = u
         audio_state.begin_speaking()
+        state_machine.voice_started()
         _duck(True)
 
     def _off_air(self) -> None:
         _duck(False)
         audio_state.end_speaking()
+        state_machine.voice_ended()
         speech_queue.release()
 
     def to_file(self, text: str, lang: str = "en") -> str | None:  # noqa: ARG002 - same voice for every language

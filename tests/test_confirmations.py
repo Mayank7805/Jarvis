@@ -148,9 +148,9 @@ def test_a_new_command_cancels_an_action_waiting_for_the_code(tmp_path, monkeypa
 
     def ask():
         from core.session import PendingConfirmation
-        turn = turns.begin("voice")
-        a.session.ask(PendingConfirmation("Buy BTC?", [{"tool": "market_order", "args": {"symbol": "BTC", "side": "buy"}}],
-                                          []), turn)
+        with bind(turns.begin("voice")):
+            assert a.router._ask(a.session, PendingConfirmation(
+                "Buy BTC?", [{"tool": "market_order", "args": {"symbol": "BTC", "side": "buy"}}], []))
     ask()
     a.process_text("set volume to 30", channel="hud")            # digits, but not a code: no wrong try is counted
     assert not security._fails
@@ -163,3 +163,28 @@ def test_a_new_command_cancels_an_action_waiting_for_the_code(tmp_path, monkeypa
     ask()
     a.process_text("4815", channel="phone")
     assert len(placed) == 1
+    # ...and a code said in the wrong place, or too late, is still never shown, stored or given to a model
+    ask()
+    assert _no(a.process_text("my code is four eight one five", channel="phone"))
+    assert _no(a.process_text("my code is 4815", channel="hud"))
+    assert len(placed) == 1
+    seen = str(a.bus.events) + str(a.state.said) + str(a.session.get_history())
+    assert "4815" not in seen and "four eight" not in seen
+
+
+def test_a_new_command_still_runs_while_the_code_is_awaited(monkeypatch):
+    from core.session import PendingConfirmation
+    a, calls = _asked([[("text", "It's five.")]])
+    monkeypatch.setattr(a.router, "_needs_code", lambda p: "code")
+    a.session.ask(PendingConfirmation("Buy?", [], []), turns.begin("hud"))
+    assert a.process_text("what's the time in Tokyo", channel="hud") == "It's five."
+
+
+def test_the_question_closes_itself_when_its_time_is_up():
+    from core.session import PendingConfirmation
+    a, calls = _asked()
+    p = PendingConfirmation("Delete b.txt?", [], [], ttl=0.1)
+    with bind(turns.begin("hud")):
+        assert a.router._ask(a.session, p)
+    time.sleep(1)
+    assert a.session.pending is None and a.bus.events[-1] == ("confirm_closed", {"turn": p.turn_id})

@@ -16,7 +16,7 @@ class JarvisState:
     Singleton that holds Jarvis's current state.
 
     Attributes:
-        status:    Current phase — idle / listening / thinking / speaking.
+        status:    Current phase — idle / listening / thinking / running_tool / speaking.
         last_query:    Most recent user query.
         last_response: Most recent Jarvis response.
         conversation_history: List of recent conversation messages.
@@ -40,7 +40,9 @@ class JarvisState:
         self._initialized = True
 
         self._state_lock = threading.Lock()
-        self.status: str = "idle"
+        self.status: str = "idle"      # written by core/state.py only (through core/assistant.py)
+        self.turn: int = 0             # the turn it is about, 0 = none
+        self.tool: str = ""            # while running_tool
         self.last_query: str = ""
         self.last_response: str = ""
         self.conversation_history: list[dict] = []
@@ -75,6 +77,8 @@ class JarvisState:
         with self._state_lock:
             return {
                 "status": self.status,
+                "turn": self.turn,
+                "tool": self.tool,
                 "last_query": self.last_query,
                 "last_response": self.last_response,
                 "skills": list(self.skills),

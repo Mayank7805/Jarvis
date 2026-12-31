@@ -88,8 +88,8 @@ body::before, body::after { display: none; }          /* no grid, no scanlines *
   box-shadow: 0 0 40px rgba(61, 169, 255, 0.35), inset 0 0 40px rgba(61, 169, 255, 0.2); }
 
 .hud__status { height: 16px; margin-top: -6px; line-height: 16px; letter-spacing: 5px; transition: color .4s; }
-.core--listening + .hud__status, .core--wake_detected + .hud__status { color: var(--cyan); }
-.core--thinking + .hud__status, .core--transcribing + .hud__status { color: var(--blue); animation: hud-breathe 1.6s ease-in-out infinite; }
+.core--listening + .hud__status { color: var(--cyan); }
+.core--thinking + .hud__status, .core--running_tool + .hud__status { color: var(--blue); animation: hud-breathe 1.6s ease-in-out infinite; }
 .core--offline + .hud__status { color: var(--red); }
 
 .hud__exchange { margin-top: 18px; width: min(620px, 82%); min-height: 64px; text-align: center;

@@ -23,8 +23,7 @@ const STATUS_COLORS: Record<JarvisStatus, { primary: string; glow: string }> = {
   listening:     { primary: "rgba(0,212,255,0.45)", glow: "rgba(0,212,255,0.40)" },
   thinking:      { primary: "rgba(255,170,0,0.40)", glow: "rgba(255,170,0,0.35)" },
   speaking:      { primary: "rgba(0,255,136,0.40)", glow: "rgba(0,255,136,0.35)" },
-  wake_detected: { primary: "rgba(0,212,255,0.70)", glow: "rgba(0,212,255,0.60)" },
-  transcribing:  { primary: "rgba(120,160,255,0.45)", glow: "rgba(120,160,255,0.40)" },
+  running_tool:  { primary: "rgba(120,160,255,0.45)", glow: "rgba(120,160,255,0.40)" },
   offline:       { primary: "rgba(255,60,80,0.18)", glow: "rgba(255,60,80,0.12)" },
 };
 
@@ -33,8 +32,7 @@ const STATUS_LABELS: Record<JarvisStatus, string> = {
   listening: "LISTENING",
   thinking: "PROCESSING",
   speaking: "SPEAKING",
-  wake_detected: "ACTIVATED",
-  transcribing: "UNDERSTANDING",
+  running_tool: "WORKING",
   offline: "CORE OFFLINE",
 };
 
@@ -43,8 +41,7 @@ const STATUS_BORDER: Record<JarvisStatus, string> = {
   listening:     "rgba(0,212,255,0.50)",
   thinking:      "rgba(255,170,0,0.50)",
   speaking:      "rgba(0,255,136,0.50)",
-  wake_detected: "rgba(0,212,255,0.80)",
-  transcribing:  "rgba(120,160,255,0.60)",
+  running_tool:  "rgba(120,160,255,0.60)",
   offline:       "rgba(255,60,80,0.35)",
 };
 
@@ -155,28 +152,6 @@ export function Orb({ status }: OrbProps) {
             borderColor: borderColor,
           }}
         />
-
-        {/* Flash for wake_detected */}
-        <AnimatePresence>
-          {status === "wake_detected" && (
-            <motion.div
-              initial={{ opacity: 0.8, scale: 1 }}
-              animate={{ opacity: 0, scale: 2 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.6 }}
-              style={{
-                position: "absolute",
-                width: 120,
-                height: 120,
-                borderRadius: "50%",
-                background: "rgba(0,212,255,0.3)",
-                top: "50%",
-                left: "50%",
-                transform: "translate(-50%, -50%)",
-              }}
-            />
-          )}
-        </AnimatePresence>
       </div>
 
       <motion.div

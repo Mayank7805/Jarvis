@@ -20,6 +20,7 @@ import numpy as np
 
 from core.agent.registry import Safety
 from core.audio_state import audio_state
+from core.state import IDLE, LISTENING, THINKING, state_machine
 from core.config import JarvisConfig
 from core.persona import current_address, line
 from core.services import services
@@ -96,6 +97,7 @@ class Assistant:
         self.state = state                     # server.jarvis_state.JarvisState
         self.session = Session(max_turns=cfg.llm.max_history)
         turns.on_late_step = self._late_step
+        state_machine.on_change = self._state_changed
         self.stt = None
         self.tts = None
         self.detector = None
@@ -228,11 +230,10 @@ class Assistant:
                 turn: Turn | None = None) -> Iterator[str]:
         """Route and stream sentences; broadcasts UI events."""
         audio_state.touch()
-        shown = self._shown(text)
+        shown = self._shown(text, turn)
         self.bus.broadcast("transcribed", {"text": shown})
-        self.state.update(last_query=shown, status="thinking")
+        self.state.update(last_query=shown)
         self.state.add_message("user", shown)
-        self.bus.broadcast("thinking", {})
         first = True
         for sentence in _acknowledged(self.router.handle(text, self.session), self.ack_after_s if ack else 0, turn):
             if sentence is _ACK:
@@ -247,10 +248,10 @@ class Assistant:
             self.bus.broadcast("partial_response", {"text": hinglish_for_display(sentence)})
             yield sentence
 
-    def _shown(self, text: str) -> str:
+    def _shown(self, text: str, turn: Turn | None = None) -> str:
         """What may be logged / shown of the user's words: the security code is masked."""
         try:
-            if self.router is not None and self.router.expects_code(self.session):
+            if getattr(turn, "secret", False) or (self.router is not None and self.router.is_code(text, self.session)):
                 return "[security code]"
         except Exception:  # noqa: BLE001
             pass
@@ -278,7 +279,11 @@ class Assistant:
 
     def _begin(self, channel: str, text: str, answers: int | None = None) -> Turn:
         """Start the turn for these words. `answers`: the question that was open when they were said."""
+        is_code = getattr(self.router, "is_code", None)
+        secret = is_code is not None and is_code(text, self.session)     # before the question can close
         turn = turns.begin(channel, answers)
+        turn.secret = secret
+        self.bus.broadcast("turn_start", {"turn": turn.id, "channel": channel, "answers": answers or 0})
         opened = getattr(self.router, "open_turn", None)
         if opened is not None:
             opened(text, self.session, turn)
@@ -307,7 +312,6 @@ class Assistant:
         timer = TurnTimer("text")
         gen = self.respond(text, timer, ack=speak and self.tts is not None, turn=turn)
         if speak and self.tts is not None:
-            self._set_status("speaking")
             reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"), turn=turn)
         else:
             reply = " ".join(gen)
@@ -328,11 +332,9 @@ class Assistant:
             return
         route = self.router.last_route
         reply = hinglish_for_display(_ACK_TEXT.sub("", reply or ""))   # the acknowledgement was only spoken
-        self.state.update(last_response=reply, status="idle")
+        self.state.update(last_response=reply)
         self.state.add_message("assistant", reply)
         self.bus.broadcast("responding", {"text": reply, "route": route})
-        if not audio_state.in_conversation:   # typed command: back to idle (voice loop sets its own states)
-            self.bus.broadcast("idle", {})
         timer.finish(f"route={route}")
 
     def _late_step(self, turn: Turn, name: str, result) -> None:
@@ -347,9 +349,9 @@ class Assistant:
             threading.Thread(target=self.tts.speak, args=(msg,), kwargs={"priority": ALERT}, name="late-step",
                              daemon=True).start()
 
-    def _set_status(self, status: str, **data) -> None:
-        self.state.update(status=status)
-        self.bus.broadcast(status, data)
+    def _state_changed(self, state: str, turn_id: int, tool: str) -> None:
+        self.state.update(status=state, turn=turn_id, tool=tool)
+        self.bus.broadcast("state", {"state": state, "turn": turn_id, "tool": tool})
 
     # ── voice loop ────────────────────────────
 
@@ -374,7 +376,7 @@ class Assistant:
         log.info("Ready. Say 'Hey Jarvis' or double-clap.")
         while True:
             try:
-                self._set_status("idle")
+                state_machine.mic(IDLE)
                 trigger = self.detector.listen_for_wake_word(clap_enabled=self.cfg.activation.clap_detection)
                 self.bus.broadcast("wake_detected", {"trigger": trigger})
                 self._conversation()
@@ -402,7 +404,7 @@ class Assistant:
             self.beep()
             while True:
                 timer = TurnTimer("voice")
-                self._set_status("listening")
+                state_machine.mic(LISTENING)
                 if heard is not None:
                     audio, heard = heard, None
                 else:
@@ -418,7 +420,7 @@ class Assistant:
                     if quiet_s >= (conv.end_after_question_s if waiting else conv.end_after_silence_s):
                         break
                     continue
-                self._set_status("transcribing")
+                state_machine.mic(THINKING)
                 voice_check = None
                 self.stt.redact = self.router is not None and self.router.expects_code(self.session)
                 self.stt.expect_answer = self.session.pending is not None or asked
@@ -455,12 +457,11 @@ class Assistant:
                     continue
                 turn = self._begin("voice", text, answers)
                 turn.voice_check = voice_check
-                self._set_status("thinking")
+                state_machine.mic(LISTENING)          # shown again as soon as the turn is over
                 gen = self.respond(text, timer, turn=turn)
 
                 def first_audio():
                     timer.mark("tts_first_audio")
-                    self._set_status("speaking")
                     log.info("Latency end-of-speech -> first audio: %.2fs",
                              sum(v for k, v in timer.stages.items() if k != "record"))
 
@@ -476,7 +477,7 @@ class Assistant:
                         heard = cut.audio
         finally:
             audio_state.in_conversation = False
-            self._set_status("idle")
+            state_machine.mic(IDLE)
             self.beep(freq=440)
 
     def _speak_interruptible(self, sentences, turn: Turn, on_first_audio=None):
@@ -504,7 +505,6 @@ class Assistant:
 
         def on_interrupt() -> None:
             turn.cancel(INTERRUPTED)
-            self._set_status("listening")
         return BargeInMonitor(
             self.tts, self.silence_threshold, sample_rate=a.sample_rate, block_size=a.block_size,
             echo_ratio=conv.barge_in_ratio, sustain_s=conv.barge_in_hold_s, silence_duration=a.silence_duration,
