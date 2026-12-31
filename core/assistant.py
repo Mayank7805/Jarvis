@@ -268,22 +268,36 @@ class Assistant:
             turns.cancel(STOP, rollback=True)
             return "Stopped."
         agent = self.router.agent
+        turn = turns.cancel(STOP, rollback=True)     # first: from here this turn can neither act nor ask
         busy = (agent is not None and agent.running.is_set()) or self.session.pending is not None
-        reply = self.router.kill(self.session)
-        turns.cancel(STOP, rollback=True)      # whatever the turn was doing, not only an agent task
+        reply = self.router.kill(self.session, running=turn is not None)
         if busy:   # the HUD's Esc / STOP while idle just silences speech: no transcript noise
             self.state.add_message("assistant", hinglish_for_display(reply))
             self.bus.broadcast("responding", {"text": hinglish_for_display(reply), "route": "kill"})
         return reply
 
-    def process_text(self, text: str, speak: bool = False, channel: str = "api") -> str:
+    def _begin(self, channel: str, text: str, answers: int | None = None) -> Turn:
+        """Start the turn for these words. `answers`: the question that was open when they were said."""
+        turn = turns.begin(channel, answers)
+        opened = getattr(self.router, "open_turn", None)
+        if opened is not None:
+            opened(text, self.session, turn)
+        return turn
+
+    def _open_question(self) -> int | None:
+        pending = self.session.pending
+        return pending.turn_id if pending is not None else None
+
+    def process_text(self, text: str, speak: bool = False, channel: str = "api", confirm: int | None = None) -> str:
         """Handle a command from the HUD, the API, the console or the phone. Optionally speak the reply.
         The newest request wins: whatever Jarvis was doing for an earlier one is cancelled.
-        channel="phone": doors and locks are refused, see Router._remote_refusal."""
+        channel="phone": doors and locks are refused, see Router._remote_refusal.
+        confirm: this is only the answer to that turn's question (the HUD's Yes / No buttons)."""
         if self.router is not None and self.router.is_kill(text):
             self.bus.broadcast("transcribed", {"text": text})
             return self.kill()
-        turn = turns.begin(channel)
+        turn = self._begin(channel, text, self._open_question() if confirm is None else confirm)
+        turn.confirm_only = confirm is not None
         try:
             return self._process_text(text, speak, turn)
         finally:
@@ -396,6 +410,7 @@ class Assistant:
                                           silence_threshold=self.silence_threshold, silence_duration=a.silence_duration,
                                           opening_pause=a.opening_pause, max_record_seconds=a.max_record_seconds,
                                           no_speech_timeout=a.no_speech_timeout)
+                answers = self._open_question()        # what the user may just have answered
                 timer.mark("record")
                 if audio is None:
                     quiet_s += a.no_speech_timeout
@@ -425,6 +440,9 @@ class Assistant:
                 low = text.lower().strip(" .!?")
                 if EXIT_RE.match(low):
                     self.bus.broadcast("transcribed", {"text": text})
+                    dropped = self.session.take_pending()
+                    if dropped is not None:
+                        self.router._drop_pending(dropped)
                     farewell = {"hi": "ठीक है, ज़रूरत हो तो बुला लेना।",
                                 "hinglish": "ठीक है, ज़रूरत हो तो बुला लेना।"}
                     self.tts.speak(farewell.get(detect_language(text), "Going quiet. Call me when you need me."))
@@ -435,7 +453,7 @@ class Assistant:
                     if not STOP_RE.match(low):      # "Jarvis, stop": say what was halted
                         self.tts.speak(reply)
                     continue
-                turn = turns.begin("voice")
+                turn = self._begin("voice", text, answers)
                 turn.voice_check = voice_check
                 self._set_status("thinking")
                 gen = self.respond(text, timer, turn=turn)
@@ -472,6 +490,9 @@ class Assistant:
             cut = monitor.finish() if monitor is not None else None
             if cut is not None and cut.kind == "stop":
                 turn.cancel(STOP)
+                dropped = self.session.take_pending()      # "stop" over the question is not a yes to it later
+                if dropped is not None:
+                    self.router._drop_pending(dropped)
         return reply, cut
 
     def _barge_monitor(self, turn: Turn):

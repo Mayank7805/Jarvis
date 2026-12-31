@@ -23,10 +23,20 @@ class PendingConfirmation:
     agent_state: Any = None      # paused AgentLoop state (core/agent/loop.py), if the agent asked
     created: float = field(default_factory=time.monotonic)
     ttl: float = 45.0
+    turn_id: int = 0             # the turn that asked
+    channel: str = ""            # ...and where it asked: only an answer from the same place counts
 
     @property
     def expired(self) -> bool:
         return time.monotonic() - self.created > self.ttl
+
+
+# The PC's mic and its HUD are one place (you can say or type the code there); the phone and the API are others.
+_PLACES = {"voice": "pc", "hud": "pc", "console": "pc"}
+
+
+def place(channel: str) -> str:
+    return _PLACES.get(channel, channel)
 
 
 class Session:
@@ -35,6 +45,8 @@ class Session:
         self.idle_reset_s = idle_reset_s
         self.history: list[dict[str, str]] = []
         self.pending: PendingConfirmation | None = None
+        # A question was answered or dropped and Jarvis has asked nothing since: a "yes" now is an old one
+        self.answer_closed = False
         self.lang = "en"
         self.context: dict[str, Any] = {}  # e.g. last dashboard headlines
         self._last_turn = time.monotonic()
@@ -53,8 +65,29 @@ class Session:
                 while at and self.history[at - 1].get("turn", 0) > turn_id:
                     at -= 1
             self.history[at:at] = new
+            if self.pending is None and (assistant or "").rstrip().endswith("?"):
+                self.answer_closed = False          # Jarvis asked something new: a yes belongs to that
             self.history = self.history[-self.max_turns * 2:]
             self._last_turn = time.monotonic()
+
+    def ask(self, pending: PendingConfirmation, turn=None) -> bool:
+        """Wait for a yes to `pending`. Refused when the turn that asks has been stopped or replaced."""
+        with self.lock:
+            if turn is not None:
+                if turn.cancelled.is_set():
+                    return False
+                pending.turn_id, pending.channel = turn.id, turn.channel
+            pending.created = time.monotonic()
+            self.pending, self.answer_closed = pending, False
+            return True
+
+    def take_pending(self) -> PendingConfirmation | None:
+        """Close the open question and return it: whoever gets it is the only one who can act on it."""
+        with self.lock:
+            pending, self.pending = self.pending, None
+            if pending is not None:
+                self.answer_closed = True
+            return pending
 
     def get_history(self) -> list[dict[str, str]]:
         with self.lock:

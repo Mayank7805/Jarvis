@@ -32,7 +32,8 @@ from core.agent.executor import Executor, Outcome, classify_confirmation
 from core.agent.loop import AgentLoop, AgentResult, autonomy_args as autonomy_args_safe
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
 from core.persona import current_address, line
-from core.session import PendingConfirmation, Session
+from core.session import PendingConfirmation, Session, place
+from core.stt import is_answer
 from core.turn import TurnCancelled, current_turn, turns
 from core.text import (detect_language, language_instruction, language_reminder, limit_sentences, parse_ordinal,
                        split_sentences)
@@ -205,15 +206,16 @@ class Router:
     def is_kill(text: str) -> bool:
         return bool(KILL_RE.match((text or "").lower().strip(" .!?")))
 
-    def kill(self, session: Session | None = None) -> str:
+    def kill(self, session: Session | None = None, running: bool | None = None) -> str:
         """Kill switch: halt the running task (it rolls itself back at its next step), drop a task that
         is waiting for a yes and roll that one back too. Safe to call from any thread, mid-turn."""
-        running = (self.agent is not None and self.agent.running.is_set()) or self.holding.is_set()
+        task = (self.agent is not None and self.agent.running.is_set()) or self.holding.is_set()
+        running = task or bool(running)          # running: the caller stopped a turn that had no task (a chat reply)
         self.cancel()
         undone, failed = [], []
-        pending = session.pending if session is not None else None
+        pending = session.take_pending() if session is not None else None
         if pending is not None:
-            session.pending = None
+            self._emit("confirm_closed", {"turn": pending.turn_id})
             st = pending.agent_state
             if st is not None and self.agent is not None:
                 undone, failed = autonomy.rollback(st.journal)
@@ -228,7 +230,7 @@ class Router:
             msg += f" I undid: {', '.join(undone)}."
         if failed:
             msg += f" I couldn't undo: {', '.join(failed)}."
-        if running:
+        if task:
             msg += " Anything already reversible will be rolled back."
         return msg
 
@@ -317,10 +319,16 @@ class Router:
             return
 
         # 1. pending confirmation
-        pending = session.pending
+        turn = current_turn()
+        pending = session.take_pending()
         if pending is not None:
-            session.pending = None
-            if not pending.expired:
+            if not self._answers(low, turn, pending):
+                self._drop_pending(pending)
+                if is_answer(low):
+                    yield from self._nothing_to_confirm(lang)
+                    return
+            else:
+                self._emit("confirm_closed", {"turn": pending.turn_id})
                 answer = classify_confirmation(low)
                 guarded = self._needs_code(pending)
                 if guarded and answer != "no":
@@ -349,7 +357,9 @@ class Router:
                     self.last_route = "confirm"
                     yield self.localize(line("cancelled", current_address()), lang)
                     return
-            # anything else: drop the pending action and treat as a new request
+        elif (session.answer_closed and is_answer(low)) or getattr(turn, "confirm_only", False):
+            yield from self._nothing_to_confirm(lang)      # a yes to something already answered, stopped or replaced
+            return
 
         self._checkpoint()
         # 2. session control
@@ -432,6 +442,48 @@ class Router:
         # 7. conversation
         self.last_route = "chat"
         yield from self._chat(text, session, lang)
+
+    # ── confirmations ─────────────────────────
+
+    def _answers(self, low: str, turn, pending: PendingConfirmation) -> bool:
+        """Is this an answer to `pending`? It must come from the place that was asked, while that very question
+        was open, and be a yes / no (or the security code). Anything else is a new request, which cancels it."""
+        if pending.expired:
+            return False
+        if turn is not None and pending.turn_id:
+            if turn.answers != pending.turn_id or place(turn.channel) != place(pending.channel):
+                return False
+        if classify_confirmation(low) is not None and (is_answer(low) or not self._needs_code(pending)):
+            return True
+        if self._needs_code(pending):
+            from core import security
+            return is_answer(low) or len(security.spoken_digits(low)) >= 4
+        return False
+
+    def open_turn(self, text: str, session: Session, turn) -> None:
+        """Called as a turn starts: a new command closes the open question at once, before any other thread
+        could still answer it."""
+        with session.lock:
+            pending = session.pending
+            low = (text or "").lower().strip(" .!?")
+            if pending is None or self._answers(low, turn, pending) or is_answer(low):
+                return                       # handled (or refused) by _route
+            session.take_pending()
+        self._drop_pending(pending)
+
+    def _drop_pending(self, pending: PendingConfirmation) -> None:
+        """The question is off the table. Steps already done stay done ("undo that" can take them back)."""
+        log.info("Confirmation of turn %s dropped: %s", pending.turn_id, pending.prompt[:80])
+        st = pending.agent_state
+        if st is not None and self.agent is not None:
+            self.agent.audit.finish(st.audit, "cancelled", why="not confirmed")
+            self.agent._remember_finished(st)
+        self._emit("confirm_closed", {"turn": pending.turn_id})
+
+    def _nothing_to_confirm(self, lang: str) -> Iterator[str]:
+        self.last_route = "confirm"
+        yield self.localize("Nothing is waiting for an answer here, so I haven't done anything. "
+                            "Ask me again if you still want it.", lang)
 
     # ── agent ─────────────────────────────────
 
@@ -538,13 +590,12 @@ class Router:
         self._turn_outcome = status if status in ("done", "partial", "cancelled", "limit", "failed") else None
         self._emit("agent_result", {"status": result.status})
         turn = current_turn()
-        if result.status == "needs_confirmation" and turn is not None and turn.cancelled.is_set():
-            if result.audit is not None:         # stopped or replaced while asking: there is nothing to confirm
-                self.agent.audit.finish(result.audit, "cancelled", why=turn.reason)
-            return
         if result.status == "needs_confirmation":
-            session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
-                                                  agent_state=result.state)
+            pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
+                                          agent_state=result.state)
+            if not session.ask(pending, turn):   # stopped or replaced while asking: there is nothing to confirm
+                self._drop_pending(pending)
+                return
             refusal = self._remote_refusal(session.pending)
             if refusal:
                 session.pending = None
@@ -552,7 +603,7 @@ class Router:
                 return
             if self._needs_code(session.pending):
                 yield self.localize("Please say your security code.", lang)
-            self._emit("confirm_request", {"prompt": result.prompt})
+            self._emit("confirm_request", {"prompt": result.prompt, "turn": pending.turn_id})
         elif result.audit is not None:
             self._learn(result.audit)
 
@@ -683,8 +734,7 @@ class Router:
             return "no", (f"For safety, {category} needs a security code, {addr}, and none is set yet. Run "
                           "'python -m core.security --set-pin' on the PC. I've cancelled it.")
         if not security.spoken_digits(low):
-            pending.created = time.monotonic()
-            session.pending = pending
+            self._ask_again(session, pending)
             return None, f"I need your security code for this, {addr}, not a yes. Say the code, or say no."
         result = security.verify(low)
         turn = current_turn()                               # set by the voice loop: (match, score)
@@ -702,9 +752,12 @@ class Router:
             self._emit("proactive_alert", {"type": "security", "severity": "warning",
                                            "message": "Security code entered wrong 3 times: locked for 10 minutes."})
             return "no", f"Too many wrong codes, {addr}. {category.capitalize()} is locked for 10 minutes. Cancelled."
-        pending.created = time.monotonic()     # wrong: give them another go
-        session.pending = pending
+        self._ask_again(session, pending)      # wrong: give them another go
         return None, "That code isn't right. Say it again, or say no to cancel."
+
+    def _ask_again(self, session: Session, pending: PendingConfirmation) -> None:
+        if session.ask(pending, current_turn()):
+            self._emit("confirm_request", {"prompt": pending.prompt, "turn": pending.turn_id})
 
     def _forge_call(self, action: str, name: str | None = None) -> str:
         try:
@@ -766,9 +819,11 @@ class Router:
     def _speak_outcome(self, outcome: Outcome, session: Session, lang: str) -> Iterator[str]:
         self._emit("agent_result", {"status": outcome.status, "speech": outcome.speech})
         if outcome.status == "needs_confirmation":
-            session.pending = PendingConfirmation(prompt=outcome.speech, steps=outcome.pending_steps,
-                                                  results=outcome.done_messages, lang=lang)
-            self._emit("confirm_request", {"prompt": outcome.speech})
+            pending = PendingConfirmation(prompt=outcome.speech, steps=outcome.pending_steps,
+                                          results=outcome.done_messages, lang=lang)
+            if not session.ask(pending, current_turn()):
+                return
+            self._emit("confirm_request", {"prompt": outcome.speech, "turn": pending.turn_id})
         speech = outcome.speech
         refusal = self._remote_refusal(session.pending) if outcome.status == "needs_confirmation" else None
         if refusal:

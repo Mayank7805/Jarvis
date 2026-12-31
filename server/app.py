@@ -8,6 +8,7 @@ server/app.py — FastAPI + WebSocket server (runs in a daemon thread).
     GET  /news-summary?index=1    Gemini summary of a headline (dashboard expand)
     GET  /screenshots/{name}      serve a screenshot to the HUD
     WS   /ws                      live events; client may send {"type":"command","text":...}
+                                  or {"type":"confirm","turn":7,"answer":"yes"} (the Yes / No buttons)
                                   or {"type":"activate"} (start listening without the wake word)
                                   or {"type":"stop"} (stop speaking now)
 
@@ -214,6 +215,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             elif kind == "command" and _assistant is not None and msg.get("text"):
                 loop = asyncio.get_running_loop()
                 loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")), "hud")
+            elif kind == "confirm" and _assistant is not None and msg.get("answer") in ("yes", "no"):
+                # the HUD's Yes / No buttons: they answer the question they were shown for, or nothing
+                loop = asyncio.get_running_loop()
+                loop.run_in_executor(None, lambda m=msg: _assistant.process_text(
+                    m["answer"], speak=True, channel="hud", confirm=int(m.get("turn") or -1)))
             elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
                 _assistant.detector.external_trigger.set()
             elif kind == "stop" and _assistant is not None:
