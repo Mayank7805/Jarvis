@@ -19,6 +19,8 @@ onnxruntime==1.26.0         # runs openWakeWord and the MiniLM embedding model
 edge-tts==7.4.2            # neural TTS voices (online)
 pygame==2.6.1               # plays TTS audio
 pywin32==311                # offline TTS fallback (Windows SAPI) + COM
+torch==2.12.0               # voice ID (core/voice_id.py); large download, only used once you enroll
+transformers==5.9.0         # voice ID: loads the WavLM speaker model
 
 # ── brain ─────────────────────────────────────────
 google-genai==2.6.0         # Gemini (chat, planner, vision)

@@ -75,7 +75,7 @@ The proactive monitor re-checks the watchlist every `market.watch_interval_min` 
 
 ## Trading endpoints (optional)
 
-Implement these only if your service places orders. Jarvis sends them only when `market.trading_enabled: true`. Every order and close needs a "yes" first, spoken, typed or sent on Telegram. If they're missing, Jarvis says "your prediction service has no trading endpoint yet".
+Implement these only if your service places orders. Jarvis sends them only when `market.trading_enabled: true`. Every order and close needs your security code first (not just a "yes"), spoken, typed or sent on Telegram. Set it with `python -m core.security --set-pin`; without one, orders are refused. If they're missing, Jarvis says "your prediction service has no trading endpoint yet".
 
 ### `POST /order`
 
