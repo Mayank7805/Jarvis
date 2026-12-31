@@ -21,6 +21,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from typing import Callable, Iterable
 
 from core.audio_state import audio_state
@@ -60,7 +61,7 @@ class Utterance:
 
 
 class TTS:
-    def __init__(self, voice: str = "en-US-AvaMultilingualNeural", rate: str = "+0%", volume: str = "+0%",
+    def __init__(self, voice: str = "en-US-AvaNeural", rate: str = "+0%", volume: str = "+0%",
                  offline_voice: str = "Heera", hindi_voice: str = "hi-IN-SwaraNeural") -> None:
         self.voice = voice
         self.hindi_voice = hindi_voice      # reads sentences with Hindi (Devanagari) in them
@@ -72,6 +73,7 @@ class TTS:
         self._current = Utterance()         # the newest reply, or whatever is playing
         self._audible = threading.Event()   # set while the neural voice is actually coming out of the speaker
         self._mixer_ready = False
+        self._ready: OrderedDict[tuple[str, str], bytes] = OrderedDict()   # short lines already voiced
         self._edge_ok_until = 0.0  # after an edge failure, skip straight to SAPI for a while
 
     # ── public ────────────────────────────────
@@ -248,11 +250,11 @@ class TTS:
             log.warning("Voice reply synthesis failed: %s", e)
             return None
 
-    def warm_up(self) -> None:
-        """Open the edge-tts connection path once so the first reply is faster."""
+    def warm_up(self, line: str = "Ready.") -> None:
+        """Open the edge-tts connection path once so the first reply is faster. `line` is kept, ready to play."""
         loop = asyncio.new_event_loop()
         try:
-            path = self._synthesize(loop, "Ready.")
+            path = self._synthesize(loop, line)
             self._cleanup(path)
             self._ensure_mixer()
         finally:
@@ -268,16 +270,66 @@ class TTS:
 
     BYTES_PER_SECOND = 6000   # edge-tts default: 24 kHz, 48 kbit/s mono mp3
     EARLY_SPLIT_BYTES = 6000  # start playing after ~1 s of audio has arrived
+    SECOND_TRY_S = 1.8        # no audio by then: ask again alongside, and play whichever answers first
+    KEEP_CHARS, KEEP_LINES = 60, 64   # short lines ("One moment, sir.") stay in memory and start at once
+
+    async def _stream(self, text: str, voice: str):
+        """edge-tts chunks. The service sometimes takes 5 s or fails for no reason, so a slow or failed first
+        attempt gets one more beside it; the first to answer is used and the other dropped."""
+        import edge_tts
+
+        def attempt():
+            gen = edge_tts.Communicate(text, voice=voice, rate=self.rate, volume=self.volume,
+                                       boundary="WordBoundary").stream()
+            task = asyncio.ensure_future(gen.__anext__())
+            gens[task] = gen
+            return task
+
+        gens: dict = {}
+        waiting = {attempt()}
+        error: BaseException | None = None
+        winner = None
+        try:
+            while winner is None:
+                done, waiting = await asyncio.wait(waiting, timeout=self.SECOND_TRY_S if len(gens) == 1 else None,
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task.exception() is None:
+                        winner = winner or task
+                    else:
+                        error = error or task.exception()
+                if winner is None:
+                    if len(gens) == 1:
+                        waiting.add(attempt())
+                    elif not waiting:
+                        if isinstance(error, StopAsyncIteration):     # ended without a single chunk
+                            return
+                        raise error
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*waiting, return_exceptions=True)
+            yield winner.result()
+            async for chunk in gens[winner]:
+                yield chunk
+        finally:
+            for task in gens:
+                task.cancel()
+            await asyncio.gather(*gens, return_exceptions=True)
+            for gen in gens.values():
+                close = getattr(gen, "aclose", None)
+                if close:
+                    await close()
 
     def _synthesize_parts(self, loop, text: str, early_split: bool, emit, voice: str | None = None) -> int:
         """Stream edge-tts audio. Emits mp3 file paths as they are ready (2 parts when
         early_split, split on an MP3 frame boundary). Returns the number of parts emitted."""
         if time.monotonic() < self._edge_ok_until:
             return 0
-        import edge_tts
         voice = voice or self.voice
         emitted = 0
         buf = bytearray()
+        whole = bytearray()
+        keep = len(text) <= self.KEEP_CHARS
 
         def flush(data: bytes) -> None:
             nonlocal emitted
@@ -287,13 +339,16 @@ class TTS:
             emit(path)
             emitted += 1
 
+        if keep and (voice, text) in self._ready:
+            self._ready.move_to_end((voice, text))
+            flush(self._ready[(voice, text)])
+            return emitted
+
         async def run() -> None:
             nonlocal buf
-            comm = edge_tts.Communicate(text, voice=voice, rate=self.rate, volume=self.volume,
-                                        boundary="WordBoundary")
             split_done = not early_split
             words: list[tuple[float, float]] = []  # (start_s, end_s) from edge-tts word timings
-            async for chunk in comm.stream():
+            async for chunk in self._stream(text, voice):
                 if chunk.get("type") == "WordBoundary":
                     start = chunk["offset"] / 1e7
                     words.append((start, start + chunk["duration"] / 1e7))
@@ -301,6 +356,7 @@ class TTS:
                 if chunk.get("type") != "audio":
                     continue
                 buf += chunk["data"]
+                whole.extend(chunk["data"])
                 if not split_done and len(buf) >= self.EARLY_SPLIT_BYTES:
                     # cut in the silence between two words so the hand-over is inaudible
                     gaps = [(b[0] - a[1], (a[1] + b[0]) / 2 * self.BYTES_PER_SECOND) for a, b in zip(words, words[1:])]
@@ -314,6 +370,10 @@ class TTS:
                         split_done = True
             if buf:
                 flush(bytes(buf))
+            if keep and whole:
+                self._ready[(voice, text)] = bytes(whole)
+                while len(self._ready) > self.KEEP_LINES:
+                    self._ready.popitem(last=False)
 
         try:
             loop.run_until_complete(asyncio.wait_for(run(), timeout=10))

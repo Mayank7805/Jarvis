@@ -61,13 +61,13 @@ flowchart LR
 | `core/audio_state.py` | Single "is Jarvis speaking" flag: the mic is never open while Jarvis talks, plus an echo guard |
 | `core/agent/` | **Agent v3**: `loop.py` is the thinking loop: the model's function calling decides whether to chat or act, says its plan, calls one tool at a time, reads each result and adapts, until done, cancelled from the HUD or out of steps or time (`agent:` in the config). `registry.py` holds the JSON-schema tools with safety levels and logs every call. `planner.py` is the instant regex path for simple commands, with the old one-shot Gemini planner kept for when the agent is disabled. `executor.py` runs regex plans |
 | `llm/router.py` | Decides how each utterance is handled. Simple single commands run instantly; everything else goes to the agent loop. If every cloud provider is down, it falls back to Ollama chat, then an apology |
-| `llm/brain.py`, `llm/groq_client.py` | The provider chain: Groq, then Cerebras / OpenRouter / your own service if their keys are set, then Gemini. A model that hits its limit cools down while the next one answers |
+| `llm/brain.py`, `llm/groq_client.py` | The provider chain: Groq, then Cerebras / OpenRouter / your own service if their keys are set, then Gemini. A model that hits its limit cools down while the next one answers. Groq requests share one open connection, and a model with too few tokens left this minute is not tried first |
 | `llm/gemini_client.py` | Model fallback chain with timeouts, dead-model detection, quota cooldown and latency-based ordering |
 | `core/memory.py`, `core/embeddings.py` | ChromaDB long-term memory, routine learning, fast ONNX MiniLM embeddings |
 | `core/proactive_monitor.py`, `core/briefing.py` | Battery/RAM/CPU alerts, break reminders, once-a-day briefing, routine suggestions |
 | `skills/` | Tool implementations (apps, system, screenshot/vision, music, email, calendar, file search, dev tools, notes, timer) plus simple keyword skills such as the calculator |
 | `core/stt.py` | Speech-to-text: Groq Whisper (`whisper-large-v3`) transcribes English and Hinglish (Hindi in Roman script), then Gemini, then local Whisper `tiny.en` when offline or out of quota |
-| `core/tts.py` | Streaming speech: Ava for English, Swara (native Hindi voice) for Hindi and Hinglish, the Windows voice offline |
+| `core/tts.py` | Streaming speech: Ava for English, Swara (native Hindi voice) for Hindi and Hinglish, the Windows voice offline. A slow or failed first attempt gets a second one beside it; short lines such as "One moment, sir." are kept in memory |
 | `core/barge_in.py`, `core/input_watch.py` | Talking over Jarvis to interrupt it; mouse/keyboard takeover and Esc twice |
 | `core/security.py`, `core/voice_id.py` | Security code for trades and unlocking doors, plus optional voice ID as a second lock |
 | `core/learning.py` | Learns from your feedback which approach to repeat or avoid |
@@ -246,6 +246,9 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   STT about 1.7–2.3 s with cloud transcription (0.35 s with `stt.engine: local`, which is less accurate), first spoken audio about 1.1 s after the first sentence is ready, and Gemini's
   first sentence 0.7–1.2 s when the service isn't overloaded. With local STT that's 2.4–2.9 s from
   the end of your speech to Jarvis's first word; cloud STT adds about 1.5 s.
+  On 31 December 2026 the English voice changed from `en-US-AvaMultilingualNeural` to `en-US-AvaNeural`: on new
+  sentences the time to the first audio fell from 3.9 s to 1.3 s (medians, voice service only). The whole turn
+  has not been measured again since.
 - **Conversation:** after the wake word it is a two-way voice chat: keep talking without repeating it,
   and Jarvis asks short questions back when that helps. 20 s of silence (40 s after it asked you
   something) or "goodbye" ends it. History lasts across turns (15 min idle reset; "reset" clears it).

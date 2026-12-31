@@ -82,7 +82,9 @@ tts:
   # English replies: Ava (female, conversational). Hindi and Hinglish replies are written with the
   # Hindi words in Devanagari and read by Swara, a native Hindi voice (female), so they sound clear;
   # the HUD and Telegram still show them in Roman Hinglish. hindi_voice: "" = Ava reads them in Roman.
-  voice: "en-US-AvaMultilingualNeural"
+  # "en-US-AvaMultilingualNeural" sounds alike but took ~4 s to start on new sentences, against ~1.5 s
+  # (31 Dec 2026); "en-IE-EmilyNeural" timed out on most of them.
+  voice: "en-US-AvaNeural"
   hindi_voice: "hi-IN-SwaraNeural"
   offline_voice: "Heera"         # Windows "Microsoft Heera - English (India)", used when offline
   rate: "+5%"

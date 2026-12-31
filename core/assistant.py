@@ -207,7 +207,7 @@ class Assistant:
     def warm_up(self) -> None:
         t = time.perf_counter()
         for name, fn in (("stt", lambda: self.stt and self.stt.warm_up()),
-                         ("tts", lambda: self.tts and self.tts.warm_up()),
+                         ("tts", lambda: self.tts and self.tts.warm_up(f"One moment, {current_address()}.")),
                          ("gemini", self._probe_gemini_async)):
             try:
                 fn()
