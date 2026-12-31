@@ -48,9 +48,15 @@ _CLAIMS = [re.compile(p, re.I) for p in (
     r"\b(?:it|that|this|map|route|path|monitor|screen)\b.{0,40}\b(?P<v>(?:clearly |now )visible)\b",
     r"\bi(?:'m|’m| am) (?:now )?(?P<v>sending|updating|refreshing|redrawing|re-?routing|recalculating|changing|correcting|"
     r"checking|verifying|opening|displaying)\b",
-    r"\b(?P<v>bhej|check|update|refresh|change|open|close|save|delete|set|theek|badal|dikha|laga|khol|hata|kar|chala|band) "
+    # "Now playing War 2 on Netflix": said on 31 Dec with nothing played
+    r"\bnow (?P<v>playing|streaming)\b(?! (?:in|at) (?:\w+ )?(?:cinemas?|theat(?:re|er)s?))",
+    r"^(?:(?:ok|okay|sure|certainly|alright|right|yes|sir|of course)\b ?)*(?P<v>playing|streaming)\b"
+    r"(?! (?:in|at) (?:\w+ )?(?:cinemas?|theat(?:re|er)s?))(?!.*\b(?:is|are|was|can|helps?|requires?|takes?|means|makes?|needs?)\b)",
+    r"\bis now (?P<v>open|running|on|off|muted|connected|paired)\b(?= (?:on|in) (?:the |your )|$|[.!])",
+    r"\b(?P<v>bhej|check|update|refresh|change|open|close|save|delete|set|theek|badal|dikha|laga|khol|hata|kar|chala|band|baja|shuru|"
+    r"rok|likh|daal|jod) "
     r"(?:kar )?(?:diya|di|diye|liya|li|chuka|chuki|gaya|gayi)\b",
-    r"(?P<v>भेज|चेक|अपडेट|रिफ्रेश|बदल|दिखा|लगा|खोल|हटा|कर|सेव|बंद|ठीक) ?(?:कर )?(?:दिया|दी|दिए|लिया|ली|चुका|चुकी|गया|गई)",
+    r"(?P<v>भेज|चेक|अपडेट|रिफ्रेश|बदल|दिखा|लगा|खोल|हटा|कर|सेव|बंद|ठीक|चला|शुरू|बजा|रोक|लिख|डाल|जोड़|भर) ?(?:कर )?(?:दिया|दी|दिए|लिया|ली|चुका|चुकी|गया|गई)",
 )]
 _HINDI = _CLAIMS[-2:]
 _NOT = re.compile(r"\b(not|n'?t|never|unable|failed|without|nothing|no|nahi|nahin|mat|if|once|when|after|before|until|would|"
@@ -88,6 +94,8 @@ def _supported(verb: str, wins: list[Win]) -> bool:
     if re.fullmatch(rf"map|route|monitor|screen|display|recalculation|(?:clearly |now )visible|{_MAPPED}|redrawing|refreshing|"
                     r"re-?routing|recalculating|displaying|dikha|दिखा", v) and v != "refreshed":
         return bool(done & (MAPS | {"browser_open", "browser_look", "web_lookup", "web_search", "news", "open_url"}))
+    if v in ("playing", "streaming", "open", "running", "on", "off", "muted", "connected", "paired"):
+        return bool(done)                          # a state: looking it up is enough
     return bool(done - READ_ONLY) or bool(done & {"my_location", "browser_open", "browser_nav"})
 
 

@@ -287,6 +287,31 @@ def test_ordinary_talk_is_left_alone(s):
     assert not problem(s)
 
 
+@pytest.mark.parametrize("asked,claimed", [("Okay listen, play War 2 on the Netflix.", "Now playing War 2 on Netflix, sir."),
+                                           ("Shant ho jao.", "जी सर, War 2 चला दिया।")])
+def test_log_nothing_is_said_to_play_when_no_tool_ran(pc, asked, claimed):
+    router, calls, _ = pc
+    r = router([[("text", claimed)]] * 3)
+    r.localize = lambda text, lang: text
+    reply = collect(r.handle(asked, Session()))
+    assert calls == [] and claimed not in reply and "didn't" in reply
+
+
+def test_a_false_play_claim_makes_the_model_do_it(pc):
+    router, calls, _ = pc
+    r = router([[("text", "Now playing War 2 on Netflix, sir.")],
+                [("call", "tv_control", {"action": "watch", "value": "War 2", "app": "netflix"})],
+                [("text", "Now playing War 2 on Netflix, sir.")]])
+    assert "Now playing War 2" in collect(r.handle("Okay listen, play War 2 on the Netflix.", Session()))
+    assert [c[0] for c in calls] == ["tv_control"]
+
+
+@pytest.mark.parametrize("s", ["Playing football is good for you.", "War 2 is now playing in cinemas.", "It is on Netflix.",
+                               "Playing chess requires patience."])
+def test_talk_about_playing_is_left_alone(s):
+    assert not problem(s)
+
+
 def test_true_claims_are_spoken():
     route = ("directions", "The route is 9.7 km, about 22 minutes.", None)
     assert not problem("I've updated the map: it is 9.7 km and takes 22 minutes.", route)
