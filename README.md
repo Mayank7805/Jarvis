@@ -77,7 +77,9 @@ flowchart LR
 | `skills/research.py` | Web lookups without opening a browser: Tavily, then Gemini with Google Search, then `ddgs` if installed. The answer and its sources show in the World Monitor |
 | `skills/directions.py` | Routes and nearby places from OpenStreetMap (no key), drawn on the World Monitor map |
 | `skills/home.py` | Home appliances through Home Assistant: lights, fans, AC, geyser, plugs, curtains, locks. Plain commands run without the model |
-| `skills/whatsapp.py` | Sends WhatsApp messages from the desktop app, after a "yes". If it can't verify the chat, it types the text but doesn't send it |
+| `skills/whatsapp.py` | Sends WhatsApp messages from the desktop app. Shows the person and the full text and asks once; then checks the open chat and the text before pressing Enter, and says "sent" only when the message shows in the chat. `python -m skills.whatsapp --check "Name"` tests the chat check without typing or sending |
+| `core/agent/send_guard.py` | Any Enter, Send click or typed newline that could send a chat, email or comment needs a "yes" showing recipient and text. In WhatsApp every way except `whatsapp_send` is refused |
+| `core/agent/claims.py` | "Sent", "checked", "updated" or a route figure is only spoken if a tool did it in this turn |
 | `skills/market.py` | Forex/crypto predictions from your prediction service ([contract](docs/PREDICTOR_API.md)), the watchlist and background signal alerts |
 | `skills/tv.py` | The Google TV on whatever WiFi the PC is on (Android TV Remote protocol): finds TVs by itself, pairs by voice, power, volume, apps, plays a title on Netflix / Prime / YouTube via the TV's own Google Assistant; plain commands run without the model |
 | `skills/telegram_bot.py` | Telegram: phone alerts, daily report, and typed or voice-note commands from your chat only; `/screen` sends a screenshot of the PC |
@@ -116,7 +118,7 @@ cd ui && npm install && cd ..
    - Save the client JSON as `data/google/credentials.json`.
    - Run `venv\Scripts\python -m skills.google_calendar --auth` and approve in the browser.
 5. **Contacts for email (optional):** create `data/contacts.json`, e.g. `{"rahul": "rahul@example.com"}`.
-   For WhatsApp, tell Jarvis to save someone's number; without one it searches the app's chats by name.
+   For WhatsApp, tell Jarvis to save someone's number; without one it searches the app's chats by name. Use the full name as WhatsApp shows it: "Amit" won't be sent to "Amit Mehra".
 6. **Telegram (optional):** create a bot with [@BotFather](https://t.me/BotFather) and put the token in
    `.env` as `TELEGRAM_BOT_TOKEN`. Message your bot once, then run
    `venv\Scripts\python -m skills.telegram_bot --setup` and copy the printed `TELEGRAM_CHAT_ID` into `.env`.
@@ -189,7 +191,7 @@ backend with a message naming the exact key.
 | "In your browser, find who created Tony Stark on Wikipedia" | Opens Jarvis's browser, reads the page, answers |
 | "Find cafes near me" / "Route to India Gate" | Places or the route drawn on the World Monitor map, with distance and time without traffic |
 | "Turn off the bedroom fan" | Switched through Home Assistant. Turning on a geyser or heater, or more than 4 devices at once, asks first |
-| "Message Rahul on WhatsApp that I'm running late", then "yes" | Opens the right chat, checks it, and sends |
+| "Message Rahul on WhatsApp that I'm running late", then "yes" | Asks "To Rahul: … Send it?", then opens the chat, checks it's Rahul, sends, and says "sent" only if it shows in the chat |
 | "Hide the world monitor" | Closes the panel; "open the world monitor" brings it back |
 | "Goodbye" | Low beep; back to waiting for the wake word |
 

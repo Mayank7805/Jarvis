@@ -76,6 +76,18 @@ and `data/logs/timings.log` (one line per turn with per-stage latency).
 - [ ] Ask again, and press Ctrl+R in the HUD (or Reload in the tray) while it waits: the question and its buttons come back.
 - [ ] With Telegram set up: ask on the PC, answer "yes" from the phone: refused.
 
+## 6c. Sending and honest answers
+
+Do the first check before any real message. Opening a chat marks its messages as read.
+
+- [ ] In a terminal: `python -m skills.whatsapp --check "Full Name"` → "Matches: yes" and the message box is read.
+      Nothing is typed in the chat or sent. If it says NO, sending to that person is refused.
+- [ ] "Message <name> that this is a test" → "To <name>: … Send it?" → "no" → "I haven't sent it", and nothing is typed.
+- [ ] Same again, but answer "yes, but say hello" → it reads the new text and asks again. Say "no".
+- [ ] Only when you're happy with the above: one real message to someone who expects it, one "yes".
+      It says "sent" only when the message is in the chat, otherwise that it couldn't confirm it.
+- [ ] "Is that the shortest route?" → either a fresh lookup, or it says it didn't look one up. No made-up distances.
+
 ## 7. World dashboard
 
 - [ ] "What's happening in the world" opens the full-screen dashboard: headline cards with images,
