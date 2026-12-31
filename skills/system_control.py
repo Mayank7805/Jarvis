@@ -177,6 +177,15 @@ def _foreground_title() -> str:
         return ""
 
 
+def full_title(part: str) -> str:
+    """The whole title of the open window that focus_window(part) would bring up ("" = none)."""
+    try:
+        import pygetwindow as gw
+        return next((w.title for w in gw.getAllWindows() if w.title and part.lower() in w.title.lower()), "")
+    except Exception:
+        return ""
+
+
 def is_jarvis_title(title: str) -> bool:
     """True for Jarvis's own windows, however the title is punctuated ("J.A.R.V.I.S — HUD")."""
     letters = re.sub(r"[^a-z]", "", (title or "").lower())
@@ -197,7 +206,7 @@ def type_text(text: str, press_enter: bool = False, window: str = "") -> ToolRes
     if window and window.lower() not in title.lower():
         return ToolResult(False, f"{title or 'Another window'} is in front instead of {window}, so I didn't type.")
     time.sleep(0.15)
-    if text.isascii() and len(text) <= 200 and "\n" not in text:
+    if text.isascii() and len(text) <= 200 and not re.search(r"[\r\n\t]", text):     # typed, these would be key presses
         pyautogui.write(text, interval=0.012)
     else:
         import pyperclip
@@ -215,6 +224,10 @@ def type_text(text: str, press_enter: bool = False, window: str = "") -> ToolRes
         now = _foreground_title()
         if now != title:     # focus moved while typing: never press Enter in the wrong place
             return ToolResult(False, f"Focus moved to {now or 'another window'} while typing, so I didn't press Enter.")
+        from core.agent.send_guard import blocked_here
+        why = blocked_here(now)
+        if why:
+            return ToolResult(False, f"I typed it but didn't press Enter: {why}.", data={"send_stopped": True})
         pyautogui.press("enter")
     where = f" into {title}" if title else ""
     return ToolResult(True, f"Typed it{where}.")
@@ -228,6 +241,11 @@ def press_keys(keys: str) -> ToolResult:
     bad = [p for p in parts if p not in pyautogui.KEYBOARD_KEYS]
     if bad or not parts:
         return ToolResult(False, f"I don't know the key {', '.join(bad) or keys}.")
+    if {"enter", "return", "space", "\n", "\r", " "} & set(parts):
+        from core.agent.send_guard import blocked_here
+        why = blocked_here(_foreground_title())
+        if why:
+            return ToolResult(False, f"I didn't press it: {why}.", data={"send_stopped": True})
     pyautogui.hotkey(*parts) if len(parts) > 1 else pyautogui.press(parts[0])
     return ToolResult(True, f"Pressed {' plus '.join(parts)}.")
 

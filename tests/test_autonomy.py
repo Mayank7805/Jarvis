@@ -79,7 +79,7 @@ def make_registry(calls, state):
 
     def email_send(to, body):
         calls.append(("email_send", to))
-        return ToolResult(True, "Sent.")
+        return ToolResult(True, "Sent.", verified=True)
 
     def delete_file(path):
         calls.append(("delete_file", path))

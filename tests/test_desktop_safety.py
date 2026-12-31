@@ -61,9 +61,9 @@ def test_type_text_refuses_the_hud(keys, monkeypatch):
 def test_type_text_focuses_the_named_window_first(keys, monkeypatch):
     focused = []
     monkeypatch.setattr(sc, "focus_window", lambda t, timeout=0: focused.append(t) or True)
-    monkeypatch.setattr(sc, "_foreground_title", lambda: "WhatsApp")
-    r = sc.type_text("hi", press_enter=True, window="WhatsApp")
-    assert r.ok and focused == ["WhatsApp"]
+    monkeypatch.setattr(sc, "_foreground_title", lambda: "Untitled - Notepad")
+    r = sc.type_text("hi", press_enter=True, window="Notepad")
+    assert r.ok and focused == ["Notepad"]
     assert keys.log == [("write", "hi"), ("press", "enter")]
 
 
@@ -143,42 +143,7 @@ def test_phone_for(monkeypatch, tmp_path):
     assert wa.phone_for("nikhil") == "919876543210"
 
 
-def test_send_by_number_uses_the_deep_link(keys, monkeypatch):
-    opened = []
-    monkeypatch.setattr(wa.os, "startfile", lambda u: opened.append(u), raising=False)
-    monkeypatch.setattr(wa, "_front", lambda timeout=0: True)
-    monkeypatch.setattr(wa.time, "sleep", lambda s: None)
-    monkeypatch.setattr(sc, "_foreground_title", lambda: "WhatsApp")
-    r = wa.whatsapp_send("9876543210", "you can come to play")
-    assert r.ok
-    assert opened == ["whatsapp://send?phone=919876543210&text=you%20can%20come%20to%20play"]
-    assert keys.log == [("press", "enter")]
-
-
-def test_unverified_chat_is_typed_but_not_sent(keys, monkeypatch, tmp_path):
-    monkeypatch.setattr(wa, "PHONES_FILE", tmp_path / "none.json")
-    monkeypatch.setattr("skills.app_launcher.open_app", lambda name: ToolResult(True, "ok"))
-    monkeypatch.setattr(wa, "_front", lambda timeout=0: True)
-    monkeypatch.setattr(wa, "_chat_shows", lambda name: False)
-    monkeypatch.setattr(wa.time, "sleep", lambda s: None)
-    monkeypatch.setattr(sc, "focus_window", lambda t, timeout=0: True)
-    monkeypatch.setattr(sc, "_foreground_title", lambda: "WhatsApp")
-    r = wa.whatsapp_send("Nikhil", "you can come to play")
-    assert not r.ok and "didn't press send" in r.message
-    assert ("write", "you can come to play") in keys.log
-    assert keys.log[-1] != ("press", "enter")
-
-
-def test_verified_chat_is_sent(keys, monkeypatch, tmp_path):
-    monkeypatch.setattr(wa, "PHONES_FILE", tmp_path / "none.json")
-    monkeypatch.setattr("skills.app_launcher.open_app", lambda name: ToolResult(True, "ok"))
-    monkeypatch.setattr(wa, "_front", lambda timeout=0: True)
-    monkeypatch.setattr(wa, "_chat_shows", lambda name: True)
-    monkeypatch.setattr(wa.time, "sleep", lambda s: None)
-    monkeypatch.setattr(sc, "focus_window", lambda t, timeout=0: True)
-    monkeypatch.setattr(sc, "_foreground_title", lambda: "WhatsApp")
-    assert wa.whatsapp_send("Nikhil", "you can come to play").ok
-    assert keys.log[-2:] == [("write", "you can come to play"), ("press", "enter")]
+# (what whatsapp_send does once confirmed: tests/test_whatsapp_send.py)
 
 
 # ── use_tools without groups no longer breaks the provider call ──

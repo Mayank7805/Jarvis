@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 import jsonschema  # already installed (chromadb dependency); pinned in requirements.txt
 
+from core.agent import send_guard
 from core.turn import current_turn
 
 log = logging.getLogger(__name__)
@@ -51,11 +52,25 @@ class Tool:
     safety_fn: Callable[[dict], Safety] | None = None
     confirm_text: Callable[[dict], str] | None = None
     examples: list[str] = field(default_factory=list)
+    guarded: bool = False          # could press "send" in some window: core/agent/send_guard.py decides per call
+    asked: tuple | None = None     # (args, question) last put to the user: a yes is for exactly that
 
     def safety_for(self, args: dict) -> Safety:
-        return self.safety_fn(args) if self.safety_fn else self.safety
+        base = self.safety_fn(args) if self.safety_fn else self.safety
+        verdict = send_guard.check(self.name, args) if self.guarded and base != Safety.BLOCKED else None
+        if verdict is None:
+            return base
+        return Safety.BLOCKED if verdict.refuse else Safety.CONFIRM
 
     def describe_confirmation(self, args: dict) -> str:
+        question = self._question(args)
+        self.asked = (dict(args), question)
+        return question
+
+    def _question(self, args: dict) -> str:
+        verdict = send_guard.check(self.name, args) if self.guarded else None
+        if verdict is not None and verdict.ask:
+            return verdict.ask
         if self.confirm_text:
             return self.confirm_text(args)
         return f"Should I run {self.name.replace('_', ' ')}?"
@@ -123,12 +138,19 @@ class ToolRegistry:
         if err:
             return "invalid", ToolResult(False, err)
         tool = self._tools[name]
+        verdict = send_guard.check(name, args, fresh=True) if tool.guarded else None
+        if verdict is not None and verdict.refuse:
+            return "refused", ToolResult(False, verdict.refuse, data={"send_stopped": True})
         safety = tool.safety_for(args)
         if safety == Safety.BLOCKED or tool.func is None:
             return "blocked", ToolResult(False, f"{name.replace('_', ' ')} is blocked for safety.")
         if safety == Safety.CONFIRM and not confirmed:
             return "needs_confirmation", ToolResult(False, tool.describe_confirmation(args),
                                                     data={"needs_confirmation": True})
+        sends = name in send_guard.SEND_TOOLS or (verdict is not None and verdict.ask.endswith("Send it?"))
+        if verdict is not None and verdict.ask and tool.asked != (args, verdict.ask):
+            return "refused", ToolResult(False, "The chat or the text changed since you said yes, so I didn't send it.",
+                                         data={"send_stopped": True})
         turn = current_turn()
         locked = self._wait_to_act(name, turn)
         try:
@@ -137,8 +159,12 @@ class ToolRegistry:
                 return "cancelled", ToolResult(False, "Cancelled before it started.", data={"cancelled": True})
             result = None
             try:
-                out = tool.func(**args)
+                with send_guard.approved(confirmed, sends):
+                    out = tool.func(**args)
                 result = out if isinstance(out, ToolResult) else ToolResult(True, str(out))
+                if sends:
+                    result = _send_result(result)
+                    tool.asked = None              # one yes, one send
             finally:
                 if turn is not None:
                     turn.end_step(name, result or ToolResult(False, f"{name.replace('_', ' ')} failed."))
@@ -155,6 +181,17 @@ class ToolRegistry:
             if turn is not None and turn.cancelled.is_set():
                 return False                          # begin_step() refuses it
         return True
+
+
+def _send_result(res: ToolResult) -> ToolResult:
+    """After a send: "sent" only when it was seen to be sent. Anything else ends the task (send_stopped), so
+    nobody tries another way."""
+    if res.ok and res.verified is True:
+        return res
+    data = {**(res.data if isinstance(res.data, dict) else {}), "send_stopped": True}
+    msg = res.message if not res.ok else ("I pressed send, but I couldn't confirm that it was sent. Please check the chat "
+                                          "before trying again.")
+    return ToolResult(False, msg, data, False)
 
 
 def _redact(args: dict) -> dict:

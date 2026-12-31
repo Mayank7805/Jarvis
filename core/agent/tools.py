@@ -430,9 +430,10 @@ def build_registry() -> ToolRegistry:
     add(Tool("email_draft", "Write an email draft (saved to Gmail drafts, not sent).",
              _s(to=STR, about=STR, **{"lang?": LANG}), email_skill.draft_email))
     add(Tool("email_send", "Send an email.", _s(to=STR, subject=OPT_STR, body=STR), email_skill.send_email,
-             safety=Safety.CONFIRM, confirm_text=lambda a: f"Send the email to {a.get('to')} saying: {a.get('body', '')[:120]}?"))
+             safety=Safety.CONFIRM, confirm_text=lambda a: _email_question(a.get("to"), a.get("subject"), a.get("body"))))
     add(Tool("email_send_draft", "Send the most recent email draft.", _s(), email_skill.send_last_draft,
-             safety=Safety.CONFIRM, confirm_text=lambda a: _draft_confirm()))
+             safety=Safety.CONFIRM, safety_fn=lambda a: Safety.CONFIRM if _last_draft() else Safety.SAFE,   # none: just says so
+             confirm_text=lambda a: _draft_confirm()))
     add(Tool("calendar_today", "Read the calendar schedule for today or tomorrow.",
              _s(**{"day?": {"type": "string", "enum": ["today", "tomorrow"]}}), google_calendar.schedule))
     add(Tool("calendar_add", "Add a calendar event.",
@@ -544,10 +545,27 @@ def build_registry() -> ToolRegistry:
     # through create_skill / run_skill (sandbox first, real runs need a yes).
     add(Tool("run_shell", "Run an arbitrary shell command.", _s(command=STR), None, safety=Safety.BLOCKED))
     add(Tool("run_python", "Execute generated Python code.", _s(code=STR), None, safety=Safety.BLOCKED))
+
+    from core.agent.send_guard import GUARDED
+    for name in GUARDED:            # these could press "send" somewhere: checked on every call
+        r.get(name).guarded = True
     return r
 
 
-def _draft_confirm() -> str:
+def _last_draft() -> dict:
     from core.services import services
-    d = services.state.get("last_email_draft") or {}
-    return f"Send the email to {d.get('to', 'them')} with subject {d.get('subject', '')}?"
+    return services.state.get("last_email_draft") or {}
+
+
+def _email_question(to, subject, body) -> str:
+    """The address it really goes to and the whole text: the yes is for exactly this."""
+    from core.agent.send_guard import question
+    from skills.email_skill import resolve_recipient
+    addr = resolve_recipient(str(to or "")) or ""
+    who = f"{to} ({addr})" if addr and addr.lower() != str(to or "").lower() else str(to or "")
+    return "Email. " + question(who, f"Subject: {subject or 'Message from Jarvis'}. {str(body or '').strip()}")
+
+
+def _draft_confirm() -> str:
+    d = _last_draft()
+    return _email_question(d.get("to"), d.get("subject"), d.get("body"))

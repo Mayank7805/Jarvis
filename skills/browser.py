@@ -245,6 +245,42 @@ def browser_look(question: str) -> ToolResult:
     return ToolResult(bool(answer), answer or "The vision model returned nothing.")
 
 
+# What a click or Enter on an element (or on the focused one) would do: is it a message box, and what is in it?
+_DESCRIBE_JS = """
+(el) => {
+  el = el || document.activeElement || document.body;
+  const tag = el.tagName.toLowerCase();
+  const name = e => (e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('data-placeholder') ||
+                     (e.labels && e.labels[0] && e.labels[0].innerText) || e.name || '').trim().slice(0, 120);
+  const isBox = e => e.tagName === 'TEXTAREA' || e.isContentEditable || e.getAttribute('role') === 'textbox';
+  const read = e => ('value' in e && e.value !== undefined ? e.value : e.innerText || '').trim();
+  const form = el.closest('form');
+  const inForm = form ? [...form.querySelectorAll('textarea,[contenteditable=true],[role=textbox]')] : [];
+  const button = tag === 'button' || el.getAttribute('role') === 'button' || (tag === 'input' && /submit|button|image/.test(el.type));
+  const all = [...document.querySelectorAll('textarea,[contenteditable=true],[role=textbox]')];
+  const box = isBox(el) ? el : (inForm.find(read) || inForm[0] || (button ? all.find(read) || all[0] : null));
+  return {label: (el.getAttribute('aria-label') || el.innerText || el.value || el.title || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
+          button, in_text_box: isBox(el), box_label: box ? name(box) : name(el), text: box ? read(box) : read(el),
+          submits_text: button && inForm.length > 0 && el.type !== 'button'};
+}
+"""
+
+
+def describe_element(target: str = "") -> dict | None:
+    """Used by core/agent/send_guard.py. None = the browser isn't open."""
+    if _b.ctx is None:
+        return None
+
+    def work(b):
+        page = b.page()
+        out = {"title": page.title(), "url": page.url}
+        loc = _locate(page, target) if target else None
+        if target and loc is None:
+            return {**out, "label": _b.labels.get(int(target), "") if target.isdigit() else target}
+        return {**out, **(loc.evaluate(_DESCRIBE_JS) if loc is not None else page.evaluate(_DESCRIBE_JS, None))}
+    return _b.call(work, timeout=10)
+
+
 def browser_click(target: str) -> ToolResult:
     def work(b):
         page = b.page()

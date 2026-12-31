@@ -75,6 +75,10 @@ class Executor:
             if isinstance(res.data, dict) and res.data.get("needs_confirmation"):
                 return Outcome("needs_confirmation", res.message, results, steps[i:], messages)
 
+            if isinstance(res.data, dict) and res.data.get("send_stopped"):   # never retried, never re-planned
+                done = f"{compose_report(messages)} " if messages else ""
+                return Outcome("failed", done + res.message, [*results, res], done_messages=messages)
+
             if not res.ok and tool in RETRYABLE:
                 log.info("Retrying %s after: %s", tool, res.message)
                 res = self.registry.call(tool, args, confirmed=(confirmed_first and i == 0))

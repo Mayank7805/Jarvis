@@ -294,12 +294,19 @@ def _glide_to(wrapper) -> None:
 
 
 def click_element(target: str, window: str = "", double: bool = False) -> ToolResult:
+    from core.agent import send_guard
+    ok, may_send = send_guard.is_approved(), send_guard.may_send()   # read here: the UIA thread doesn't know about the yes
+
     def work():
         el = _resolve(target, window or None)
         if el is None:
             return ToolResult(False, f"I couldn't find '{target}' in the window. Call read_window to see what's there.")
         w = el.wrapper
         how = "clicked"
+        # The control that was really found, not what the model called it
+        if (not ok and _RISKY.search(el.name)) or send_guard.click_blocked(_last["title"], el.name, el.kind, ok, may_send):
+            return ToolResult(False, f"That is '{el.name or 'a button without a name'}', which needs your yes first. "
+                                     "I didn't click it.", data={"send_stopped": True})
 
         def click(dbl: bool = False):
             _glide_to(w)
@@ -331,6 +338,9 @@ def click_element(target: str, window: str = "", double: bool = False) -> ToolRe
 
 
 def set_text(target: str, text: str, window: str = "", press_enter: bool = False) -> ToolResult:
+    from core.agent import send_guard
+    ok = send_guard.may_send()
+
     def work():
         el = _resolve(target, window or None)
         if el is None:
@@ -343,11 +353,18 @@ def set_text(target: str, text: str, window: str = "", press_enter: bool = False
                 _glide_to(w)
                 w.click_input()
                 w.type_keys("^a{BACKSPACE}", set_foreground=True)
+                if re.search(r"[\r\n]", text) and not ok and (send_guard.is_message_window(_last["title"]) or send_guard.is_message_field(el.name)):
+                    return ToolResult(False, "I didn't type it: its line breaks could send it.", data={"send_stopped": True})
                 w.type_keys(text, with_spaces=True, with_newlines=True, pause=0.01)
             if press_enter:
                 from core.input_watch import stopped
                 if stopped():      # you took over while it typed: never press Enter for you
                     return ToolResult(False, "Stopped before pressing Enter: the user took over.")
+                why = "" if send_guard.is_search(el.name) else (
+                    send_guard.blocked_here(_last["title"], ok) or
+                    ("that is a message box" if not ok and send_guard.is_message_field(el.name) else ""))
+                if why:
+                    return ToolResult(False, f"I didn't press Enter: {why}.", data={"send_stopped": True})
                 w.type_keys("{ENTER}", set_foreground=True)
         except Exception as e:
             if type(e).__name__ == "UserTookOver":
@@ -394,7 +411,9 @@ def click_on_screen(description: str, double: bool = False) -> ToolResult:
     if data is None:
         return ToolResult(False, f"I couldn't see '{description}' on the screen.")
     label = str(data.get("label") or "")
-    if _RISKY.search(label) and not _RISKY.search(description):
+    from core.agent import send_guard
+    if (_RISKY.search(label) and not _RISKY.search(description)) or (
+            send_guard.is_message_window(before) and not send_guard.may_send()):
         return ToolResult(False, f"The thing I found is labelled '{label}', which needs your confirmation. "
                                  "Ask again naming it explicitly.")
     now = _foreground_title()
@@ -426,6 +445,47 @@ def _label_for(args: dict) -> str:
         if 0 < i <= len(_last["elements"]):
             return _last["elements"][i - 1].name
     return target
+
+
+def target_info(args: dict) -> tuple[str, str, str]:
+    """(window title, control name, kind) a click_element / set_text call points at. Kind "" when it is only a name."""
+    target = str(args.get("target") or "").strip()
+    if target.isdigit() and _last["elements"]:
+        i = int(target)
+        if 0 < i <= len(_last["elements"]):
+            e = _last["elements"][i - 1]
+            return _last["title"], e.name, e.kind
+    from skills import system_control
+    window = str(args.get("window") or "")
+    title = (system_control.full_title(window) or window) if window else (_last["title"] or system_control._foreground_title())
+    named = next((e for e in _last["elements"] if e.name.lower() == target.lower()), None) if title == _last["title"] else None
+    return title, named.name if named else target, named.kind if named else ""
+
+
+def message_box(title: str, focused_only: bool = False) -> tuple[str, str | None] | None:
+    """(label, text in it) of the message box in the window with this title: the text field that has the focus, else
+    the one whose label says so. Reads only."""
+    from core.agent.send_guard import is_message_field
+
+    def text_of(w) -> str | None:
+        try:
+            v = (w.iface_value.CurrentValue or "").strip()
+            return "" if v == (w.element_info.name or "").strip() else v
+        except Exception:
+            return None
+
+    def work():
+        win = next((w for w in _top_windows() if w.window_text() == title), None)
+        if win is None:
+            return None
+        fields = win.descendants(control_type="Edit")
+        focused = [w for w in fields if w.has_keyboard_focus()]
+        for w in focused + ([] if focused_only else fields):
+            if is_message_field(w.element_info.name or ""):
+                return (w.element_info.name or "").strip(), text_of(w)
+        return None
+    got = _worker.call(work, timeout=6)
+    return None if isinstance(got, ToolResult) else got
 
 
 def risky_target(args: dict) -> Safety:

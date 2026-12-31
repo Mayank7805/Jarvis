@@ -135,6 +135,9 @@ def hold_phrase(registry: ToolRegistry, name: str, args: dict, goal: str = "") -
         return "Shutting down" if args.get("action") == "shutdown" else "Restarting"
     if name in _RISKY_CLICKS and tier_of(registry, name, args, goal) >= 3:
         return "Clicking it"
+    tool = registry.get(name)
+    if tool is not None and tool.guarded and tool.safety_for(args) == Safety.CONFIRM:
+        return "Sending it"
     return ""
 
 
