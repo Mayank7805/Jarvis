@@ -1,209 +1,134 @@
 /**
- * hooks/useJarvis.ts — WebSocket hook for Jarvis events
+ * hooks/useJarvis.ts — Live connection to the Jarvis backend.
  *
- * Connects to ws://localhost:8765/ws, auto-reconnects every 3s,
- * and parses incoming JSON events into React state.
+ * One WebSocket at a time, exponential-backoff reconnect (1s → 10s), 15s
+ * heartbeat. What is shown comes from hooks/events.ts, from the backend's events only: the actions here
+ * just send a message, and the screen changes when the backend answers. This file adds what belongs to this
+ * window alone: the connection, and banners and toasts that time out.
  */
 
-import { useState, useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { INITIAL, newId, reduce } from "./events";
+import type { JarvisEvent, JarvisState, ProactiveAlert, Toast, UiMode } from "./events";
 
-export type JarvisStatus =
-  | "idle"
-  | "listening"
-  | "thinking"
-  | "speaking"
-  | "wake_detected";
+export * from "./events";
 
-export interface SystemInfo {
-  cpu: number;
-  ram: number;
-  battery: number;
+export const API = "http://127.0.0.1:8765";
+
+/** Live mic level (0-1) from the backend's "audio_level" events. Written outside React state so the
+ * orb can read it every frame without re-rendering the app 20 times a second. */
+export const audioLevel = { mic: 0, at: 0 };
+const WS_URL = "ws://127.0.0.1:8765/ws";
+
+export interface JarvisApi extends JarvisState {
+  sendCommand: (text: string, speak?: boolean) => void;
+  /** the Yes / No buttons: answers the question on screen, never a later one */
+  answer: (a: "yes" | "no") => void;
+  activate: () => void;
+  stopSpeaking: () => void;
+  stopAgent: () => void;
+  closeMonitor: () => void;
+  dismissAlert: (id: number) => void;
+  dismissToast: (id: number) => void;
+  closeDashboard: () => void;
+  setUiMode: (m: UiMode) => void;
 }
 
-export interface WorldMonitorData {
-  type: string;
-  payload: Record<string, any>;
-}
+export function useJarvis(): JarvisApi {
+  const [state, setState] = useState<JarvisState>(INITIAL);
+  const wsRef = useRef<WebSocket | null>(null);
 
-export interface ProactiveAlert {
-  type: string;
-  message: string;
-  severity: "info" | "warning" | "critical";
-}
-
-export interface JarvisState {
-  status: JarvisStatus;
-  lastQuery: string;
-  lastResponse: string;
-  systemInfo: SystemInfo;
-  isConnected: boolean;
-  skillMatched: string;
-  worldMonitor: WorldMonitorData;
-  dashboardOpen: boolean;
-  expandedNewsIndex: number | null;
-  proactiveAlert: ProactiveAlert | null;
-}
-
-const INITIAL_STATE: JarvisState = {
-  status: "idle",
-  lastQuery: "",
-  lastResponse: "",
-  systemInfo: { cpu: 0, ram: 0, battery: 0 },
-  isConnected: false,
-  skillMatched: "",
-  worldMonitor: { type: "idle", payload: {} },
-  dashboardOpen: false,
-  expandedNewsIndex: null,
-  proactiveAlert: null,
-};
-
-const WS_URL = "ws://localhost:8765/ws";
-const RECONNECT_INTERVAL = 3000;
-
-export function useJarvis(): JarvisState {
-  const [state, setState] = useState<JarvisState>(INITIAL_STATE);
-  const alertTimerRef = { current: null as ReturnType<typeof setTimeout> | null };
-
-  useEffect(() => {
-    let ws: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setInterval> | null = null;
-    let alive = true;
-
-    function connect() {
-      if (!alive) return;
-
-      try {
-        ws = new WebSocket(WS_URL);
-
-        ws.onopen = () => {
-          setState((s) => ({ ...s, isConnected: true }));
-          if (reconnectTimer) {
-            clearInterval(reconnectTimer);
-            reconnectTimer = null;
-          }
-        };
-
-        ws.onmessage = (event) => {
-          try {
-            const msg = JSON.parse(event.data);
-            handleEvent(msg);
-          } catch {
-            // ignore malformed messages
-          }
-        };
-
-        ws.onclose = () => {
-          setState((s) => ({ ...s, isConnected: false }));
-          scheduleReconnect();
-        };
-
-        ws.onerror = () => {
-          ws?.close();
-        };
-      } catch {
-        scheduleReconnect();
-      }
-    }
-
-    function scheduleReconnect() {
-      if (alive && !reconnectTimer) {
-        reconnectTimer = setInterval(connect, RECONNECT_INTERVAL);
-      }
-    }
-
-    function handleEvent(msg: { event: string; data?: Record<string, any> }) {
-      const data = msg.data || {};
-
-      setState((s) => {
-        switch (msg.event) {
-          case "idle":
-            return { ...s, status: "idle" as const };
-
-          case "wake_detected":
-            return { ...s, status: "wake_detected" as const };
-
-          case "listening":
-            return { ...s, status: "listening" as const };
-
-          case "transcribed":
-            return { ...s, lastQuery: data.text || "" };
-
-          case "thinking":
-            return { ...s, status: "thinking" as const };
-
-          case "skill_matched":
-            return { ...s, skillMatched: data.skill || "" };
-
-          case "responding":
-            return { ...s, lastResponse: data.text || "" };
-
-          case "speaking":
-            return { ...s, status: "speaking" as const };
-
-          case "system_info":
-            return {
-              ...s,
-              systemInfo: {
-                cpu: data.cpu ?? 0,
-                ram: data.ram ?? 0,
-                battery: data.battery ?? 0,
-              },
-            };
-
-          case "error":
-            console.error("[Jarvis]", data.message);
-            return s;
-
-          case "content_update":
-            return {
-              ...s,
-              worldMonitor: {
-                type: data.type || "idle",
-                payload: data.payload || {},
-              },
-            };
-
-          case "open_dashboard":
-            return { ...s, dashboardOpen: true, expandedNewsIndex: null };
-
-          case "close_dashboard":
-            return { ...s, dashboardOpen: false, expandedNewsIndex: null };
-
-          case "expand_news":
-            return { ...s, expandedNewsIndex: data.index ?? null };
-
-          case "proactive_alert":
-            // Auto-dismiss after 5 seconds
-            if (alertTimerRef.current) {
-              clearTimeout(alertTimerRef.current);
-            }
-            alertTimerRef.current = setTimeout(() => {
-              setState((prev) => ({ ...prev, proactiveAlert: null }));
-              alertTimerRef.current = null;
-            }, 5000);
-            return {
-              ...s,
-              proactiveAlert: {
-                type: data.type || "info",
-                message: data.message || "",
-                severity: data.severity || "info",
-              },
-            };
-
-          default:
-            return s;
-        }
-      });
-    }
-
-    connect();
-
-    return () => {
-      alive = false;
-      if (ws) ws.close();
-      if (reconnectTimer) clearInterval(reconnectTimer);
-    };
+  const toast = useCallback((message: string, kind: Toast["kind"] = "error") => {
+    const id = newId();
+    setState((s) => ({ ...s, toasts: [...s.toasts.slice(-3), { id, message, kind }] }));
+    setTimeout(() => setState((s) => ({ ...s, toasts: s.toasts.filter((t) => t.id !== id) })), 6000);
   }, []);
 
-  return state;
+  useEffect(() => {
+    let alive = true;
+    let retry = 1000;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let everConnected = false;
+
+    const connect = () => {
+      if (!alive) return;
+      const ws = new WebSocket(WS_URL);
+      wsRef.current = ws;
+      ws.onopen = () => {
+        retry = 1000;
+        if (everConnected) toast("Reconnected to Jarvis core.", "info");
+        everConnected = true;
+        heartbeat = setInterval(() => ws.readyState === 1 && ws.send(JSON.stringify({ type: "ping" })), 15000);
+      };
+      ws.onmessage = (ev) => {
+        try {
+          handle(JSON.parse(ev.data));
+        } catch {
+          /* ignore malformed */
+        }
+      };
+      ws.onclose = () => {
+        if (heartbeat) clearInterval(heartbeat);
+        setState((s) => ({ ...s, isConnected: false, status: "offline" }));
+        if (!alive) return;
+        reconnectTimer = setTimeout(connect, retry);
+        retry = Math.min(retry * 2, 10000);
+      };
+      ws.onerror = () => ws.close();
+    };
+
+    const handle = (msg: JarvisEvent) => {
+      const d = msg.data || {};
+      if (msg.event === "audio_level") {
+        audioLevel.mic = Number(d.v) || 0;
+        audioLevel.at = performance.now();
+        return;
+      }
+      if (msg.event === "error") toast(d.message || "Something went wrong.");
+      if (msg.event === "takeover") toast("You took over: Jarvis stopped.", "info");
+      if (msg.event === "late_step") toast(d.message || "", "info");
+      if (msg.event === "proactive_alert") {
+        const id = newId();
+        const sev = (d.severity || "info") as ProactiveAlert["severity"];
+        if (sev !== "critical") {
+          setTimeout(() => setState((s) => ({ ...s, alerts: s.alerts.filter((a) => a.id !== id) })), sev === "warning" ? 12000 : 8000);
+        }
+        setState((s) => ({ ...s, alerts: [...s.alerts.slice(-2), { id, type: d.type || "info", message: d.message || "", severity: sev }] }));
+      }
+      setState((s) => reduce(s, msg));
+    };
+
+    connect();
+    return () => {
+      alive = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (heartbeat) clearInterval(heartbeat);
+      wsRef.current?.close();
+    };
+  }, [toast]);
+
+  const send = useCallback((payload: object) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    toast("Jarvis core is offline — reconnecting…");
+    return false;
+  }, [toast]);
+
+  return {
+    ...state,
+    sendCommand: (text, speak = true) => { if (text.trim()) send({ type: "command", text: text.trim(), speak }); },
+    answer: (a) => { if (state.confirm) send({ type: "confirm", turn: state.confirm.turn, answer: a }); },
+    activate: () => { send({ type: "activate" }); },
+    stopSpeaking: () => { send({ type: "stop" }); },
+    stopAgent: () => { send({ type: "stop" }); },
+    closeMonitor: () => { send({ type: "ui", action: "close_monitor" }); },
+    dismissAlert: (id) => setState((s) => ({ ...s, alerts: s.alerts.filter((a) => a.id !== id) })),
+    dismissToast: (id) => setState((s) => ({ ...s, toasts: s.toasts.filter((t) => t.id !== id) })),
+    closeDashboard: () => { send({ type: "ui", action: "close_dashboard" }); },
+    setUiMode: (m) => { send({ type: "ui", action: "ui_mode", mode: m }); },
+  };
 }

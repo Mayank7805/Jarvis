@@ -26,3 +26,27 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Personal / runtime data (never commit)
+data/memory/
+data/file_index/
+data/screenshots/
+data/notes.txt
+data/last_greeting.json
+data/*.json
+data/logs/*
+!data/logs/.gitkeep
+credentials.json
+token*.json
+data/google/
+# Jarvis browser logins/cookies
+data/browser_profile/
+.pytest_cache/
+
+# Skills Jarvis writes itself (probation ones are deleted each session; kept ones are personal)
+skills/_generated/
+data/voice_id.npz
+# Recordings of your own voice (scripts/stt_compare.py)
+data/stt_test/
+# TV pairing: certificate + private key, the TV's address
+data/tv/

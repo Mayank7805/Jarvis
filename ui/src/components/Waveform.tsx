@@ -24,7 +24,7 @@ const COLORS: Record<string, string> = {
   listening: "rgba(0,212,255,0.7)",
   thinking: "rgba(255,170,0,0.6)",
   speaking: "rgba(0,255,136,0.7)",
-  wake_detected: "rgba(0,212,255,0.8)",
+  running_tool: "rgba(120,160,255,0.6)",
 };
 
 function generateHeights(status: JarvisStatus, tick: number): number[] {
@@ -48,14 +48,11 @@ function generateHeights(status: JarvisStatus, tick: number): number[] {
         break;
 
       case "thinking":
+      case "running_tool":
         // Gentle bounce
         heights.push(
           6 + Math.abs(Math.sin((i + tick * 0.3) * 0.5)) * 15
         );
-        break;
-
-      case "wake_detected":
-        heights.push(10 + Math.random() * 30);
         break;
 
       default:

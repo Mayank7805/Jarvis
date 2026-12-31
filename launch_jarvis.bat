@@ -1,59 +1,56 @@
 @echo off
-title Jarvis AI Assistant
-echo.
-echo  ========================================
-echo   Starting Jarvis AI Assistant...
-echo  ========================================
-echo.
-
-REM Navigate to the project directory (handles if batch file is run from the Desktop)
+REM ─────────────────────────────────────────────
+REM  Jarvis — one-click launcher
+REM  Starts the backend (under the auto-restart supervisor) and the HUD.
+REM ─────────────────────────────────────────────
+setlocal
 cd /d "%~dp0"
-if exist "Mayank\Project\Jarvis" (
-    cd "Mayank\Project\Jarvis"
-)
+title Jarvis Launcher
 
-REM Ensure Python prints output in real-time (no buffering)
-set PYTHONUNBUFFERED=1
-
-REM Verify the venv exists
 if not exist "venv\Scripts\python.exe" (
-    echo  [ERROR] Virtual environment not found at venv\Scripts\python.exe
-    echo  Please run: python -m venv venv
-    pause
-    exit /b 1
+    echo [ERROR] venv not found. Run:  py -3.13 -m venv venv ^&^& venv\Scripts\pip install -r requirements.txt
+    pause & exit /b 1
+)
+if not exist ".env" (
+    echo [WARN] .env not found - copy .env.example to .env and add your keys. Continuing in offline mode.
 )
 
-REM Verify main.py exists
-if not exist "main.py" (
-    echo  [ERROR] main.py not found in %cd%
-    pause
-    exit /b 1
+REM Stand-in prediction service for market signals (port 8800), unless one is already running.
+powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 http://127.0.0.1:8800/health | Out-Null; exit 0 } catch { exit 1 }"
+if %errorlevel%==0 goto :predictor_ok
+echo  [0/3] Starting the prediction service (market signals)...
+start "Jarvis Predictor" /min "venv\Scripts\python.exe" -m predictor_stub.server
+:predictor_ok
+
+REM Already running? Just open the HUD.
+powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 http://127.0.0.1:8765/health | Out-Null; exit 0 } catch { exit 1 }"
+if %errorlevel%==0 (
+    echo  Backend already running.
+    goto :ui
 )
 
-REM Store the project root as an absolute path for the child window
-set "PROJECT_ROOT=%cd%"
+echo  [1/3] Starting Jarvis core (supervised, auto-restart)...
+start "Jarvis Core" /min "venv\Scripts\python.exe" supervisor.py
 
-REM Start the Python backend in a new window using the venv python directly
-REM (avoids relying on PATH / activate inheritance across 'start' boundaries)
-echo  [1/2] Launching Python backend...
-start "Jarvis Backend" cmd /k "cd /d "%PROJECT_ROOT%" && set PYTHONUNBUFFERED=1 && "%PROJECT_ROOT%\venv\Scripts\python.exe" main.py || (echo. & echo [ERROR] Backend crashed. See above for details. & pause)"
+echo  [2/3] Waiting for the core to come online (first start can take ~40 s)...
+powershell -NoProfile -Command "$ok=$false; for($i=0;$i -lt 90;$i++){ try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 http://127.0.0.1:8765/health | Out-Null; $ok=$true; break } catch { Start-Sleep 1 } }; if(-not $ok){ exit 1 }"
+if not %errorlevel%==0 echo  [WARN] Core not answering yet - the HUD will keep retrying. See data\logs\jarvis.log
 
-REM Give the backend time to initialise (STT model, server, etc.)
-echo  [...]  Waiting for backend to initialise...
-timeout /t 8 /nobreak >nul
-
-REM Start the UI (Electron / React)
-echo  [2/2] Launching UI...
+:ui
+echo  [3/3] Launching HUD...
 if not exist "ui\node_modules" (
-    echo  [WARN] ui\node_modules not found — running npm install first...
-    cd ui
-    call npm install
-) else (
-    cd ui
+    echo  Installing UI dependencies, first run only...
+    pushd ui & call npm install & popd
 )
-start "Jarvis UI" /D "%PROJECT_ROOT%\ui" cmd /k "npm start || (echo. & echo [ERROR] UI failed to start. See above. & pause)"
+pushd ui
+call npm run build >nul 2>&1 || echo  [WARN] UI build failed - using last bundle.
+REM VS Code terminals set this, which makes Electron run as plain Node.
+set ELECTRON_RUN_AS_NODE=
+start "" "node_modules\electron\dist\electron.exe" .
+popd
 
 echo.
-echo  Jarvis is starting...
-echo  (You can close this window)
-echo.
+echo  Jarvis is up. Say "Hey Jarvis", double-clap, or press Ctrl+Shift+J for the HUD.
+echo  Logs: data\logs\   Health: http://127.0.0.1:8765/health
+ping -n 6 127.0.0.1 >nul
+endlocal

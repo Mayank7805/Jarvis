@@ -114,8 +114,8 @@ def get_weather(city: str = DEFAULT_CITY) -> str:
         return "I got a response from the weather service but couldn't read it properly."
 
     return (
-        f"{city_name} is currently {temp}°C, feels like {feels_like}°C, "
-        f"{description}. Humidity is {humidity}%."
+        f"It's {temp} degrees and {description} in {city_name}, feels like {feels_like}. "
+        f"Humidity is {humidity} percent."
     )
 
 
@@ -159,8 +159,8 @@ def get_weather_data(city: str = DEFAULT_CITY) -> tuple[str, dict | None]:
         return ("I got a response from the weather service but couldn't read it properly.", None)
 
     voice = (
-        f"{city_name} is currently {temp}°C, feels like {feels_like}°C, "
-        f"{description}. Humidity is {humidity}%."
+        f"It's {temp} degrees and {description} in {city_name}, feels like {feels_like}. "
+        f"Humidity is {humidity} percent."
     )
 
     structured = {

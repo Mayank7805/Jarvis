@@ -1,262 +1,96 @@
 """
-core/briefing.py — Morning Briefing System
+core/briefing.py — Once-a-day morning briefing.
 
-Generates a natural, conversational greeting spoken by Jarvis at startup.
-Collects weather, date/day, system status, and a motivational close,
-then passes the raw data through Gemini to produce flowing speech.
-
-Tracks the last greeting timestamp in data/last_greeting.json to prevent
-duplicate greetings within 30 minutes.
+Delivered on the first launch (or first idle moment) after
+`proactive.briefing_after_hour` each day. Gathers weather, today's calendar,
+unread mail count (if configured) and system health, then asks Gemini for a
+short natural paragraph (raw text if offline).
 """
 
+from __future__ import annotations
+
 import json
-import random
-import time
 import logging
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import date, datetime
 
-import psutil
+from core.config import PROJECT_ROOT
 
-logger = logging.getLogger(__name__)
-
-# ──────────────────────────────────────────────
-#  Motivational Closing Lines (rotated randomly)
-# ──────────────────────────────────────────────
-
-MOTIVATIONAL_CLOSES: list[str] = [
-    "What shall we work on today?",
-    "Ready when you are, sir.",
-    "Systems are online. What's the mission today?",
-    "All systems nominal. How can I assist?",
-    "At your service, Mayank.",
-    "Standing by for your command.",
-    "Let's make today count.",
-    "Awaiting your instructions.",
-    "The stage is set. What's the plan?",
-    "All engines running. Lead the way.",
-]
-
-# Path to greeting timestamp tracker
-_GREETING_FILE = Path("data") / "last_greeting.json"
+log = logging.getLogger(__name__)
+STATE_FILE = PROJECT_ROOT / "data" / "last_greeting.json"
 
 
-class MorningBriefing:
-    """
-    Generates and manages Jarvis's startup greeting.
+def already_briefed_today(today: date | None = None) -> bool:
+    today = today or date.today()
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data.get("last_briefing_date") == today.isoformat()
+    except Exception:
+        return False
 
-    Usage:
-        briefing = MorningBriefing()
-        if briefing.should_greet():
-            text = briefing.generate_briefing()
-            tts.speak(text)
-    """
 
-    # ──────────────────────────────────────────
-    #  Greeting Gate
-    # ──────────────────────────────────────────
+def mark_briefed(today: date | None = None) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps({"last_briefing_date": (today or date.today()).isoformat()}), encoding="utf-8")
 
-    def should_greet(self) -> bool:
-        """
-        Check if Jarvis should deliver a greeting this session.
 
-        Returns True only if the last greeting was more than 30 minutes
-        ago (or if no greeting has ever been recorded).  When True,
-        the current timestamp is saved to prevent re-greeting.
-        """
-        now = datetime.now()
+def should_brief(after_hour: int, now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    return now.hour >= after_hour and not already_briefed_today(now.date())
 
-        try:
-            if _GREETING_FILE.exists():
-                with open(_GREETING_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                last_str = data.get("last_greeted", "")
-                if last_str:
-                    last_time = datetime.fromisoformat(last_str)
-                    if (now - last_time) < timedelta(minutes=30):
-                        logger.info("Greeting skipped — last greeting was recent.")
-                        return False
-        except Exception as e:
-            logger.warning(f"Could not read greeting file: {e}")
 
-        # Save the current timestamp
-        self._save_greeting_time(now)
-        return True
+def _greeting(name: str, hour: int) -> str:
+    if 5 <= hour < 12:
+        return f"Good morning, {name}."
+    if 12 <= hour < 17:
+        return f"Good afternoon, {name}."
+    if 17 <= hour < 22:
+        return f"Good evening, {name}."
+    return f"Burning the midnight oil, {name}?"
 
-    # ──────────────────────────────────────────
-    #  Briefing Generation
-    # ──────────────────────────────────────────
 
-    def generate_briefing(self) -> str:
-        """
-        Generate a full morning briefing string.
+def gather_facts(name: str, city: str) -> list[str]:
+    facts = [_greeting(name, datetime.now().hour), f"Today is {datetime.now():%A, %B %d}."]
+    try:
+        from skills.world_briefing import _fetch_weather
+        w = _fetch_weather(city)
+        if w.get("condition") not in (None, "unavailable"):
+            facts.append(f"It's {w['temp']} degrees and {w['condition']} in {w['city']}.")
+    except Exception as e:
+        log.debug("briefing weather failed: %s", e)
+    try:
+        from skills.google_calendar import schedule
+        cal = schedule("today")
+        if cal.ok:
+            facts.append(cal.message)
+    except Exception:
+        pass
+    try:
+        from skills.email_skill import fetch_unread
+        unread = fetch_unread(10)
+        if unread:
+            facts.append(f"You have {len(unread)} unread emails, the latest from {unread[0]['from']}.")
+    except Exception:
+        pass
+    try:
+        import psutil
+        b = psutil.sensors_battery()
+        if b and not b.power_plugged and b.percent < 30:
+            facts.append(f"Battery is at {b.percent:.0f} percent.")
+    except Exception:
+        pass
+    return facts
 
-        Collects five data points:
-          1. Time-based greeting
-          2. Weather for Delhi
-          3. Date and day context
-          4. System status (battery, RAM, CPU)
-          5. Motivational closing line
 
-        The raw paragraph is passed through Gemini for natural phrasing.
-        Falls back to the raw paragraph if Gemini is unreachable.
-        """
-        parts: list[str] = []
-
-        # 1. Time-based greeting
-        parts.append(self._get_greeting())
-
-        # 2. Weather
-        weather_text = self._get_weather()
-        if weather_text:
-            parts.append(weather_text)
-
-        # 3. Date and day
-        parts.append(self._get_date_context())
-
-        # 4. System status
-        system_text = self._get_system_status()
-        if system_text:
-            parts.append(system_text)
-
-        # 5. Motivational close
-        parts.append(random.choice(MOTIVATIONAL_CLOSES))
-
-        raw_briefing = " ".join(parts)
-
-        # Polish with Gemini for natural, conversational speech
-        polished = self._polish_with_gemini(raw_briefing)
-        return polished
-
-    # ──────────────────────────────────────────
-    #  Data Collectors
-    # ──────────────────────────────────────────
-
-    def _get_greeting(self) -> str:
-        """Return a time-appropriate greeting."""
-        hour = datetime.now().hour
-
-        if 5 <= hour < 11:
-            return "Good morning Mayank."
-        elif 11 <= hour < 17:
-            return "Good afternoon Mayank."
-        elif 17 <= hour < 21:
-            return "Good evening Mayank."
-        else:
-            return "Working late again, Mayank."
-
-    def _get_weather(self) -> str:
-        """
-        Fetch current weather for Delhi using the existing world_briefing
-        weather function.  Returns a voice-friendly summary or empty string
-        on failure.
-        """
-        try:
-            from skills.world_briefing import _fetch_weather
-
-            weather = _fetch_weather("Delhi")
-            if weather and weather.get("condition") != "unavailable":
-                temp = weather.get("temp", 0)
-                condition = weather.get("condition", "")
-                return f"Delhi is currently {temp} degrees Celsius, {condition}."
-            return ""
-        except Exception as e:
-            logger.warning(f"Weather fetch failed for briefing: {e}")
-            return ""
-
-    def _get_date_context(self) -> str:
-        """Return today's date with contextual remarks for special days."""
-        now = datetime.now()
-        day_name = now.strftime("%A")
-        date_str = now.strftime("%B %d, %Y")
-
-        base = f"Today is {day_name}, {date_str}."
-
-        # Add day-specific flavour
-        weekday = now.weekday()  # 0=Monday, 6=Sunday
-        if weekday == 0:
-            base += " New week, fresh start."
-        elif weekday == 4:
-            base += " It's Friday, weekend is close."
-        elif weekday >= 5:
-            base += " It's the weekend."
-
-        return base
-
-    def _get_system_status(self) -> str:
-        """
-        Check battery, RAM, and CPU via psutil.
-        Only mentions metrics that are concerning.
-        """
-        alerts: list[str] = []
-
-        try:
-            # Battery check
-            battery = psutil.sensors_battery()
-            if battery and not battery.power_plugged and battery.percent < 30:
-                alerts.append(
-                    f"Your battery is at {int(battery.percent)} percent, "
-                    "please plug in your charger."
-                )
-
-            # RAM check
-            ram = psutil.virtual_memory()
-            if ram.percent > 85:
-                alerts.append(
-                    f"System memory is running high at {ram.percent:.0f} percent."
-                )
-
-            # CPU check (non-blocking, uses last cached sample)
-            cpu = psutil.cpu_percent(interval=None)
-            if cpu > 80:
-                alerts.append(f"CPU is currently at {cpu:.0f} percent.")
-
-        except Exception as e:
-            logger.warning(f"System status check failed: {e}")
-
-        return " ".join(alerts) if alerts else ""
-
-    # ──────────────────────────────────────────
-    #  Gemini Polish
-    # ──────────────────────────────────────────
-
-    def _polish_with_gemini(self, raw_text: str) -> str:
-        """
-        Pass the raw briefing through Gemini to make it sound natural
-        and conversational — like a real AI assistant greeting its user.
-
-        Falls back to the raw text if Gemini is unavailable.
-        """
-        try:
-            from llm.gemini_client import GeminiClient
-
-            client = GeminiClient()
-            prompt = (
-                "You are Jarvis, a sophisticated AI assistant speaking to Mayank. "
-                "Rephrase the following briefing data into ONE natural, flowing, "
-                "conversational paragraph. Keep it concise — under 6 sentences. "
-                "Do NOT add any information that isn't in the data. "
-                "Do NOT use bullet points or lists. Speak in first person as Jarvis. "
-                "Keep the greeting at the start and the motivational close at the end.\n\n"
-                f"Raw data:\n{raw_text}"
-            )
-            polished = client.chat(prompt, history=[])
-            if polished and len(polished.strip()) > 20:
-                return polished.strip()
-        except Exception as e:
-            logger.warning(f"Gemini polish failed, using raw briefing: {e}")
-
-        return raw_text
-
-    # ──────────────────────────────────────────
-    #  Helpers
-    # ──────────────────────────────────────────
-
-    def _save_greeting_time(self, timestamp: datetime) -> None:
-        """Persist the greeting timestamp to data/last_greeting.json."""
-        try:
-            _GREETING_FILE.parent.mkdir(parents=True, exist_ok=True)
-            with open(_GREETING_FILE, "w", encoding="utf-8") as f:
-                json.dump({"last_greeted": timestamp.isoformat()}, f, indent=2)
-        except Exception as e:
-            logger.warning(f"Could not save greeting timestamp: {e}")
+def generate_briefing(name: str = "Mayank", city: str = "Delhi") -> str:
+    facts = gather_facts(name, city)
+    raw = " ".join(facts)
+    try:
+        from core.services import services
+        text = services.get_gemini().chat(
+            "Turn these facts into a warm, concise spoken morning briefing of at most 4 short sentences, "
+            f"JARVIS style, no lists, no new facts:\n{raw}", history=[])
+        if len(text) > 20:
+            return text
+    except Exception as e:
+        log.info("Briefing polish skipped: %s", e)
+    return raw

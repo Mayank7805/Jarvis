@@ -6,7 +6,7 @@
  *   • Top headlines with image cards
  *   • Live market data (NIFTY, SENSEX, BTC) with sparklines
  *   • Sports headlines feed
- *   • Weather widget
+ *   • Weather (city, temperature, condition) in the header
  *   • Scrolling ticker bar
  *   • Expandable news detail view with Gemini summaries
  *
@@ -15,7 +15,8 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef, Component } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { MapContainer, TileLayer, CircleMarker, Popup, Tooltip, useMap } from "react-leaflet";
+import { MapContainer, TileLayer, CircleMarker, Tooltip, useMap } from "react-leaflet";
+import { API } from "../hooks/useJarvis";
 
 // ── Types ────────────────────────────────────────
 
@@ -58,7 +59,23 @@ interface WorldData {
 interface WorldDashboardProps {
   isOpen: boolean;
   expandedIndex: number | null;
+  expandedSummary?: string;   // spoken summary pushed by the backend ("tell me more about the second news")
   onClose: () => void;
+}
+
+// ── Per-widget error boundary: one broken widget never blanks the dashboard ──
+
+class WidgetBoundary extends Component<{ label: string; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(e: Error) {
+    console.error(`[WorldDashboard] ${this.props.label} widget failed:`, e);
+  }
+  render() {
+    return this.state.failed ? <div className="wd-unavailable">{this.props.label} unavailable</div> : this.props.children;
+  }
 }
 
 // ── Map Error Boundary ───────────────────────────
@@ -78,7 +95,7 @@ class DashboardMapErrorBoundary extends Component<
     if (this.state.hasError) {
       return (
         <div className="wd-map-fallback">
-          <span className="wd-map-fallback__label">MAP OFFLINE</span>
+          <span className="wd-map-fallback__label">Map offline</span>
         </div>
       );
     }
@@ -118,6 +135,25 @@ const COUNTRY_COORDS: Record<string, [number, number]> = {
   "new york": [40.71, -74.01], london: [51.51, -0.13], tokyo: [35.68, 139.69],
   beijing: [39.9, 116.4], moscow: [55.76, 37.62], paris: [48.86, 2.35],
   dubai: [25.2, 55.27], singapore: [1.35, 103.82], washington: [38.91, -77.04],
+
+  // more places (headlines rarely name the big countries directly)
+  myanmar: [21.91, 95.96], bangladesh: [23.68, 90.36], nepal: [28.39, 84.12], "sri lanka": [7.87, 80.77],
+  indonesia: [-0.79, 113.92], philippines: [12.88, 121.77], vietnam: [14.06, 108.28], thailand: [15.87, 100.99],
+  malaysia: [4.21, 101.98], "north korea": [40.34, 127.51], "south korea": [35.91, 127.77], qatar: [25.35, 51.18],
+  uae: [23.42, 53.85], lebanon: [33.85, 35.86], yemen: [15.55, 48.52], sudan: [12.86, 30.22], ethiopia: [9.15, 40.49],
+  nigeria: [9.08, 8.68], kenya: [-0.02, 37.91], "south africa": [-30.56, 22.94], argentina: [-38.42, -63.62],
+  chile: [-35.68, -71.54], colombia: [4.57, -74.3], venezuela: [6.42, -66.59], poland: [51.92, 19.15],
+  netherlands: [52.13, 5.29], sweden: [60.13, 18.64], norway: [60.47, 8.47], switzerland: [46.82, 8.23],
+  greece: [39.07, 21.82], "new zealand": [-40.9, 174.89], "hong kong": [22.32, 114.17], shanghai: [31.23, 121.47],
+  bengaluru: [12.97, 77.59], bangalore: [12.97, 77.59], chennai: [13.08, 80.27], kolkata: [22.57, 88.36],
+  hyderabad: [17.39, 78.49], kashmir: [34.08, 74.8], "wall street": [40.71, -74.01], nasdaq: [40.76, -73.98],
+  "silicon valley": [37.39, -122.06], "san francisco": [37.77, -122.42], "los angeles": [34.05, -118.24],
+  california: [36.78, -119.42], texas: [31.97, -99.9], florida: [27.66, -81.52], pennsylvania: [41.2, -77.19],
+  chicago: [41.88, -87.63], "white house": [38.9, -77.04], congress: [38.89, -77.01], pentagon: [38.87, -77.06],
+  "u.s.": [37.09, -95.71], "united states": [37.09, -95.71], american: [37.09, -95.71], brussels: [50.85, 4.35],
+  "european union": [50.85, 4.35], nato: [50.88, 4.42], "united nations": [40.75, -73.97], geneva: [46.2, 6.14],
+  "the hague": [52.07, 4.3], icj: [52.09, 4.29], kyiv: [50.45, 30.52], jerusalem: [31.77, 35.21], tehran: [35.69, 51.39],
+  riyadh: [24.71, 46.68], seoul: [37.57, 126.98], taipei: [25.03, 121.57], sydney: [-33.87, 151.21],
 };
 
 const CONFLICT_KW = ["war", "attack", "bomb", "conflict", "military", "strike", "tension", "crisis", "threat", "missile", "killed", "death"];
@@ -132,9 +168,9 @@ function getMarkerType(title: string): "conflict" | "business" | "science" {
 }
 
 const MARKER_COLORS: Record<string, string> = {
-  conflict: "#ff3366",
-  business: "#00ff88",
-  science: "#4488ff",
+  conflict: "#ff5a73",
+  business: "#6ff2c0",
+  science: "#7fa8ff",
 };
 
 function getMarkerCoords(title: string): [number, number] | null {
@@ -165,21 +201,6 @@ function timeAgo(dateStr: string): string {
   } catch {
     return "";
   }
-}
-
-// ── Weather Icon (CSS-based) ─────────────────────
-
-function WeatherIcon({ condition }: { condition: string }) {
-  const lower = condition.toLowerCase();
-  let icon = "☀";
-  if (lower.includes("cloud")) icon = "☁";
-  else if (lower.includes("rain") || lower.includes("drizzle")) icon = "🌧";
-  else if (lower.includes("thunder") || lower.includes("storm")) icon = "⛈";
-  else if (lower.includes("snow")) icon = "❄";
-  else if (lower.includes("mist") || lower.includes("fog") || lower.includes("haze")) icon = "🌫";
-  else if (lower.includes("clear")) icon = "☀";
-
-  return <span className="wd-weather-icon">{icon}</span>;
 }
 
 // ── Sparkline Component ──────────────────────────
@@ -228,7 +249,7 @@ function DashboardClock() {
   }, []);
 
   const time = now.toLocaleTimeString("en-IN", { hour12: false, hour: "2-digit", minute: "2-digit" });
-  return <span className="wd-header__clock">{time} IST</span>;
+  return <span className="wd-header__clock">{time}</span>;
 }
 
 // ── News Card Component ──────────────────────────
@@ -274,29 +295,31 @@ function NewsCard({
 
 function ExpandedNews({
   article,
+  index,
+  voiceSummary,
   onClose,
 }: {
   article: Article;
+  index: number;
+  voiceSummary?: string;
   onClose: () => void;
 }) {
-  const [summary, setSummary] = useState<string>(article.description || "Loading summary...");
+  const [summary, setSummary] = useState<string>(voiceSummary || "");
 
-  // Attempt async Gemini summary
+  // Gemini summary: pushed by the backend for voice requests, fetched for clicks.
   useEffect(() => {
-    if (!article.url) return;
-    let cancelled = false;
-    fetch(`http://localhost:8765/command`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: `summarize this news article in 2 sentences: ${article.url}` }),
-    }).catch(() => {/* non-critical */});
-
-    // For now, use the description from NewsAPI
-    if (article.description && !cancelled) {
-      setSummary(article.description);
+    if (voiceSummary) {
+      setSummary(voiceSummary);
+      return;
     }
+    let cancelled = false;
+    setSummary("");
+    fetch(`${API}/news-summary?index=${index}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
+      .then((d) => !cancelled && setSummary(d.summary || article.description || ""))
+      .catch(() => !cancelled && setSummary(article.description || "Summary unavailable."));
     return () => { cancelled = true; };
-  }, [article.url, article.description]);
+  }, [index, voiceSummary, article.description]);
 
   return (
     <motion.div
@@ -318,7 +341,7 @@ function ExpandedNews({
         <div className="wd-expanded__body">
           <span className="wd-expanded__source">{article.source}</span>
           <h2 className="wd-expanded__title">{article.title}</h2>
-          <p className="wd-expanded__summary">{summary}</p>
+          <p className="wd-expanded__summary">{summary || "Summarizing…"}</p>
           <div className="wd-expanded__footer">
             <a
               className="wd-expanded__link"
@@ -326,12 +349,12 @@ function ExpandedNews({
               target="_blank"
               rel="noopener noreferrer"
             >
-              Read Full Article →
+              Read the full article →
             </a>
             <span className="wd-expanded__time">{timeAgo(article.publishedAt)}</span>
           </div>
           <button className="wd-expanded__close" onClick={onClose}>
-            ✕ CLOSE
+            Close
           </button>
         </div>
       </div>
@@ -343,7 +366,7 @@ function ExpandedNews({
 
 function MarketRow({ market }: { market: MarketItem }) {
   const isPositive = market.changePercent >= 0;
-  const color = isPositive ? "#00ff88" : "#ff3366";
+  const color = isPositive ? "#6ff2c0" : "#ff5a73";
   const arrow = isPositive ? "▲" : "▼";
 
   // Format value
@@ -369,31 +392,32 @@ function MarketRow({ market }: { market: MarketItem }) {
 //  MAIN DASHBOARD COMPONENT
 // ══════════════════════════════════════════════════
 
-export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboardProps) {
+export function WorldDashboard({ isOpen, expandedIndex, expandedSummary, onClose }: WorldDashboardProps) {
   const [data, setData] = useState<WorldData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
   const [localExpanded, setLocalExpanded] = useState<number | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const marketTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Sync expanded index from voice commands
   useEffect(() => {
-    if (expandedIndex !== null) {
-      setLocalExpanded(expandedIndex);
-    }
-  }, [expandedIndex]);
+    setLocalExpanded(expandedIndex);
+  }, [expandedIndex, expandedSummary]);
 
   // Fetch world data
   const fetchData = useCallback(async () => {
     try {
-      const resp = await fetch("http://localhost:8765/world-data");
-      if (resp.ok) {
-        const json: WorldData = await resp.json();
-        setData(json);
-        setLoading(false);
-      }
+      const resp = await fetch(`${API}/world-data`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json: WorldData = await resp.json();
+      setData(json);
+      setFailed(false);
     } catch (e) {
       console.error("[WorldDashboard] Fetch error:", e);
+      setFailed(true);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -417,7 +441,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
 
     marketTimerRef.current = setInterval(async () => {
       try {
-        const resp = await fetch("http://localhost:8765/world-data");
+        const resp = await fetch(`${API}/world-data`);
         if (resp.ok) {
           const json: WorldData = await resp.json();
           setData((prev) => prev ? { ...prev, markets: json.markets } : json);
@@ -453,7 +477,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
     if (!data?.news) return [];
     return data.news
       .map((article, i) => {
-        const coords = getMarkerCoords(article.title);
+        const coords = getMarkerCoords(`${article.title} ${article.description || ""}`);
         if (!coords) return null;
         const type = getMarkerType(article.title);
         return {
@@ -489,20 +513,18 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
         id="world-dashboard"
       >
         {/* Scanline overlay */}
-        <div className="wd-scanline" />
 
         {/* ── Header ── */}
         <header className="wd-header">
           <div className="wd-header__left">
-            <span className="wd-header__diamond">◆</span>
-            <span className="wd-header__title">W O R L D &nbsp; I N T E L L I G E N C E</span>
+            <span className="wd-header__title">World Intelligence</span>
           </div>
           <div className="wd-header__right">
             {weather && (
               <div className="wd-header__weather">
-                <WeatherIcon condition={weather.condition} />
                 <span className="wd-header__weather-city">{weather.city}</span>
-                <span className="wd-header__weather-temp">{weather.temp}°C</span>
+                <span className="wd-header__weather-temp">{Math.round(weather.temp)}°</span>
+                <span className="wd-header__weather-cond">{weather.condition}</span>
               </div>
             )}
             <DashboardClock />
@@ -532,7 +554,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
               >
                 <DashMapDefaults />
                 <TileLayer
-                  url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+                  url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}" /* keyless dark tiles (CARTO now requires an API key) */
                   attribution=""
                 />
                 {markers.map((m) => (
@@ -561,21 +583,20 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                 ))}
               </MapContainer>
             </DashboardMapErrorBoundary>
-            <div className="wd-map__label">GLOBAL INTELLIGENCE OVERLAY</div>
 
             {/* Map legend */}
             <div className="wd-map__legend">
               <span className="wd-map__legend-item">
                 <span className="wd-map__legend-dot" style={{ background: "#ff3366" }} />
-                CONFLICT
+                Conflict
               </span>
               <span className="wd-map__legend-item">
                 <span className="wd-map__legend-dot" style={{ background: "#00ff88" }} />
-                ECONOMY
+                Economy
               </span>
               <span className="wd-map__legend-item">
                 <span className="wd-map__legend-dot" style={{ background: "#4488ff" }} />
-                SCIENCE
+                Science
               </span>
             </div>
           </div>
@@ -585,17 +606,20 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
             {/* Top Headlines */}
             <div className="wd-headlines">
               <div className="wd-section-header">
-                <span className="wd-section-label">◆ TOP HEADLINES</span>
-                <span className="wd-section-count">{news.length} STORIES</span>
+                <span className="wd-section-label">Top headlines</span>
+                <span className="wd-section-count">{news.length} stories</span>
               </div>
+              <WidgetBoundary label="Headlines">
               <div className="wd-cards-row">
-                {loading ? (
+                {!loading && news.length === 0 ? (
+                  <div className="wd-unavailable">{failed ? "News feed offline" : "No headlines right now"}</div>
+                ) : loading ? (
                   <div className="wd-loading">
                     <motion.span
                       animate={{ opacity: [0.3, 1, 0.3] }}
                       transition={{ duration: 1.5, repeat: Infinity }}
                     >
-                      LOADING INTELLIGENCE...
+                      Loading…
                     </motion.span>
                   </div>
                 ) : (
@@ -609,6 +633,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                   ))
                 )}
               </div>
+              </WidgetBoundary>
             </div>
 
             {/* Bottom Row: Markets + Sports */}
@@ -616,32 +641,38 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
               {/* Markets */}
               <div className="wd-markets">
                 <div className="wd-section-header">
-                  <span className="wd-section-label">◆ MARKETS</span>
+                  <span className="wd-section-label">Markets</span>
                   <motion.span
                     className="wd-live-dot"
                     animate={{ opacity: [1, 0.2, 1] }}
                     transition={{ duration: 1.5, repeat: Infinity }}
                   >
-                    ● LIVE
+                    Live
                   </motion.span>
                 </div>
-                <div className="wd-markets__list">
-                  {["nifty", "sensex", "btc"].map((key) => {
-                    const m = markets[key];
-                    return m ? (
-                      <MarketRow key={key} market={m} />
-                    ) : null;
-                  })}
-                </div>
+                <WidgetBoundary label="Markets">
+                  <div className="wd-markets__list">
+                    {["nifty", "sensex", "btc"].map((key) => {
+                      const m = markets[key];
+                      return m && m.value ? (
+                        <MarketRow key={key} market={m} />
+                      ) : (
+                        <div key={key} className="wd-unavailable wd-unavailable--row">{key === "btc" ? "BTC" : key[0].toUpperCase() + key.slice(1)} · no data</div>
+                      );
+                    })}
+                  </div>
+                </WidgetBoundary>
               </div>
 
               {/* Sports */}
               <div className="wd-sports">
                 <div className="wd-section-header">
-                  <span className="wd-section-label">◆ SPORTS</span>
-                  <span className="wd-section-count">{sports.length} ITEMS</span>
+                  <span className="wd-section-label">Sports</span>
+                  <span className="wd-section-count">{sports.length} stories</span>
                 </div>
+                <WidgetBoundary label="Sports">
                 <div className="wd-sports__list">
+                  {sports.length === 0 && !loading && <div className="wd-unavailable">Sports feed unavailable</div>}
                   {sports.slice(0, 4).map((article, i) => (
                     <motion.div
                       key={`sport-${i}`}
@@ -655,6 +686,7 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
                     </motion.div>
                   ))}
                 </div>
+                </WidgetBoundary>
               </div>
             </div>
           </div>
@@ -664,22 +696,26 @@ export function WorldDashboard({ isOpen, expandedIndex, onClose }: WorldDashboar
         <div className="wd-ticker">
           <div className="wd-ticker__track">
             {[...news, ...sports].map((a, i) => (
-              <span key={i} className="wd-ticker__item">◆ {a.title}</span>
+              <span key={i} className="wd-ticker__item">{a.title}</span>
             ))}
             {/* Duplicate for seamless loop */}
             {[...news, ...sports].map((a, i) => (
-              <span key={`dup-${i}`} className="wd-ticker__item">◆ {a.title}</span>
+              <span key={`dup-${i}`} className="wd-ticker__item">{a.title}</span>
             ))}
           </div>
         </div>
 
         {/* ── Expanded News Overlay ── */}
         <AnimatePresence>
-          {localExpanded !== null && news[localExpanded] && (
-            <ExpandedNews
-              article={news[localExpanded]}
-              onClose={() => setLocalExpanded(null)}
-            />
+          {localExpanded !== null && news.at(localExpanded) && (
+            <WidgetBoundary label="Story">
+              <ExpandedNews
+                article={news.at(localExpanded)!}
+                index={localExpanded}
+                voiceSummary={localExpanded === expandedIndex ? expandedSummary : undefined}
+                onClose={() => setLocalExpanded(null)}
+              />
+            </WidgetBoundary>
           )}
         </AnimatePresence>
       </motion.div>

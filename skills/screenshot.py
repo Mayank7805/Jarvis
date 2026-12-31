@@ -1,157 +1,115 @@
 """
-skills/screenshot.py — Screenshot & Screen Reading Skill
+skills/screenshot.py — Screenshots and screen understanding (Gemini Vision).
 
-Captures the screen using ``mss`` and optionally sends the image to
-Gemini Vision (gemini-2.0-flash) for AI-powered screen reading.
-
-Dependencies:
-    pip install mss Pillow
-
-Screenshots are saved to ``data/screenshots/`` with ISO-timestamp names.
+take_screenshot()           -> saves PNG to data/screenshots, returns path
+read_screen(question)       -> captures the screen and asks Gemini Vision.
+    "read my screen", "what's on my screen", "solve the question on screen",
+    "explain this error", "screen pe kya hai" all land here via the planner.
 """
 
+from __future__ import annotations
+
 import io
-import os
+import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
-import mss
-from PIL import Image
-from google import genai
-from google.genai import types
+from core.agent.registry import ToolResult
+from core.config import PROJECT_ROOT
 
-from skills.base_skill import BaseSkill
+log = logging.getLogger(__name__)
+SCREENSHOTS_DIR = PROJECT_ROOT / "data" / "screenshots"
+_KEEP = 30  # keep only the newest N screenshots
+
+SCREEN_WORDS = r"(screen|monitor|display|window)"
+READ_SCREEN_RE = re.compile(
+    rf"\b(read|see|look at|check|what'?s on|what is on|describe|analy[sz]e|explain|summari[sz]e|solve|answer"
+    rf"|translate|debug|fix)\b.*\b{SCREEN_WORDS}\b"
+    rf"|\b{SCREEN_WORDS}\b.*\b(pe|par)\b.*\b(kya|dekho|padho|solve|batao)\b"
+    rf"|\bon (my |the )?{SCREEN_WORDS}\b.*\?$",
+    re.I,
+)
+SCREENSHOT_RE = re.compile(r"\b(take|capture|grab|save)\b.*\b(screenshot|screen ?shot|screen capture)\b|^screenshot\b|\bscreenshot (lo|le lo|lelo)\b", re.I)
 
 
-# Default screenshots directory
-SCREENSHOTS_DIR = Path("data") / "screenshots"
+def _grab() -> "Image.Image":
+    import mss
+    from PIL import Image
+    with mss.mss() as sct:
+        raw = sct.grab(sct.monitors[1])
+        return Image.frombytes("RGB", raw.size, raw.rgb)
 
 
-class ScreenshotSkill(BaseSkill):
-    """Takes screenshots and can describe screen contents via Gemini Vision."""
-
-    def __init__(self, screenshots_dir: str | Path | None = None) -> None:
-        self._screenshots_dir = Path(screenshots_dir) if screenshots_dir else SCREENSHOTS_DIR
-        self._screenshots_dir.mkdir(parents=True, exist_ok=True)
-
-    @property
-    def name(self) -> str:
-        return "Screenshot"
-
-    @property
-    def keywords(self) -> list[str]:
-        return [
-            "screenshot", "screen", "read screen",
-            "what's on screen", "capture",
-        ]
-
-    def execute(self, query: str) -> str:
-        """Take a screenshot and optionally read the screen content."""
-        q = query.lower()
-
-        # Determine if user wants screen *reading* (AI) or just a capture
-        wants_read = any(
-            phrase in q
-            for phrase in ("read screen", "what's on screen", "what is on screen",
-                           "describe screen", "analyze screen", "look at screen")
-        )
-
-        screenshot_path = self._take_screenshot()
-        if screenshot_path is None:
-            return "Sorry, I couldn't take a screenshot."
-
-        if wants_read:
-            return self._read_screen(screenshot_path, query)
-
-        return f"Screenshot saved to {screenshot_path.name}."
-
-    # ── Screenshot Capture ─────────────────────
-
-    def _take_screenshot(self) -> Path | None:
-        """
-        Capture the primary monitor using mss and save as PNG.
-
-        Returns the path to the saved file, or None on failure.
-        """
+def _prune() -> None:
+    shots = sorted(SCREENSHOTS_DIR.glob("screenshot_*.png"))
+    for old in shots[:-_KEEP]:
         try:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"screenshot_{timestamp}.png"
-            filepath = self._screenshots_dir / filename
+            old.unlink()
+        except OSError:
+            pass
 
-            with mss.mss() as sct:
-                # Grab the primary monitor (index 1; 0 is all monitors combined)
-                monitor = sct.monitors[1]
-                raw = sct.grab(monitor)
 
-                # mss provides .rgb for direct RGB byte data
-                img = Image.frombytes("RGB", raw.size, raw.rgb)
-                img.save(str(filepath), "PNG")
+def phone_screenshot() -> Path | None:
+    """The screen as a compact JPEG for sending to the phone."""
+    try:
+        SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        img = _grab()
+        img.thumbnail((1600, 1600))
+        path = SCREENSHOTS_DIR / "phone_latest.jpg"
+        img.save(path, "JPEG", quality=80)
+        return path
+    except Exception as e:  # noqa: BLE001
+        log.warning("Phone screenshot failed: %s", e)
+        return None
 
-            print(f"[Screenshot] Saved: {filepath}")
-            return filepath
 
-        except Exception as e:
-            print(f"[Screenshot] Failed: {e}")
-            return None
+def take_screenshot() -> ToolResult:
+    SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    img = _grab()
+    path = SCREENSHOTS_DIR / f"screenshot_{datetime.now():%Y%m%d_%H%M%S}.png"
+    img.save(path, "PNG")
+    _prune()
+    _broadcast(path)
+    return ToolResult(True, "Screenshot saved.", data={"path": str(path)}, verified=path.exists())
 
-    # ── Gemini Vision Screen Reader ────────────
 
-    @staticmethod
-    def _read_screen(image_path: Path, query: str) -> str:
-        """
-        Send the screenshot to Gemini Vision and return the description.
+def _broadcast(path: Path) -> None:
+    try:
+        from server.event_bus import event_bus
+        event_bus.broadcast("content_update", {"type": "screenshot", "payload": {"filepath": path.name}})
+    except Exception:
+        pass
 
-        Uses the same ``google.genai`` SDK already in the project.
-        """
-        try:
 
-            api_key = os.getenv("GEMINI_API_KEY")
-            if not api_key:
-                return "I can't read the screen right now. The Gemini API key is missing."
+def build_vision_prompt(question: str, lang: str = "en") -> str:
+    q = (question or "").strip()
+    detail = bool(re.search(r"\b(detail|explain|step by step|steps|full|everything|vistar)\b", q, re.I))
+    length = "Explain clearly in up to 6 short sentences." if detail else "Answer in at most 2 short sentences."
+    task = ("If there is a question, problem or exercise visible, solve it and state the final answer first, "
+            "then a one-line reason. ") if re.search(r"\b(solve|answer|question|problem|sawal|hal)\b", q, re.I) else ""
+    lang_line = {"hi": "Reply in Hindi.", "hinglish": "Reply in Hinglish (Roman script)."}.get(lang, "Reply in English.")
+    return (f"This is a screenshot of the user's screen. The user asked: \"{q or 'What is on my screen?'}\". "
+            f"{task}{length} Plain spoken language, no markdown, no lists. {lang_line}")
 
-            client = genai.Client(api_key=api_key)
 
-            # Load the image
-            img = Image.open(image_path)
-
-            # Build the prompt
-            # Strip trigger phrases to get the user's actual question
-            clean_query = query
-            for phrase in ("read screen", "read my screen", "what's on screen",
-                           "what is on screen", "describe screen", "look at screen",
-                           "analyze screen", "capture and"):
-                clean_query = clean_query.lower().replace(phrase, "").strip()
-
-            if not clean_query or len(clean_query) < 3:
-                prompt = "Describe what you see on this screen. Be concise and voice-friendly."
-            else:
-                prompt = f"Look at this screen and {clean_query}. Be concise and voice-friendly."
-
-            # Convert image to bytes for the API
-            img_bytes = io.BytesIO()
-            img.save(img_bytes, format="PNG")
-            img_bytes.seek(0)
-
-            response = client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=[
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_bytes(
-                                data=img_bytes.read(),
-                                mime_type="image/png",
-                            ),
-                            types.Part.from_text(text=prompt),
-                        ],
-                    )
-                ],
-            )
-
-            reply = response.text.strip()
-            if not reply:
-                return "I took a screenshot but couldn't describe what's on screen."
-            return reply
-
-        except Exception as e:
-            return f"I took a screenshot but couldn't read the screen. Error: {e}"
+def read_screen(question: str = "", lang: str = "en") -> ToolResult:
+    from core.services import services
+    img = _grab()
+    SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = SCREENSHOTS_DIR / f"screenshot_{datetime.now():%Y%m%d_%H%M%S}.png"
+    img.save(path, "PNG")
+    _prune()
+    _broadcast(path)
+    # Downscale + JPEG keeps the upload small (≈150 KB) and the call fast.
+    img.thumbnail((1600, 1600))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=85)
+    try:
+        answer = services.get_gemini().vision(buf.getvalue(), build_vision_prompt(question, lang), mime_type="image/jpeg")
+    except Exception as e:
+        log.warning("Vision failed: %s", e)
+        return ToolResult(False, "I captured the screen but couldn't reach the vision model right now.")
+    if not answer:
+        return ToolResult(False, "I looked at the screen but couldn't make sense of it.")
+    return ToolResult(True, answer, data={"path": str(path)})

@@ -1,69 +1,195 @@
 # ─────────────────────────────────────────────
-# Jarvis Voice Assistant — Configuration
+# Jarvis — Configuration (validated at startup by core/config.py)
+# Secrets (API keys, passwords) go in .env, never here.
 # ─────────────────────────────────────────────
 
 assistant:
   name: "Jarvis"
 
+user:
+  name: "Mayank"
+  city: "Delhi"                  # default city for weather / briefing
+  address: "sir"                 # how Jarvis addresses you: "sir", "boss", or your name
+
 # ── Wake / Activation ───────────────────────
 activation:
   wake_words: ["hey jarvis"]
   clap_detection: true
-  clap_spike_threshold: 0.3      # amplitude threshold for a clap spike
-  clap_max_interval: 0.8         # max seconds between two claps
+  clap_spike_threshold: 0.3      # peak amplitude (0-1) that counts as a clap; raise if it false-triggers
+  clap_max_interval: 0.8         # max seconds between the two claps
+
+wake_word:
+  model_name: "hey_jarvis"
+  threshold: 0.5                 # 0-1; raise (e.g. 0.6) if it wakes by itself, lower if it misses you
+  chunk_size: 1280               # 80 ms at 16 kHz (openWakeWord frame size)
 
 # ── Audio Capture ───────────────────────────
 audio:
-  sample_rate: 16000             # Hz — required by Whisper
-  channels: 1                    # mono
-  block_size: 1024               # frames per read chunk
-  silence_threshold: 0.001       # RMS below this = silence
-  silence_duration: 0.7          # snappier end-of-speech detection
-  max_record_seconds: 20         # safety cap on recording length
+  sample_rate: 16000
+  channels: 1
+  block_size: 1024
+  silence_threshold: auto        # "auto" = calibrate from room noise at startup, or a number like 0.01
+  silence_multiplier: 3.5        # auto threshold = ambient noise x this
+  silence_duration: 0.7          # seconds of silence that ends your sentence
+  opening_pause: 1.2             # ...but after only a word or two ("Jarvis... open MetaTrader"), wait this long
+  max_record_seconds: 40         # long explanations were being cut off at 15 s
+  no_speech_timeout: 6           # give up if you don't start talking within this many seconds
+  echo_guard_ms: 500             # ignore the mic this long after Jarvis stops speaking
 
-# ── Speech-to-Text (faster-whisper) ─────────
+# ── Conversation (two-way voice mode after "Hey Jarvis") ──
+conversation:
+  barge_in: true                 # talk over Jarvis to interrupt it; it stops and listens to you
+  barge_in_ratio: 1.8            # raise (2.5) if Jarvis interrupts itself, lower (1.4) if it misses you
+  barge_in_hold_s: 0.3           # how long you must talk over it before it pauses
+  end_after_silence_s: 20        # silence that ends the conversation
+  end_after_question_s: 40       # ...when Jarvis asked you something or awaits a yes/no
+
+# ── Speech-to-Text ──────────────────────────
 stt:
-  model: "tiny.en"
+  # "cloud": Gemini transcribes each command (English + Hinglish, Hindi written in Roman script),
+  #          falling back to local Whisper below when offline / out of quota.
+  # "local": local Whisper only (offline, faster, less accurate).
+  # "groq":  Groq Whisper (fast, free for 100 requests a day), then Gemini, then local Whisper.  (default)
+  engine: "groq"
+  cloud_models: ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-2.5-flash"]   # fastest measured is used first
+  cloud_timeout_s: 10            # Gemini's minimum allowed deadline
+  # Groq Whisper model and language. "en" is right for English, Hinglish AND Hindi speech: Hindi comes
+  # out in Roman script ("Kal subah 7 baje ka alarm laga do"). null = auto-detect, which mistook
+  # Hinglish for Norwegian / Estonian. "whisper-large-v3-turbo" is the older, less accurate model.
+  groq_model: "whisper-large-v3"
+  groq_language: "en"
+  vocabulary: "Jarvis, Mayank, Bitcoin, BTC, ETH, USDT, EUR/USD, GBP/USD, USD/JPY, XAU/USD, gold, forex, crypto, bullish, bearish, candle, timeframe, stop loss, take profit, Binance, MetaTrader, Intel Core i7, VS Code, Chrome, Spotify, YouTube, WhatsApp, TV, pair the TV, turn on the TV, Google TV, Netflix, Prime Video, Hotstar"
+  # Local Whisper (offline fallback, or the only engine when engine is "local")
+  model: "tiny.en"               # fastest; transcribes Hindi speech as romanized Hinglish (tested).
+                                 # multilingual "base" was 3x slower and wrote Hindi in Urdu script.
   device: "cpu"
   compute_type: "int8"
-  beam_size: 1              # fastest; tiny model doesn't benefit from wide beams
-  no_speech_threshold: 0.6       # segments with no_speech_prob above this are discarded
+  beam_size: 1
+  cpu_threads: 8                 # i7-1360P: 8 threads ~0.5 s per command vs ~0.8 s with 4
+  no_speech_threshold: 0.6
+  language: null                 # null = auto (multilingual models only)
+  # Biases tiny.en toward Hinglish spellings; in testing "Yarmachay egg jokes now" became
+  # "Yaj mujhe ek joke sunao" while English results were unchanged. Set to null to disable.
+  initial_prompt: "Jarvis, yaar mujhe ek joke sunao. Notepad kholo aur likho. Aaj ka mausam kaisa hai? Gaana bajao. Open Chrome and play some music."
 
-# ── Wake Word (openwakeword) ────────────────
-wake_word:
-  model_name: "hey_jarvis"
-  threshold: 0.5                 # confidence threshold for detection
-  chunk_size: 1280               # frames per prediction (80 ms at 16 kHz)
-
-# ── Beep Feedback ──────────────────────────
 beep:
-  frequency: 880                 # Hz
-  duration: 0.1                  # seconds
-  volume: 0.5                    # 0.0 – 1.0
+  frequency: 880
+  duration: 0.08
+  volume: 0.4
 
-# ── Text-to-Speech (edge-tts) ─────────────
+# ── Text-to-Speech (edge-tts, falls back to Windows SAPI offline) ──
 tts:
-  voice: "en-US-GuyNeural"       # deep, calm, professional
-  rate: "+10%"                   # slightly faster than default
-  volume: "+0%"                  # no volume adjustment
+  # English replies: Ava (female, conversational). Hindi and Hinglish replies are written with the
+  # Hindi words in Devanagari and read by Swara, a native Hindi voice (female), so they sound clear;
+  # the HUD and Telegram still show them in Roman Hinglish. hindi_voice: "" = Ava reads them in Roman.
+  # "en-US-AvaMultilingualNeural" sounds alike but took ~4 s to start on new sentences, against ~1.5 s
+  # (31 Dec 2026); "en-IE-EmilyNeural" timed out on most of them.
+  voice: "en-US-AvaNeural"
+  hindi_voice: "hi-IN-SwaraNeural"
+  offline_voice: "Heera"         # Windows "Microsoft Heera - English (India)", used when offline
+  rate: "+5%"
+  volume: "+0%"
 
-# ── LLM Brain ─────────────────────────────
+# ── LLM ─────────────────────────────────────
 llm:
-  local_model: "phi3.5"
-  api_model: "gemini-2.5-flash"
-  max_history: 10
-  internet_keywords:
-    - search
-    - weather
-    - news
-    - latest
-    - today
-    - current price
-    - who won
-    - score
+  local_model: "phi3.5"          # Ollama model used when offline / all cloud models out of quota
+  # Main brain (chat + agent) when GROQ_API_KEY is set: ~1,000 requests/day per model on the free tier.
+  # Tried in order; a model on 429/limits cools down and the next is used. Then Gemini, then Ollama.
+  groq_models:
+    - "qwen/qwen3.8-27b"         # ~1.1 s to first word, says its plan aloud (measured 27 Nov 2026)
+    - "openai/gpt-oss-120b"      # strongest, but ~2.7 s to first word (reasons first)
+    - "openai/gpt-oss-20b"       # fastest (~0.9 s), smallest
+  # Gemini: backup brain + vision ("read my screen", charts) + Google-grounded web_lookup
+  gemini_models:                 # tried in order; dead (404) models are skipped automatically
+    - "gemini-2.5-flash"
+    - "gemini-flash-lite-latest"
+    - "gemini-3.1-flash-lite"
+  vision_models:                 # used for "read my screen"
+    - "gemini-2.5-flash"
+    - "gemini-flash-latest"
+    - "gemini-flash-lite-latest"
+  request_timeout_s: 12
+  max_history: 10                # conversation turns kept in context
 
-# ── Skills Engine ─────────────────────────
+# ── Agent (think → act → observe loop) ──────
+agent:
+  enabled: true                  # false = old one-shot planner
+  max_steps: 25                  # tool calls per request (UI tasks read + click a lot)
+  max_seconds: 180               # time budget per request
+  thinking_budget: 0             # Gemini 2.5 thinking tokens per turn (0 fastest; 512 smarter planning)
+  # Autonomy guardrails (open-ended requests). Hitting any limit stops the task and reports it.
+  max_model_calls: 20            # model requests per task: the cost limit on the free tiers
+  max_files: 20                  # distinct files one task may create, change or move
+  max_retries: 3                 # failed attempts in a row before giving up
+  dry_run: false                 # true = every task is simulated (read-only tools still run)
+  allow_skill_creation: true     # may write new skills (sandbox-tested; kept only when you say "keep that skill")
+  confidence_threshold: 0.6      # keyword skills below this confidence hand the request to the agent
+
+# ── You stay in charge while Jarvis drives the PC ──
+control:
+  takeover: true                 # move the mouse / press a key while Jarvis clicks or types: it stops at once
+  takeover_move_px: 30           # how far you must move the mouse (raise if a bumped touchpad stops it)
+  escape_twice: true             # Esc Esc in any app stops Jarvis: speech, a task or a countdown
+  pause_before_send_s: 3         # after "yes" to send / delete / order / shut down: seconds to say "stop" (0 = off)
+  cursor_speed: smooth           # smooth | fast | instant: how Jarvis moves the pointer
+
+# ── Skills ──────────────────────────────────
 skills:
-  enabled: true
   notes_file: "data/notes.txt"
   screenshots_dir: "data/screenshots"
+  file_search_folders:           # "pull up my ML notes" searches these
+    - "~/OneDrive/Documents"
+    - "~/OneDrive/Desktop"
+  file_search_extensions: [".txt", ".md", ".py", ".ipynb", ".pdf", ".docx"]
+  projects_root: "~/OneDrive/Desktop/Mayank/Project"   # each sub-folder is a project
+  projects: {}                   # e.g. myapp: {path: "C:/code/myapp", start_command: "npm run dev"}
+
+# ── Proactive intelligence ──────────────────
+proactive:
+  enabled: true
+  check_interval_s: 60
+  battery_low: 20
+  battery_critical: 10
+  ram_high: 90
+  cpu_high: 85
+  break_reminder_minutes: 90
+  briefing_after_hour: 5         # first launch after this hour each day gets the morning briefing
+  routine_suggestions: true
+
+# ── Markets (forex + crypto predictions) ────
+market:
+  enabled: true
+  predictor_url: "http://127.0.0.1:8800"   # your prediction service; contract in docs/PREDICTOR_API.md
+  timeout_s: 15
+  default_timeframe: "1h"        # used when you don't say one
+  watch_interval_min: 15         # how often the watchlist is re-checked in the background
+  alert_confidence: 0.7          # alert when a signal is at least this confident (or when it flips)
+  watchlist_file: "data/watchlist.json"
+  # Orders ("buy bitcoin", "take this trade") always ask for a "yes" first. Keep this false until your
+  # service's /order endpoint is tested on a demo account. The stand-in service only paper-trades.
+  trading_enabled: false
+
+# ── Telegram (Jarvis on your phone) ─────────
+# Needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env; setup: python -m skills.telegram_bot --setup
+telegram:
+  enabled: true
+  allow_commands: true           # message the bot like you talk to Jarvis; confirmations are answered with "yes"
+  forward_alerts: ["market", "battery_critical"]   # proactive alerts also sent to your phone
+  daily_report_hour: 21          # market report every day after this hour (null to turn off)
+  voice_replies: true            # a voice note gets a voice note back (plus the text)
+  screenshot_after_tasks: true   # after a task on the PC screen, a screenshot of the result is sent
+  keep_awake: true               # keep the PC from sleeping while Jarvis runs (screen can still turn off)
+  allow_remote_unlock: false     # doors / locks / gates from the phone: off for safety
+
+# ── TV (any Google TV / Android TV on the WiFi the PC is on) ─────
+# Jarvis finds TVs by itself. Pair each one once: say "pair the TV", then read out the code it shows.
+tv:
+  enabled: true
+  auto_discover: true            # look for TVs whenever the PC joins a network; a new TV is announced
+  streaming_on_tv: true          # with a TV on this WiFi, "open Netflix" / "play X on Prime" go to the TV
+  host: null                     # force one TV's IP; null = found by itself (and again if its address changes)
+  apps: {}                       # extra apps: spoken name -> Android package (the id= part of the app's Play Store link)
+
+server:
+  host: "127.0.0.1"              # local only; the API can control your PC
+  port: 8765

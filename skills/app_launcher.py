@@ -1,213 +1,161 @@
 """
-skills/app_launcher.py — Application Launcher Skill
+skills/app_launcher.py — Open applications safely and verify they opened.
 
-Opens desktop applications on Windows by fuzzy-matching the app name
-from the user's query against a known dictionary of app → executable
-mappings.
-
-Uses ``subprocess.Popen()`` to launch without blocking the assistant,
-and ``difflib.get_close_matches()`` for fuzzy matching (no extra deps).
+No model-generated shell: names are resolved against a known map, then the
+Start-menu shortcuts (.lnk), then the App Paths registry via os.startfile.
+After launching we wait for a matching window so a following "type ..." step
+lands in the right place.
 """
 
+from __future__ import annotations
+
 import difflib
+import logging
 import os
+import re
 import subprocess
+from pathlib import Path
 
-from skills.base_skill import BaseSkill
+from core.agent.registry import ToolResult
+from skills.system_control import focus_window
 
+log = logging.getLogger(__name__)
 
-# ──────────────────────────────────────────────
-#  Known Applications → Executable Paths
-# ──────────────────────────────────────────────
-
-APP_MAP: dict[str, str] = {
-    "chrome":          "chrome.exe",
-    "google chrome":   "chrome.exe",
-    "brave":           "brave.exe",
-    "firefox":         "firefox.exe",
-    "edge":            "msedge.exe",
-    "vs code":         "code",
-    "vscode":          "code",
-    "visual studio code": "code",
-    "spotify":         os.path.expandvars(
-        r"%APPDATA%\Spotify\Spotify.exe"
-    ),
-    "notepad":         "notepad.exe",
-    "file explorer":   "explorer.exe",
-    "explorer":        "explorer.exe",
-    "calculator":      "calc.exe",
-    "calc":            "calc.exe",
-    "task manager":    "taskmgr.exe",
-    "terminal":        "wt.exe",
-    "windows terminal": "wt.exe",
-    "cmd":             "cmd.exe",
-    "command prompt":  "cmd.exe",
-    "powershell":      "powershell.exe",
-    "word":            "winword.exe",
-    "microsoft word":  "winword.exe",
-    "excel":           "excel.exe",
-    "microsoft excel": "excel.exe",
-    "powerpoint":      "powerpnt.exe",
-    "paint":           "mspaint.exe",
-    "snipping tool":   "snippingtool.exe",
-    "settings":        "ms-settings:",
-    "control panel":   "control.exe",
+# name -> (launch target, window-title hint for verification)
+APP_MAP: dict[str, tuple[str, str]] = {
+    "notepad": ("notepad.exe", "Notepad"),
+    "calculator": ("calc.exe", "Calculator"),
+    "paint": ("mspaint.exe", "Paint"),
+    "file explorer": ("explorer.exe", "File Explorer"),
+    "explorer": ("explorer.exe", "File Explorer"),
+    "task manager": ("taskmgr.exe", "Task Manager"),
+    "terminal": ("wt.exe", "Terminal"),
+    "command prompt": ("cmd.exe", "Command Prompt"),
+    "cmd": ("cmd.exe", "cmd"),
+    "powershell": ("powershell.exe", "PowerShell"),
+    "chrome": ("chrome.exe", "Chrome"),
+    "google chrome": ("chrome.exe", "Chrome"),
+    "edge": ("msedge.exe", "Edge"),
+    "brave": ("brave.exe", "Brave"),
+    "firefox": ("firefox.exe", "Firefox"),
+    "vs code": ("code", "Visual Studio Code"),
+    "vscode": ("code", "Visual Studio Code"),
+    "visual studio code": ("code", "Visual Studio Code"),
+    "word": ("winword.exe", "Word"),
+    "excel": ("excel.exe", "Excel"),
+    "powerpoint": ("powerpnt.exe", "PowerPoint"),
+    "spotify": ("spotify:", "Spotify"),
+    "settings": ("ms-settings:", "Settings"),
+    "camera": ("microsoft.windows.camera:", "Camera"),
+    "photos": ("ms-photos:", "Photos"),
+    "store": ("ms-windows-store:", "Store"),
+    "snipping tool": ("snippingtool.exe", "Snipping"),
+    "control panel": ("control.exe", "Control Panel"),
+    "whatsapp": ("whatsapp:", "WhatsApp"),
+    "vlc": ("vlc.exe", "VLC"),
 }
 
+# Hindi/Hinglish names people actually say
+ALIASES = {"notepad ko": "notepad", "calc": "calculator", "browser": "chrome", "code": "vs code",
+           "file manager": "file explorer", "my computer": "file explorer", "this pc": "file explorer"}
 
-class AppLauncherSkill(BaseSkill):
-    """Opens desktop applications by fuzzy-matching the app name."""
+_SAFE_NAME = re.compile(r"^[\w .+&'-]{1,60}$", re.UNICODE)
 
-    @property
-    def name(self) -> str:
-        return "App Launcher"
 
-    @property
-    def keywords(self) -> list[str]:
-        return ["open", "launch", "start", "run"]
+def _start_menu_shortcuts() -> dict[str, Path]:
+    roots = [Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
+             Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft/Windows/Start Menu/Programs"]
+    found: dict[str, Path] = {}
+    for root in roots:
+        if root.exists():
+            for lnk in root.rglob("*.lnk"):
+                found.setdefault(lnk.stem.lower(), lnk)
+    return found
 
-    def execute(self, query: str) -> str:
-        """Parse app name from query and launch it."""
-        import re
 
-        q_lower = query.lower()
+_shortcut_cache: dict[str, Path] | None = None
 
-        # Detect if user wants to type/write after opening
-        has_write_intent = bool(re.search(r'\band\s+(write|type)\b', q_lower))
 
-        # Strip everything after " and " to isolate the app name
-        clean_query = re.split(r'\s+and\s+', query, maxsplit=1)[0]
+def resolve_app(name: str) -> tuple[str, str, str] | None:
+    """Return (canonical name, target, window hint) or None."""
+    global _shortcut_cache
+    n = re.sub(r"\b(app|application|the|please|for me|ko|kholo|open)\b", " ", name.lower())
+    n = re.sub(r"\s+", " ", n).strip(" .")
+    n = ALIASES.get(n, n)
+    if n in APP_MAP:
+        return n, *APP_MAP[n]
+    close = difflib.get_close_matches(n, APP_MAP.keys(), n=1, cutoff=0.75)
+    if close:
+        return close[0], *APP_MAP[close[0]]
+    if _shortcut_cache is None:
+        _shortcut_cache = _start_menu_shortcuts()
+    if n in _shortcut_cache:
+        return n, str(_shortcut_cache[n]), n
+    close = difflib.get_close_matches(n, _shortcut_cache.keys(), n=1, cutoff=0.7)
+    if close:
+        return close[0], str(_shortcut_cache[close[0]]), close[0]
+    partial = [k for k in _shortcut_cache if n and n in k]
+    if partial:
+        k = min(partial, key=len)
+        return k, str(_shortcut_cache[k]), n
+    return None
 
-        app_name = self._extract_app_name(clean_query)
-        if not app_name:
-            return "Which application would you like me to open?"
 
-        # Direct match first
-        exe = APP_MAP.get(app_name)
-
-        # Fuzzy match if no direct hit
-        if exe is None:
-            close = difflib.get_close_matches(
-                app_name, APP_MAP.keys(), n=1, cutoff=0.5
-            )
-            if close:
-                matched = close[0]
-                exe = APP_MAP[matched]
-                app_name = matched  # use the canonical name for response
-            else:
-                # LLM Fallback (Layer 2)
-                try:
-                    import yaml
-                    from google import genai
-                    from google.genai import types
-
-                    api_model = "gemini-2.5-flash"
-                    try:
-                        config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "jarvis.yaml")
-                        with open(config_path, "r", encoding="utf-8") as f:
-                            config = yaml.safe_load(f)
-                            api_model = config.get("llm", {}).get("api_model", "gemini-2.5-flash")
-                    except Exception:
-                        pass
-
-                    api_key = os.getenv("GEMINI_API_KEY")
-                    if not api_key:
-                        raise ValueError("GEMINI_API_KEY not found in environment.")
-
-                    client = genai.Client(api_key=api_key)
-                    system_prompt = (
-                        "You are a Windows 11 command expert. \n"
-                        "Return ONLY a single executable shell command. \n"
-                        "No explanation. No markdown. Just the command."
-                    )
-                    user_prompt = f"Generate Windows shell command to: {query}"
-
-                    response = client.models.generate_content(
-                        model=api_model,
-                        contents=user_prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_prompt,
-                        )
-                    )
-                    cmd = response.text.strip()
-
-                    # Clean markdown code fences if any
-                    if cmd.startswith("```"):
-                        lines = cmd.splitlines()
-                        if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].startswith("```"):
-                            cmd = "\n".join(lines[1:-1]).strip()
-                    cmd = cmd.strip('`').strip()
-
-                    cmd_lower = cmd.lower()
-                    if any(danger in cmd_lower for danger in ["del", "format", "rm"]):
-                        return "That seems risky, I won't do that."
-
-                    subprocess.Popen(
-                        cmd,
-                        shell=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    return "Done, executing your request."
-                except Exception as e:
-                    print(f"Fallback execution error: {e}")
-                    return "Sorry, I couldn't figure that out."
-
-        result = self._launch(app_name, exe)
-
-        if has_write_intent:
-            result += " Note: I can open apps but can't type inside them yet."
-
-        return result
-
-    # ── Helpers ─────────────────────────────────
-
-    @staticmethod
-    def _extract_app_name(query: str) -> str:
-        """
-        Strip the trigger verb to isolate the app name.
-
-        Examples:
-            "open Google Chrome"   → "google chrome"
-            "launch VS Code"      → "vs code"
-            "start task manager"  → "task manager"
-        """
-        q = query.lower().strip()
-
-        # Remove leading trigger words
-        for prefix in ("open ", "launch ", "start ", "run ", "please "):
-            if q.startswith(prefix):
-                q = q[len(prefix):]
-
-        # Strip trailing filler
-        for suffix in (" please", " for me", " app", " application"):
-            if q.endswith(suffix):
-                q = q[: -len(suffix)]
-
-        return q.strip()
-
-    @staticmethod
-    def _launch(app_name: str, exe_path: str) -> str:
-        """
-        Launch the executable via subprocess.Popen().
-
-        Uses shell=True so Windows can resolve exe names via PATH and
-        handle protocol URIs like ``ms-settings:``.
-        """
+def open_app(name: str, wait_for_window: bool = True) -> ToolResult:
+    if not _SAFE_NAME.match(name or ""):
+        return ToolResult(False, "That app name doesn't look right.")
+    if re.search(r"\bworld ?monitor\b", name, re.I):     # Jarvis's own panel, not a Windows app
         try:
-            if exe_path.endswith(":"):
-                # Protocol URI (e.g. ms-settings:)
-                os.startfile(exe_path)
-            else:
-                subprocess.Popen(
-                    exe_path,
-                    shell=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            return f"Opening {app_name}."
+            from server.event_bus import event_bus
+            event_bus.broadcast("monitor_panel", {"open": True})
+        except Exception:
+            pass
+        return ToolResult(True, "The World Monitor is open on Jarvis's screen.")
+    resolved = resolve_app(name)
+    if resolved is None:
+        # Last resort: let Windows resolve a bare exe name via App Paths (no shell parsing).
+        target, label, hint = name.strip() + ("" if name.endswith(".exe") else ".exe"), name, name
+    else:
+        label, target, hint = resolved
+        if label in APP_MAP:
+            label = hint  # properly cased display name: "Notepad", "Visual Studio Code"
+    try:
+        if target == "code":
+            subprocess.Popen("code", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fixed literal
+        else:
+            os.startfile(target)
+    except OSError:
+        return ToolResult(False, f"I couldn't find {name} on this PC.")
+    if not wait_for_window:
+        return ToolResult(True, f"Opening {label}.")
+    ok = focus_window(hint, timeout=7)
+    return ToolResult(True, f"Opened {label}." if ok else f"Launched {label}, but I couldn't confirm its window.",
+                      verified=ok, data={"window": hint})
 
-        except FileNotFoundError:
-            return f"I couldn't find {app_name} on this system."
-        except Exception as e:
-            return f"Failed to open {app_name}. Error: {e}"
+
+def open_url(url: str) -> ToolResult:
+    import webbrowser
+    if not re.match(r"^https?://", url):
+        if re.match(r"^[\w.-]+\.[a-z]{2,}(/.*)?$", url, re.I):
+            url = "https://" + url
+        else:
+            return ToolResult(False, "That doesn't look like a web address.")
+    webbrowser.open(url)
+    return ToolResult(True, f"Opened {re.sub(r'^https?://(www\\.)?', '', url).split('/')[0]}.")
+
+
+def web_search(query: str, site: str | None = None, open_in_browser: bool = False) -> ToolResult:
+    """Research on Jarvis's own screen by default; Chrome only when the user explicitly asks for it."""
+    import webbrowser
+    from urllib.parse import quote_plus
+    youtube = bool(site and "youtube" in site.lower())
+    if open_in_browser:
+        url = (f"https://www.youtube.com/results?search_query={quote_plus(query)}" if youtube
+               else f"https://www.google.com/search?q={quote_plus(query)}")
+        webbrowser.open(url)
+        return ToolResult(True, f"Opened the search for {query} in the browser.")
+    if youtube:
+        from skills.monitor import show_in_monitor
+        return show_in_monitor(youtube_search=query)
+    from skills.research import web_research
+    return web_research(query)

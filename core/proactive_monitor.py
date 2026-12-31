@@ -1,412 +1,264 @@
 """
-core/proactive_monitor.py — Proactive Context Monitor
+core/proactive_monitor.py — Background alerts and suggestions.
 
-Runs in a background daemon thread.  Checks system conditions every
-60 seconds and speaks alerts via TTS when thresholds are breached.
-
-Features:
-  • Per-alert cooldown system to prevent spam
-  • Conversation-aware — never interrupts active speech or conversation
-  • Queue-and-retry — if busy, retries after 30 seconds
-  • WebSocket broadcast for every alert (UI banner)
-  • Time-based check-ins (morning, afternoon, evening)
-  • Break reminder after 3+ hours of continuous use
+  * battery / RAM / CPU alerts with per-type cooldowns
+  * break reminder after N minutes of continuous activity
+  * once-a-day morning briefing
+  * routine suggestions learned from ChromaDB ("You usually check git status around now")
+  * coding mode: only critical alerts are spoken; others show as a HUD banner
+  * never interrupts: waits while Jarvis speaks, a conversation is active, or the
+    user spoke in the last 20 s. Stale alerts are dropped, not replayed later.
 """
 
-import time
+from __future__ import annotations
+
 import logging
 import threading
+import time
+from dataclasses import dataclass
 from datetime import datetime
 
 import psutil
 
-logger = logging.getLogger(__name__)
+from core.audio_state import audio_state
+from core.config import ProactiveCfg
+from core.speech import ALERT, CRITICAL
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Alert:
+    kind: str
+    message: str
+    severity: str = "info"     # info | warning | critical
+    created: float = 0.0
+    ttl: float = 600
 
 
 class ProactiveMonitor:
-    """
-    Background monitor that checks system state and speaks proactive
-    alerts through TTS when conditions warrant.
+    COOLDOWNS = {"battery_low": 900, "battery_critical": 300, "battery_full": 6 * 3600, "ram_high": 900,
+                 "cpu_high": 900, "break": 0, "routine": 3 * 3600, "late_night": 4 * 3600}
 
-    Args:
-        tts:          The TTS engine instance (must have .speak() and .is_speaking).
-        event_bus:    The EventBus singleton for WebSocket broadcasts.
-        jarvis_state: Shared dict with conversation-awareness flags:
-                      {"is_speaking", "is_listening", "in_conversation", "conversation_start"}
-    """
-
-    def __init__(self, tts, event_bus, jarvis_state: dict) -> None:
+    def __init__(self, cfg: ProactiveCfg, tts, event_bus, user_name: str = "Mayank", city: str = "Delhi") -> None:
+        self.cfg = cfg
         self.tts = tts
-        self.event_bus = event_bus
-        self.jarvis_state = jarvis_state
+        self.bus = event_bus
+        self.name = user_name
+        self.city = city
+        self._last: dict[str, float] = {}
+        self._queue: list[Alert] = []
+        self._qlock = threading.Lock()
+        self._stop = threading.Event()
+        self._cpu_streak = 0
+        self._active_since = time.time()
+        self._last_input_check = time.time()
+        self._market_last = 0.0
+        self._market_busy = False
+        self._report_busy = False
 
-        # Cooldown tracking: alert_type → last_triggered_timestamp
-        self._cooldowns: dict[str, float] = {}
-
-        # Per-type cooldown durations (seconds)
-        self._cooldown_durations: dict[str, int] = {
-            "battery_low": 600,           # 10 minutes
-            "battery_critical": 300,      # 5 minutes
-            "battery_full": 86400,        # once per day (effectively once per session)
-            "ram_high": 300,              # 5 minutes
-            "ram_critical": 300,          # 5 minutes
-            "cpu_high": 180,              # 3 minutes
-            "break_reminder": 10800,      # 3 hours
-            "midnight_alert": 86400,      # once per day
-            "morning_checkin": 86400,     # once per day
-            "afternoon_checkin": 86400,   # once per day
-            "evening_checkin": 86400,     # once per day
-        }
-
-        # Session tracking
-        self._session_start: float = time.time()
-        self._last_break_reset: float = time.time()
-
-        # CPU sustained-high tracking (need 3 consecutive checks ≥85%)
-        self._cpu_high_streak: int = 0
-
-        # Stop event for clean shutdown
-        self._stop_event = threading.Event()
-
-        # Timestamp of the last proactive alert spoken (max 1 per minute)
-        self._last_alert_spoken: float = 0.0
-
-        # Alert queue: list of (message, alert_type, severity) waiting to be spoken
-        self._alert_queue: list[tuple[str, str, str]] = []
-        self._queue_lock = threading.Lock()
-
-    # ──────────────────────────────────────────
-    #  Public API
-    # ──────────────────────────────────────────
+    # ── lifecycle ─────────────────────────────
 
     def start(self) -> None:
-        """
-        Main loop — runs every 60 seconds until stop() is called.
-        This is the target for the daemon thread.
-        """
-        logger.info("ProactiveMonitor started.")
-        print("👁️  Proactive Monitor: ONLINE")
-
-        # Wait a bit after startup before first check cycle
-        # (let all modules finish initializing)
-        self._stop_event.wait(timeout=30)
-
-        while not self._stop_event.is_set():
-            try:
-                self._run_checks()
-            except Exception as e:
-                logger.error(f"ProactiveMonitor check cycle error: {e}")
-
-            # Process any queued alerts that were delayed
-            self._process_queue()
-
-            # Sleep in 5-second increments so stop() is responsive
-            for _ in range(12):  # 12 × 5s = 60s
-                if self._stop_event.is_set():
-                    break
-                self._stop_event.wait(timeout=5)
-
-        logger.info("ProactiveMonitor stopped.")
+        threading.Thread(target=self._run, name="proactive", daemon=True).start()
 
     def stop(self) -> None:
-        """Signal the monitor to stop cleanly."""
-        self._stop_event.set()
+        self._stop.set()
 
-    # ──────────────────────────────────────────
-    #  Cooldown System
-    # ──────────────────────────────────────────
+    def _run(self) -> None:
+        self._stop.wait(20)  # let startup finish
+        while not self._stop.is_set():
+            try:
+                self.run_checks()
+                self.flush()
+            except Exception:
+                log.exception("Proactive cycle failed")
+            # flush more often than we check, so queued alerts go out soon after the user goes quiet
+            for _ in range(max(1, self.cfg.check_interval_s // 10)):
+                if self._stop.wait(10):
+                    return
+                self.flush()
 
-    def _can_alert(self, alert_type: str) -> bool:
-        """
-        Check if enough time has elapsed since the last alert of this type.
-        If yes, records the current time and returns True.
-        """
+    # ── checks ────────────────────────────────
+
+    def run_checks(self, now: datetime | None = None) -> None:
+        now = now or datetime.now()
+        self.check_briefing(now)
+        self.check_battery()
+        self.check_ram()
+        self.check_cpu()
+        self.check_break()
+        self.check_routine(now)
+        self.check_market()
+        self.check_daily_report(now)
+        if 1 <= now.hour < 4:
+            self.queue("late_night", f"It's {now:%I:%M %p}, {self.name}. Don't forget to sleep.")
+
+    def check_market(self) -> None:
+        """Re-check the market watchlist every market.watch_interval_min, off the monitor thread
+        so a slow prediction service never delays battery/RAM alerts."""
+        from core.config import get_config
+        mcfg = get_config().market
+        if not mcfg.enabled or self._market_busy:
+            return
+        if time.time() - self._market_last < mcfg.watch_interval_min * 60:
+            return
+        self._market_last = time.time()
+        self._market_busy = True
+
+        def run() -> None:
+            try:
+                from skills import market
+                client, wl, _ = market._get()
+                if not wl.items():
+                    return
+                msgs = market.check_watchlist(client, wl, mcfg.alert_confidence)
+                if msgs:  # one combined alert: the queue keeps only the latest alert per kind
+                    self.queue("market", " ".join(msgs), "warning", ttl=1800, force=True)
+            except Exception:
+                log.exception("Market watch failed")
+            finally:
+                self._market_busy = False
+        threading.Thread(target=run, name="market-watch", daemon=True).start()
+
+    def check_briefing(self, now: datetime) -> None:
+        from core import briefing
+        if briefing.should_brief(self.cfg.briefing_after_hour, now):
+            briefing.mark_briefed(now.date())
+            text = briefing.generate_briefing(self.name, self.city)
+            self.queue("briefing", text, "info", ttl=3 * 3600, force=True)
+
+    def check_battery(self) -> None:
+        b = psutil.sensors_battery()
+        if not b:
+            return
+        pct, plugged = b.percent, b.power_plugged
+        if not plugged and pct <= self.cfg.battery_critical:
+            self.queue("battery_critical", f"Battery critical at {pct:.0f} percent. Plug in now.", "critical")
+        elif not plugged and pct <= self.cfg.battery_low:
+            self.queue("battery_low", f"{self.name}, battery is at {pct:.0f} percent.", "warning")
+        elif plugged and pct >= 100:
+            self.queue("battery_full", "Battery is full, you can unplug.", "info")
+
+    def check_ram(self) -> None:
+        vm = psutil.virtual_memory()
+        if vm.percent >= self.cfg.ram_high:
+            top = self._top_memory_process()
+            extra = f" {top} is using the most." if top else ""
+            self.queue("ram_high", f"Memory is at {vm.percent:.0f} percent.{extra}", "warning")
+
+    @staticmethod
+    def _top_memory_process() -> str:
+        try:
+            procs = sorted(psutil.process_iter(["name", "memory_info"]),
+                           key=lambda p: p.info["memory_info"].rss if p.info.get("memory_info") else 0, reverse=True)
+            return procs[0].info["name"].removesuffix(".exe") if procs else ""
+        except Exception:
+            return ""
+
+    def check_cpu(self) -> None:
+        cpu = psutil.cpu_percent(interval=1)
+        self._cpu_streak = self._cpu_streak + 1 if cpu >= self.cfg.cpu_high else 0
+        if self._cpu_streak >= 3:
+            self._cpu_streak = 0
+            self.queue("cpu_high", f"CPU has been above {self.cfg.cpu_high} percent for a few minutes.", "warning")
+
+    def check_break(self) -> None:
+        idle = _seconds_since_input()
+        if idle is not None and idle > 300:   # 5 min away from keyboard counts as a break
+            self._active_since = time.time()
+            return
+        if time.time() - self._active_since >= self.cfg.break_reminder_minutes * 60:
+            self._active_since = time.time()
+            mins = self.cfg.break_reminder_minutes
+            self.queue("break", f"You've been at it for {mins // 60} hour{'s' if mins >= 120 else ''}"
+                       f"{' and ' + str(mins % 60) + ' minutes' if mins % 60 else ''}. Time to stretch and rest your eyes.")
+
+    def check_routine(self, now: datetime) -> None:
+        from core.services import services
+        if not self.cfg.routine_suggestions or services.memory is None:
+            return
+        cmd = services.memory.routine_suggestion(now)
+        if cmd:
+            self.queue("routine", f"You usually say '{cmd}' around this time. Want me to do it?", "info", ttl=900)
+
+    # ── queue & delivery ──────────────────────
+
+    def queue(self, kind: str, message: str, severity: str = "info", ttl: float = 600, force: bool = False) -> bool:
         now = time.time()
-        last = self._cooldowns.get(alert_type, 0)
-        cooldown = self._cooldown_durations.get(alert_type, 300)
+        if not force and now - self._last.get(kind, 0) < self.COOLDOWNS.get(kind, 600):
+            return False
+        self._last[kind] = now
+        log.info("Alert [%s/%s]: %s", kind, severity, message)
+        self.bus.broadcast("proactive_alert", {"type": kind, "message": message, "severity": severity})
+        from core.services import services
+        self._to_phone(kind, message)
+        if services.state.get("coding_mode") and severity != "critical" and kind != "briefing":
+            return True  # banner only
+        with self._qlock:
+            self._queue = [a for a in self._queue if a.kind != kind]
+            self._queue.append(Alert(kind, message, severity, now, ttl))
+        return True
 
-        if (now - last) >= cooldown:
-            self._cooldowns[alert_type] = now
-            return True
-        return False
+    @staticmethod
+    def _to_phone(kind: str, message: str) -> None:
+        from core.config import get_config
+        from core.services import services
+        bot = services.telegram
+        if bot is not None and kind in get_config().telegram.forward_alerts:
+            threading.Thread(target=bot.send, args=(message,), name="telegram-send", daemon=True).start()
 
-    # ──────────────────────────────────────────
-    #  Check Routines
-    # ──────────────────────────────────────────
-
-    def _run_checks(self) -> None:
-        """Execute all monitoring checks in sequence."""
-        self._check_battery()
-        self._check_ram()
-        self._check_cpu()
-        self._check_break_reminder()
-        self._check_late_night()
-        self._check_time_based()
-
-    def _check_battery(self) -> None:
-        """Monitor battery level and charging state."""
-        try:
-            battery = psutil.sensors_battery()
-            if battery is None:
-                return  # no battery (desktop PC)
-
-            pct = int(battery.percent)
-            plugged = battery.power_plugged
-
-            # Critical: ≤10% and not plugged
-            if pct <= 10 and not plugged:
-                self._queue_alert(
-                    f"Critical warning Mayank, battery is at {pct} percent. "
-                    "Please plug in immediately.",
-                    "battery_critical",
-                    "critical",
-                )
-
-            # Low: ≤20% and not plugged
-            elif pct <= 20 and not plugged:
-                self._queue_alert(
-                    f"Mayank, battery is at {pct} percent. "
-                    "You might want to plug in soon.",
-                    "battery_low",
-                    "warning",
-                )
-
-            # Full: 100% and plugged
-            elif pct == 100 and plugged:
-                self._queue_alert(
-                    "Battery fully charged. You can unplug now, Mayank.",
-                    "battery_full",
-                    "info",
-                )
-
-        except Exception as e:
-            logger.debug(f"Battery check error: {e}")
-
-    def _check_ram(self) -> None:
-        """Monitor RAM usage."""
-        try:
-            ram = psutil.virtual_memory()
-            pct = ram.percent
-
-            # Critical: ≥95%
-            if pct >= 95:
-                self._queue_alert(
-                    f"Warning. System memory critical at {pct:.0f} percent. "
-                    "Performance may be affected.",
-                    "ram_critical",
-                    "critical",
-                )
-            # High: ≥90%
-            elif pct >= 90:
-                self._queue_alert(
-                    f"Mayank, RAM usage is at {pct:.0f} percent. "
-                    "Consider closing some applications.",
-                    "ram_high",
-                    "warning",
-                )
-
-        except Exception as e:
-            logger.debug(f"RAM check error: {e}")
-
-    def _check_cpu(self) -> None:
-        """
-        Monitor CPU usage — alert only after 3 consecutive high readings.
-        Uses a 5-second interval measurement for accuracy.
-        """
-        try:
-            cpu = psutil.cpu_percent(interval=5)
-
-            if cpu >= 85:
-                self._cpu_high_streak += 1
-            else:
-                self._cpu_high_streak = 0
-
-            # Only alert after 3 consecutive high readings (~3 check cycles)
-            if self._cpu_high_streak >= 3:
-                self._queue_alert(
-                    f"CPU running hot at {cpu:.0f} percent. "
-                    "Heavy process detected.",
-                    "cpu_high",
-                    "warning",
-                )
-                self._cpu_high_streak = 0  # reset after alerting
-
-        except Exception as e:
-            logger.debug(f"CPU check error: {e}")
-
-    def _check_break_reminder(self) -> None:
-        """Remind Mayank to take a break after 3 hours of continuous use."""
-        elapsed_hours = (time.time() - self._last_break_reset) / 3600
-
-        if elapsed_hours >= 3.0:
-            hours_str = f"{elapsed_hours:.0f}"
-            self._queue_alert(
-                f"Mayank, you've been working for {hours_str} hours straight. "
-                "Consider taking a short break.",
-                "break_reminder",
-                "info",
-            )
-            # Reset the timer after the reminder
-            self._last_break_reset = time.time()
-
-    def _check_late_night(self) -> None:
-        """Alert if working between 1 AM and 4 AM."""
-        hour = datetime.now().hour
-
-        if 1 <= hour <= 4:
-            time_str = datetime.now().strftime("%I:%M %p")
-            self._queue_alert(
-                f"It's {time_str} in the morning Mayank. "
-                "Make sure to get some rest.",
-                "midnight_alert",
-                "info",
-            )
-
-    def _check_time_based(self) -> None:
-        """
-        Trigger time-based check-ins:
-          9:00 AM  — morning briefing (if not already done)
-          1:00 PM  — afternoon check-in
-          6:00 PM  — evening weather update
-        """
-        now = datetime.now()
-        hour = now.hour
-        minute = now.minute
-
-        # Use a 2-minute window to catch the event (checks run every 60s)
-        # 9:00 AM — morning briefing trigger
-        if hour == 9 and minute <= 1:
-            if self._can_alert("morning_checkin"):
-                try:
-                    from core.briefing import MorningBriefing
-                    briefing = MorningBriefing()
-                    if briefing.should_greet():
-                        text = briefing.generate_briefing()
-                        self._speak_safe(text, "morning_checkin", "info")
-                except Exception as e:
-                    logger.warning(f"Morning check-in briefing failed: {e}")
-                return  # don't re-enter _can_alert check below
-
-        # 1:00 PM — afternoon check-in
-        if hour == 13 and minute <= 1:
-            self._queue_alert(
-                "Afternoon check-in. Hope the work is going well, Mayank.",
-                "afternoon_checkin",
-                "info",
-            )
-
-        # 6:00 PM — evening weather update
-        if hour == 18 and minute <= 1:
-            weather_summary = self._get_evening_weather()
-            self._queue_alert(
-                f"Evening update. {weather_summary}",
-                "evening_checkin",
-                "info",
-            )
-
-    def _get_evening_weather(self) -> str:
-        """Fetch a brief weather summary for the evening check-in."""
-        try:
-            from skills.world_briefing import _fetch_weather
-
-            weather = _fetch_weather("Delhi")
-            if weather and weather.get("condition") != "unavailable":
-                temp = weather.get("temp", 0)
-                condition = weather.get("condition", "")
-                return f"Delhi is currently {temp} degrees, {condition}."
-            return "Weather data is currently unavailable."
-        except Exception as e:
-            logger.debug(f"Evening weather fetch failed: {e}")
-            return "Couldn't fetch the weather right now."
-
-    # ──────────────────────────────────────────
-    #  Safe Speaking & Queue System
-    # ──────────────────────────────────────────
-
-    def _queue_alert(self, message: str, alert_type: str, severity: str) -> None:
-        """
-        Check cooldown and queue the alert for speaking.
-        Also broadcasts a WebSocket event immediately (UI doesn't need
-        to wait for TTS availability).
-        """
-        if not self._can_alert(alert_type):
+    def check_daily_report(self, now: datetime) -> None:
+        from core.config import get_config
+        from core.services import services
+        hour = get_config().telegram.daily_report_hour
+        if services.telegram is None or hour is None or self._report_busy:
             return
+        from skills import telegram_bot
+        if not telegram_bot.daily_report_due(hour, now):
+            return
+        telegram_bot.mark_daily_report(now.date())
+        self._report_busy = True
 
-        logger.info(f"Proactive alert queued: [{alert_type}] {message}")
+        def run() -> None:
+            try:
+                services.telegram.send(telegram_bot.build_daily_report())
+            except Exception:
+                log.exception("Daily report failed")
+            finally:
+                self._report_busy = False
+        threading.Thread(target=run, name="daily-report", daemon=True).start()
 
-        # Broadcast to UI immediately
-        self.event_bus.broadcast("proactive_alert", {
-            "type": alert_type,
-            "message": message,
-            "severity": severity,
-        })
-
-        # Queue for TTS
-        with self._queue_lock:
-            self._alert_queue.append((message, alert_type, severity))
-
-    def _process_queue(self) -> None:
-        """
-        Try to speak queued alerts.  Respects:
-          - tts.is_speaking — don't interrupt active speech
-          - jarvis_state["in_conversation"] — delay during conversations
-          - Max 1 spoken alert per 60 seconds
-        """
-        with self._queue_lock:
-            if not self._alert_queue:
+    def flush(self) -> None:
+        with self._qlock:
+            now = time.time()
+            self._queue = [a for a in self._queue if now - a.created < a.ttl]
+            if not self._queue:
                 return
-
-        # Check if Jarvis is busy
-        if self._is_jarvis_busy():
-            logger.debug("Jarvis is busy — delaying proactive alerts.")
+            critical_first = sorted(self._queue, key=lambda a: a.severity != "critical")
+            alert = critical_first[0]
+        if alert.severity != "critical" and audio_state.busy():
             return
-
-        # Rate limit: max 1 spoken alert per 60 seconds
-        now = time.time()
-        if (now - self._last_alert_spoken) < 60:
+        if self.tts is None:
             return
+        with self._qlock:
+            if alert in self._queue:
+                self._queue.remove(alert)
+        # the speech queue keeps it from overlapping a reply or cutting into the user's sentence
+        self.tts.speak(alert.message, priority=CRITICAL if alert.severity == "critical" else ALERT)
 
-        # Pop the next alert
-        with self._queue_lock:
-            if not self._alert_queue:
-                return
-            message, alert_type, severity = self._alert_queue.pop(0)
 
-        self._speak_safe(message, alert_type, severity)
+def _seconds_since_input() -> float | None:
+    """Seconds since last keyboard/mouse input (Windows GetLastInputInfo)."""
+    try:
+        import ctypes
 
-    def _speak_safe(self, message: str, alert_type: str, severity: str) -> None:
-        """
-        Speak a message via TTS with safety checks.
-        Blocks until TTS finishes, then records the timestamp.
-        """
-        # Final check: don't speak if Jarvis became busy between queue and now
-        if self._is_jarvis_busy():
-            # Re-queue for later
-            with self._queue_lock:
-                self._alert_queue.insert(0, (message, alert_type, severity))
-            return
-
-        try:
-            print(f"\n🔔  [PROACTIVE] {message}")
-            self.jarvis_state["is_speaking"] = True
-            self.tts.speak(message)
-            self.jarvis_state["is_speaking"] = False
-            self._last_alert_spoken = time.time()
-        except Exception as e:
-            logger.error(f"Proactive TTS error: {e}")
-            self.jarvis_state["is_speaking"] = False
-
-    def _is_jarvis_busy(self) -> bool:
-        """
-        Check if Jarvis is currently busy (speaking, listening, or
-        in an active conversation).
-        """
-        if self.tts.is_speaking:
-            return True
-        if self.jarvis_state.get("is_speaking", False):
-            return True
-        if self.jarvis_state.get("in_conversation", False):
-            return True
-        if self.jarvis_state.get("is_listening", False):
-            return True
-        return False
+        class LII(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+        lii = LII()
+        lii.cbSize = ctypes.sizeof(LII)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        return (ctypes.windll.kernel32.GetTickCount() - lii.dwTime) / 1000.0
+    except Exception:
+        return None

@@ -346,40 +346,12 @@ def get_news_data(text: str) -> tuple[str, list[dict] | None]:
 # ──────────────────────────────────────────────
 
 def _format_articles(articles: list[dict], category: str = "general", topic: str | None = None) -> str:
-    """
-    Format a list of NewsAPI articles into a voice-friendly summary.
-
-    Args:
-        articles: List of article dicts from NewsAPI.
-        category: The category label for the intro line.
-        topic:    Optional search topic for the intro line.
-
-    Returns:
-        A clean, numbered summary suitable for TTS.
-    """
-    if topic:
-        intro = f"Here are the latest news articles about {topic}."
-    else:
-        intro = f"Here are today's top {category} headlines."
-
-    lines = [intro]
-    for i, article in enumerate(articles, start=1):
-        title = article.get("title", "Untitled")
-        source = article.get("source", {}).get("name", "Unknown source")
-        description = article.get("description", "")
-
-        # Clean up title — NewsAPI sometimes appends " - Source Name" to the title
-        if " - " in title:
-            title = title.rsplit(" - ", 1)[0]
-
-        # Build the summary line
-        line = f"{i}. {title}"
-        if description:
-            # Keep description short for voice readability
-            desc_short = description[:120].rstrip(".")
-            line += f" — {desc_short}."
-        line += f" (Source: {source})"
-
-        lines.append(line)
-
-    return " ".join(lines)
+    """Two spoken sentences: intro + the top two headlines (full list goes to the HUD)."""
+    titles = []
+    for a in articles[:2]:
+        t = a.get("title", "") or ""
+        titles.append(t.rsplit(" - ", 1)[0].strip().rstrip("."))
+    intro = f"Latest on {topic}" if topic else "Top headlines"
+    if not titles:
+        return "I couldn't find any news right now."
+    return f"{intro}: {titles[0]}." + (f" Also, {titles[1]}." if len(titles) > 1 else "")
