@@ -400,6 +400,7 @@ class Assistant:
         from core.audio_capture import record_speech
         a = self.cfg.audio
         conv = self.cfg.conversation
+        groq = services.get_groq()
         audio_state.in_conversation = True
         quiet_s = 0.0          # silence since the user last said something
         unclear = 0            # utterances in a row that couldn't be made out
@@ -410,6 +411,8 @@ class Assistant:
             while True:
                 timer = TurnTimer("voice")
                 state_machine.mic(LISTENING)
+                if groq is not None:
+                    groq.connect_early()             # ready by the time the user has finished speaking
                 if heard is not None:
                     audio, heard = heard, None
                     pause = 0.0                      # an interruption doesn't report its pause

@@ -39,6 +39,27 @@ _SPEECH_FIX = str.maketrans({" ": " ", " ": " ", "‑": "-", " ": " ", "×"
 _TOOL_ERROR = re.compile(r"tool[_ ]call validation failed|tool_use_failed|not in request\.tools|did not match schema", re.I)
 
 
+# One session for every request: opening a new connection each time cost ~0.4 s per call
+_session = requests.Session()
+_IDLE_S = 30.0          # after this long unused, connect_early() opens the connection again
+
+
+def _post(url: str, **kw) -> requests.Response:
+    try:
+        return _session.post(url, **kw)
+    except requests.exceptions.ConnectionError as e:
+        # The server closed the kept connection just as it was used: nothing was answered, so ask again.
+        if "Connection aborted" not in str(e):
+            raise
+        return _session.post(url, **kw)
+
+
+def _seconds(text: str) -> float:
+    """Groq's reset times: "7.66s", "1m2.5s", "340ms"."""
+    unit = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+    return sum(float(n) * unit[u] for n, u in re.findall(r"([\d.]+)(ms|h|m|s)", text or ""))
+
+
 class _RetryableError(Exception):
     def __init__(self, msg: str, cooldown: float) -> None:
         super().__init__(msg)
@@ -114,6 +135,8 @@ class GroqClient:
         self._api_key = (api_key or os.getenv(self.key_env) or "").strip()
         self._cooldown_until: dict[str, float] = {}
         self._dead: set[str] = set()
+        self._room: dict[str, tuple[float, float, float, float]] = {}   # model: tokens left, limit, seconds to full, when
+        self._used_at = 0.0
         self._lock = threading.Lock()
         self.last_model_used: str | None = None
 
@@ -125,6 +148,41 @@ class GroqClient:
 
     _contents = staticmethod(GeminiClient._contents)
     _system = GeminiClient._system
+
+    def connect_early(self) -> None:
+        """Open the connection in the background, so the next request doesn't wait for it. Uses no model quota."""
+        if not self._api_key or time.monotonic() - self._used_at < _IDLE_S:
+            return
+        self._used_at = time.monotonic()
+
+        def work() -> None:
+            try:
+                _session.get(f"{self.api_url}/models", headers={"Authorization": f"Bearer {self._api_key}"}, timeout=5)
+            except requests.RequestException as e:
+                log.debug("early connection failed: %s", e)
+        threading.Thread(target=work, name="groq-connect", daemon=True).start()
+
+    def _note_room(self, model: str, headers) -> None:
+        """Remember how many tokens this model has left this minute, from the reply's headers."""
+        try:
+            left, limit = float(headers["x-ratelimit-remaining-tokens"]), float(headers["x-ratelimit-limit-tokens"])
+        except (KeyError, TypeError, ValueError):
+            return
+        self._room[model] = (left, limit, _seconds(headers.get("x-ratelimit-reset-tokens", "")), time.monotonic())
+
+    def _has_room(self, model: str, need: float) -> bool:
+        if model not in self._room:
+            return True
+        left, limit, reset, at = self._room[model]
+        part = min(1.0, (time.monotonic() - at) / reset) if reset > 0 else 1.0
+        return left + (limit - left) * part >= need
+
+    def _roomy_first(self, models: list[str], body: dict) -> list[str]:
+        """Models that can take this request now come first: being refused costs ~0.5 s each time. None is
+        dropped, since the size is an estimate."""
+        text = json.dumps([body.get("messages"), body.get("tools")], ensure_ascii=False, default=str)
+        need = len(text) / 4 + sum(ch > "\u02ff" for ch in text) / 2 + body.get("max_tokens", 0)
+        return sorted(models, key=lambda m: not self._has_room(m, need))
 
     def _candidates(self, prefer: str | None = None) -> list[str]:
         now = time.time()
@@ -139,9 +197,10 @@ class GroqClient:
         if not self._api_key:
             raise GeminiUnavailable(f"{self.key_env} is not set")
         extras = _model_extras(model) if self.prefix == "groq" else {}
-        r = requests.post(f"{self.api_url}/chat/completions", json={"model": model, **extras, **body,
-                                                                    "stream": stream},
-                          headers={"Authorization": f"Bearer {self._api_key}"}, timeout=self.timeout_s, stream=stream)
+        r = _post(f"{self.api_url}/chat/completions", json={"model": model, **extras, **body, "stream": stream},
+                  headers={"Authorization": f"Bearer {self._api_key}"}, timeout=self.timeout_s, stream=stream)
+        self._used_at = time.monotonic()
+        self._note_room(model, r.headers)
         if r.status_code in (429, 413) or r.status_code >= 500:
             retry = r.headers.get("retry-after")
             cooldown = float(retry) if retry and retry.replace(".", "", 1).isdigit() else 30.0
@@ -186,6 +245,8 @@ class GroqClient:
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                for _ in lines:              # read to the end, so the connection can be used again
+                    pass
                 return
             try:
                 yield json.loads(data)
@@ -201,14 +262,14 @@ class GroqClient:
         oa_tools = to_openai_tools(tools)
         errors = []
         turn = current_turn()
-        for model in self._candidates(prefer):
+        body = {"messages": messages, "max_tokens": 700, "temperature": 0.3}   # replies are spoken: short
+        if oa_tools:
+            body["tools"] = oa_tools
+        for model in self._roomy_first(self._candidates(prefer), body):
             yielded = False
             if turn is not None:
                 turn.check()
             try:
-                body = {"messages": messages, "max_tokens": 700, "temperature": 0.3}   # replies are spoken: short
-                if oa_tools:
-                    body["tools"] = oa_tools
                 r = self._post(model, body, stream=True)
                 splitter = SentenceSplitter()
                 text_parts: list[str] = []
@@ -323,8 +384,9 @@ class GroqClient:
             data["prompt"] = prompt[:800]
         if language:
             data["language"] = language
-        r = requests.post(f"{API}/audio/transcriptions", headers={"Authorization": f"Bearer {self._api_key}"},
-                          files={"file": (filename, wav, "application/octet-stream")}, data=data, timeout=timeout)
+        r = _post(f"{API}/audio/transcriptions", headers={"Authorization": f"Bearer {self._api_key}"},
+                  files={"file": (filename, wav, "application/octet-stream")}, data=data, timeout=timeout)
+        self._used_at = time.monotonic()
         if not r.ok:
             raise GeminiUnavailable(f"Groq STT {r.status_code}: {r.text[:160]}")
         return r.json() if verbose else (r.json().get("text") or "").strip()

@@ -67,7 +67,7 @@ def test_stream_turn_yields_sentences_tool_calls_and_cools_down_on_429(monkeypat
             {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "open_app", "arguments": '{"na'}}]}}]},
             {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'me": "calc"}'}}]}}]},
         ))
-    monkeypatch.setattr(gc.requests, "post", post)
+    monkeypatch.setattr(gc._session, "post", post)
     g = GroqClient(models=["m1", "m2"], api_key="k")
     out = list(g.stream_turn([types.Content(role="user", parts=[types.Part.from_text(text="hi")])], "sys", []))
     kinds = [k for k, _ in out]
@@ -192,9 +192,75 @@ def test_extra_provider_posts_to_its_own_url(monkeypatch):
     def post(url, json=None, headers=None, **kw):
         seen.update(url=url, body=json, auth=headers["Authorization"])
         return R()
-    monkeypatch.setattr(groq_client.requests, "post", post)
+    monkeypatch.setattr(groq_client._session, "post", post)
     c = groq_client.OpenAICompatClient("cerebras", "https://api.cerebras.ai/v1", "X_KEY", ["gpt-oss-120b"],
                                        api_key="secret", system_prompt="s")
     c._post("gpt-oss-120b", {"messages": []}, stream=False)
     assert seen["url"] == "https://api.cerebras.ai/v1/chat/completions" and seen["auth"] == "Bearer secret"
     assert "reasoning_effort" not in seen["body"]      # Groq-only extras aren't sent elsewhere
+
+
+# ── speed: models with room first, one kept connection ──
+
+def _limits(left, reset="30s"):
+    return {"x-ratelimit-remaining-tokens": str(left), "x-ratelimit-limit-tokens": "8000",
+            "x-ratelimit-reset-tokens": reset}
+
+
+def test_a_model_without_room_is_not_tried_first(monkeypatch):
+    import llm.groq_client as gc
+    calls = []
+
+    def post(url, json=None, **kw):
+        calls.append(json["model"])
+        return FakeResp(lines=sse({"choices": [{"delta": {"content": "Hi."}}]}),
+                        headers=_limits(300 if json["model"] == "m1" else 7000))
+    monkeypatch.setattr(gc._session, "post", post)
+    g = GroqClient(models=["m1", "m2"], api_key="k")
+    ask = lambda: list(g.stream_turn([types.Content(role="user", parts=[types.Part.from_text(text="hi")])], "sys", []))  # noqa: E731
+    ask(), ask()
+    assert calls == ["m1", "m2"]                 # m1 said it had 300 tokens left
+    g._room["m1"] = (300, 8000, 30, gc.time.monotonic() - 31)     # a full minute's worth is back
+    ask()
+    assert calls[-1] == "m1"
+
+
+def test_when_no_model_has_room_all_are_still_tried_in_order():
+    g = GroqClient(models=["m1", "m2"], api_key="k")
+    g._note_room("m1", _limits(0)), g._note_room("m2", _limits(0))
+    assert g._roomy_first(["m1", "m2"], {"messages": [], "max_tokens": 700}) == ["m1", "m2"]
+
+
+def test_reset_times_are_read():
+    from llm.groq_client import _seconds
+    assert [_seconds(x) for x in ("7.66s", "1m2.5s", "340ms", "")] == [7.66, 62.5, 0.34, 0]
+
+
+def test_a_dropped_connection_is_asked_again_once_but_other_failures_are_not(monkeypatch):
+    import requests
+
+    import llm.groq_client as gc
+    tries = []
+
+    def post(url, **kw):
+        tries.append(url)
+        raise requests.exceptions.ConnectionError(errors[0])
+    monkeypatch.setattr(gc._session, "post", post)
+    for errors, n in ((["('Connection aborted.', RemoteDisconnected())"], 2), (["getaddrinfo failed"], 1)):
+        tries.clear()
+        with pytest.raises(requests.exceptions.ConnectionError):
+            gc._post("u")
+        assert len(tries) == n
+
+
+def test_the_connection_is_opened_early_only_after_a_pause(monkeypatch):
+    import threading
+
+    import llm.groq_client as gc
+    opened = threading.Semaphore(0)
+    seen = []
+    monkeypatch.setattr(gc._session, "get", lambda url, **kw: (seen.append(url), opened.release()))
+    g = GroqClient(models=["m1"], api_key="k")
+    g._used_at = gc.time.monotonic() - 60
+    g.connect_early(), g.connect_early()
+    assert opened.acquire(timeout=2) and seen == ["https://api.groq.com/openai/v1/models"]

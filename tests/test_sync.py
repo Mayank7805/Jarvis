@@ -235,7 +235,10 @@ def test_a_new_command_replaces_the_running_one_at_once():
     a, g, calls = _gated_assistant()
     out = []
     t = _run(lambda: out.append(a.process_text("please do the old thing for me", channel="phone")))
-    time.sleep(0.3)
+    late = time.monotonic() + 30             # the first turn of a run loads modules: slow on a busy PC
+    while not any(e == "partial_response" for e, _ in a.bus.events) and time.monotonic() < late:
+        time.sleep(0.02)
+    time.sleep(0.1)
     at = time.monotonic()
     assert a.process_text("what is new", channel="hud") == "New answer."
     assert time.monotonic() - at < 1
