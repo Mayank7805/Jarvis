@@ -18,15 +18,16 @@ from typing import Iterator
 
 import numpy as np
 
+from core.agent.registry import Safety
 from core.audio_state import audio_state
 from core.config import JarvisConfig
 from core.persona import current_address, line
 from core.services import services
 from core.session import Session
-from core.speech import speech_queue
+from core.speech import ALERT, speech_queue
 from core.text import detect_language, hinglish_for_display
 from core.timing import TurnTimer
-from core.turn import Turn, bind
+from core.turn import INTERRUPTED, STOP, SUPERSEDED, Turn, bind, turns
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ class Assistant:
         self.bus = event_bus
         self.state = state                     # server.jarvis_state.JarvisState
         self.session = Session(max_turns=cfg.llm.max_history)
-        self._turn_lock = threading.Lock()     # one turn at a time (voice + API)
+        turns.on_late_step = self._late_step
         self.stt = None
         self.tts = None
         self.detector = None
@@ -223,7 +224,8 @@ class Assistant:
 
     # ── text entry point (voice + API) ────────
 
-    def respond(self, text: str, timer: TurnTimer | None = None, ack: bool = True) -> Iterator[str]:
+    def respond(self, text: str, timer: TurnTimer | None = None, ack: bool = True,
+                turn: Turn | None = None) -> Iterator[str]:
         """Route and stream sentences; broadcasts UI events."""
         audio_state.touch()
         shown = self._shown(text)
@@ -232,7 +234,7 @@ class Assistant:
         self.state.add_message("user", shown)
         self.bus.broadcast("thinking", {})
         first = True
-        for sentence in _acknowledged(self.router.handle(text, self.session), self.ack_after_s if ack else 0):
+        for sentence in _acknowledged(self.router.handle(text, self.session), self.ack_after_s if ack else 0, turn):
             if sentence is _ACK:
                 if timer:
                     timer.mark("ack")
@@ -256,46 +258,48 @@ class Assistant:
 
     def kill(self) -> str:
         """Kill switch ("Jarvis, stop", HUD STOP): stop speaking, halt the running task and roll back what
-        it can. Never waits for the turn lock, so it works while a task is running."""
+        it can. Waits for nothing, so it works while a task is running."""
         if self.tts is not None:
             try:
                 self.tts.stop()
             except Exception as e:
                 log.debug("tts stop failed: %s", e)
         if self.router is None:
+            turns.cancel(STOP, rollback=True)
             return "Stopped."
         agent = self.router.agent
         busy = (agent is not None and agent.running.is_set()) or self.session.pending is not None
         reply = self.router.kill(self.session)
+        turns.cancel(STOP, rollback=True)      # whatever the turn was doing, not only an agent task
         if busy:   # the HUD's Esc / STOP while idle just silences speech: no transcript noise
             self.state.add_message("assistant", hinglish_for_display(reply))
             self.bus.broadcast("responding", {"text": hinglish_for_display(reply), "route": "kill"})
         return reply
 
-    def process_text(self, text: str, speak: bool = False, remote: bool = False) -> str:
-        """Handle a typed command (HUD / API / Telegram). Optionally speak the reply.
-        remote=True: it came from the phone (doors and locks are refused, see Router._remote_refusal)."""
+    def process_text(self, text: str, speak: bool = False, channel: str = "api") -> str:
+        """Handle a command from the HUD, the API, the console or the phone. Optionally speak the reply.
+        The newest request wins: whatever Jarvis was doing for an earlier one is cancelled.
+        channel="phone": doors and locks are refused, see Router._remote_refusal."""
         if self.router is not None and self.router.is_kill(text):
             self.bus.broadcast("transcribed", {"text": text})
             return self.kill()
-        with self._turn_lock:
-            if self.router is not None:
-                self.router.remote = remote
-            try:
-                return self._process_text(text, speak)
-            finally:
-                if self.router is not None:
-                    self.router.remote = False
+        turn = turns.begin(channel)
+        try:
+            return self._process_text(text, speak, turn)
+        finally:
+            turns.finish(turn)
 
-    def _process_text(self, text: str, speak: bool) -> str:
+    def _process_text(self, text: str, speak: bool, turn: Turn) -> str:
         timer = TurnTimer("text")
-        gen = self.respond(text, timer, ack=speak and self.tts is not None)
+        gen = self.respond(text, timer, ack=speak and self.tts is not None, turn=turn)
         if speak and self.tts is not None:
             self._set_status("speaking")
-            reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"))
+            reply = self.tts.speak_stream(gen, on_first_audio=lambda: timer.mark("tts_first_audio"), turn=turn)
         else:
             reply = " ".join(gen)
-        self._finish_turn(reply, timer, route=self.router.last_route)
+        self._finish_turn(reply, timer, turn)
+        if turn.silenced:
+            return "Stopped that: a newer request came in." if turn.reason == SUPERSEDED else "Stopped."
         self._last_spoken = reply
         return hinglish_for_display(reply)     # the phone / API get Roman Hinglish, like the HUD
 
@@ -304,7 +308,11 @@ class Assistant:
         raw = getattr(self, "_last_spoken", "") or ""
         return raw if raw and hinglish_for_display(raw) == shown else shown
 
-    def _finish_turn(self, reply: str, timer: TurnTimer, route: str) -> None:
+    def _finish_turn(self, reply: str, timer: TurnTimer, turn: Turn) -> None:
+        if turns.is_stale(turn):               # a newer turn owns the screen and the state now
+            timer.finish(f"cancelled={turn.reason}")
+            return
+        route = self.router.last_route
         reply = hinglish_for_display(_ACK_TEXT.sub("", reply or ""))   # the acknowledgement was only spoken
         self.state.update(last_response=reply, status="idle")
         self.state.add_message("assistant", reply)
@@ -312,6 +320,18 @@ class Assistant:
         if not audio_state.in_conversation:   # typed command: back to idle (voice loop sets its own states)
             self.bus.broadcast("idle", {})
         timer.finish(f"route={route}")
+
+    def _late_step(self, turn: Turn, name: str, result) -> None:
+        """A step that was already running when its turn was replaced has finished: say so, since it did happen."""
+        msg = f"From your earlier request: {result.message}"
+        log.info("Late step of %r: %s", turn, msg)
+        self.bus.broadcast("late_step", {"tool": name, "ok": result.ok, "message": msg})
+        self.state.add_message("assistant", msg)
+        self.session.add_turn("", msg, turn.id)
+        tool = self.router.registry.get(name) if self.router is not None else None
+        if self.tts is not None and tool is not None and tool.safety == Safety.CONFIRM:   # sent, deleted, ordered...
+            threading.Thread(target=self.tts.speak, args=(msg,), kwargs={"priority": ALERT}, name="late-step",
+                             daemon=True).start()
 
     def _set_status(self, status: str, **data) -> None:
         self.state.update(status=status)
@@ -384,19 +404,19 @@ class Assistant:
                         break
                     continue
                 self._set_status("transcribing")
+                voice_check = None
                 self.stt.redact = self.router is not None and self.router.expects_code(self.session)
                 self.stt.expect_answer = self.session.pending is not None or asked
                 text = self.stt.transcribe(audio)
                 if self.stt.redact and text:      # the security code: also check it's the owner's voice
                     from core import voice_id
-                    self.router.voice_check = voice_id.get().verify(audio) if voice_id.get().enrolled() else None
+                    voice_check = voice_id.get().verify(audio) if voice_id.get().enrolled() else None
                 timer.mark("stt")
                 if not text:
                     unclear += 1
                     if getattr(self.stt, "last_unclear", False) and unclear < 3:
                         # Speech was heard but not made out: say so, rather than silently listening again.
-                        with self._turn_lock:
-                            self.tts.speak(line("not_caught", current_address()))
+                        self.tts.speak(line("not_caught", current_address()))
                     if unclear >= 3:
                         break
                     continue
@@ -405,30 +425,32 @@ class Assistant:
                 low = text.lower().strip(" .!?")
                 if EXIT_RE.match(low):
                     self.bus.broadcast("transcribed", {"text": text})
-                    with self._turn_lock:
-                        farewell = {"hi": "ठीक है, ज़रूरत हो तो बुला लेना।",
-                                    "hinglish": "ठीक है, ज़रूरत हो तो बुला लेना।"}
-                        self.tts.speak(farewell.get(detect_language(text), "Going quiet. Call me when you need me."))
+                    farewell = {"hi": "ठीक है, ज़रूरत हो तो बुला लेना।",
+                                "hinglish": "ठीक है, ज़रूरत हो तो बुला लेना।"}
+                    self.tts.speak(farewell.get(detect_language(text), "Going quiet. Call me when you need me."))
                     break
                 if STOP_RE.match(low) or (self.router is not None and self.router.is_kill(low)):
                     self.bus.broadcast("transcribed", {"text": text})
                     reply = self.kill()
                     if not STOP_RE.match(low):      # "Jarvis, stop": say what was halted
-                        with self._turn_lock:
-                            self.tts.speak(reply)
+                        self.tts.speak(reply)
                     continue
-                with self._turn_lock:
-                    self._set_status("thinking")
-                    gen = self.respond(text, timer)
+                turn = turns.begin("voice")
+                turn.voice_check = voice_check
+                self._set_status("thinking")
+                gen = self.respond(text, timer, turn=turn)
 
-                    def first_audio():
-                        timer.mark("tts_first_audio")
-                        self._set_status("speaking")
-                        log.info("Latency end-of-speech -> first audio: %.2fs",
-                                 sum(v for k, v in timer.stages.items() if k != "record"))
+                def first_audio():
+                    timer.mark("tts_first_audio")
+                    self._set_status("speaking")
+                    log.info("Latency end-of-speech -> first audio: %.2fs",
+                             sum(v for k, v in timer.stages.items() if k != "record"))
 
-                    reply, cut = self._speak_interruptible(gen, on_first_audio=first_audio)
-                    self._finish_turn(reply, timer, route=self.router.last_route)
+                try:
+                    reply, cut = self._speak_interruptible(gen, turn, on_first_audio=first_audio)
+                    self._finish_turn(reply, timer, turn)
+                finally:
+                    turns.finish(turn)
                 asked = cut is None and (reply or "").rstrip().endswith("?")
                 if cut is not None:
                     self.bus.broadcast("interrupted", {"by": cut.kind})
@@ -439,23 +461,29 @@ class Assistant:
             self._set_status("idle")
             self.beep(freq=440)
 
-    def _speak_interruptible(self, sentences, on_first_audio=None):
+    def _speak_interruptible(self, sentences, turn: Turn, on_first_audio=None):
         """Speak a reply while listening for the user talking over it. Returns (spoken text, Interruption|None)."""
-        monitor = self._barge_monitor()
+        monitor = self._barge_monitor(turn)
         if monitor is not None:
             monitor.start()
         try:
-            reply = self.tts.speak_stream(sentences, on_first_audio=on_first_audio)
+            reply = self.tts.speak_stream(sentences, on_first_audio=on_first_audio, turn=turn)
         finally:
             cut = monitor.finish() if monitor is not None else None
+            if cut is not None and cut.kind == "stop":
+                turn.cancel(STOP)
         return reply, cut
 
-    def _barge_monitor(self):
+    def _barge_monitor(self, turn: Turn):
         conv, a = self.cfg.conversation, self.cfg.audio
         if not conv.barge_in or self.tts is None:
             return None
         from core.barge_in import BargeInMonitor
         agent = getattr(self.router, "agent", None)
+
+        def on_interrupt() -> None:
+            turn.cancel(INTERRUPTED)
+            self._set_status("listening")
         return BargeInMonitor(
             self.tts, self.silence_threshold, sample_rate=a.sample_rate, block_size=a.block_size,
             echo_ratio=conv.barge_in_ratio, sustain_s=conv.barge_in_hold_s, silence_duration=a.silence_duration,
@@ -463,7 +491,7 @@ class Assistant:
             is_stop=self._is_stop_word,
             # a task that has started doing things is never cut off between steps; say "Jarvis, stop" instead
             can_interrupt=lambda: agent is None or not agent.acting.is_set(),
-            on_interrupt=lambda: self._set_status("listening"))
+            on_interrupt=on_interrupt)
 
     def _is_stop_word(self, audio) -> bool:
         """A short sound over the reply: was it "stop" / "ruko"? (Anything else and the reply resumes.)"""

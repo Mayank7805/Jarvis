@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Iterator
 
+from core.turn import current_turn
 from llm.gemini_client import GeminiClient, GeminiUnavailable
 
 log = logging.getLogger(__name__)
@@ -58,10 +59,15 @@ class Brain:
 
     def _run(self, method: str, *args, order_hint: str | None = None, **kw) -> Iterator:
         errors = []
+        turn = current_turn()
         for p in self._order(order_hint):
             yielded = False
+            if turn is not None:
+                turn.check()                 # a cancelled turn asks no further model
             try:
                 for item in getattr(p, method)(*args, **kw):
+                    if turn is not None:
+                        turn.check()
                     yielded = True
                     if isinstance(item, tuple) and item and item[0] == "done":
                         # the agent loop reads this while the turn is still open: set it before "done"

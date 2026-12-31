@@ -188,3 +188,110 @@ def test_the_offline_voice_can_be_stopped(monkeypatch):
     at = time.monotonic()
     tts._sapi_speak("A long sentence.", u)
     assert time.monotonic() - at < 1 and said == [("A long sentence.", 1), ("", 3)]
+
+
+# ── the newest request wins, whichever channel it comes from ──
+
+class Bus:
+    def __init__(self):
+        self.events = []
+
+    def broadcast(self, event, data=None):
+        self.events.append((event, data or {}))
+
+    def names(self):
+        return [e for e, _ in self.events]
+
+
+class State:
+    def __init__(self):
+        self.said = []
+
+    def update(self, **k):
+        pass
+
+    def add_message(self, role, text):
+        self.said.append((role, text))
+
+
+def _assistant(router=None):
+    from core.assistant import Assistant
+    from core.config import JarvisConfig
+    a = Assistant(JarvisConfig(), Bus(), State())
+    a.router = router
+    a.tts = SilentTTS()
+    return a
+
+
+def _gated_assistant():
+    from tests.test_turns import _gated
+    r, g, calls = _gated()
+    a = _assistant(r)
+    r.bus = a.bus
+    return a, g, calls
+
+
+def test_a_new_command_replaces_the_running_one_at_once():
+    a, g, calls = _gated_assistant()
+    out = []
+    t = _run(lambda: out.append(a.process_text("please do the old thing for me", channel="phone")))
+    time.sleep(0.3)
+    at = time.monotonic()
+    assert a.process_text("what is new", channel="hud") == "New answer."
+    assert time.monotonic() - at < 1
+    t.join(1)
+    assert out == ["Stopped that: a newer request came in."]
+    g.gate.set()
+    time.sleep(0.3)
+    assert calls == [] and a.router.last_route == "agent_chat"
+    # the conversation stays in the order it was said
+    assert [m["content"] for m in a.session.get_history()] == [
+        "please do the old thing for me", "Opening it now.", "what is new", "New answer."]
+
+
+def test_stop_ends_a_turn_that_is_only_thinking():
+    a, g, calls = _gated_assistant()
+    out = []
+    t = _run(lambda: out.append(a.process_text("please do the old thing for me", speak=True, channel="hud")))
+    time.sleep(0.6)
+    at = time.monotonic()
+    a.kill()
+    t.join(5)
+    assert time.monotonic() - at < 0.5 and out == ["Stopped."]
+    g.gate.set()
+    time.sleep(0.3)
+    assert calls == []
+
+
+def test_a_step_that_finishes_late_is_shown_and_remembered():
+    from core.agent.registry import ToolResult
+    from core.turn import turns
+    a, g, calls = _gated_assistant()
+    old = turns.begin("hud")
+    a.session.add_turn("open it", "", old.id)
+    a.session.add_turn("what is new", "New answer.", turns.begin("voice").id)
+    a._late_step(old, "open_app", ToolResult(True, "Opened it."))
+    assert ("late_step", {"tool": "open_app", "ok": True, "message": "From your earlier request: Opened it."}) in a.bus.events
+    assert [m["content"] for m in a.session.get_history()][1] == "From your earlier request: Opened it."
+
+
+def test_a_cancelled_turn_stops_reading_from_the_model():
+    from core.turn import Turn, TurnCancelled, bind
+    from llm.groq_client import GroqClient
+    turn, closed = Turn("voice"), []
+
+    class Response:
+        encoding = ""
+
+        def close(self):
+            closed.append(1)
+
+        def iter_lines(self, decode_unicode=True):
+            yield 'data: {"a": 1}'
+            turn.cancel()
+            yield 'data: {"a": 2}'
+    with bind(turn), pytest.raises(TurnCancelled):
+        got = []
+        for c in GroqClient._sse(Response()):
+            got.append(c)
+    assert got == [{"a": 1}] and closed == [1]

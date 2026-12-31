@@ -55,6 +55,7 @@ class TelegramBot:
         self.chat_id = str(chat_id)
         self.poll_timeout_s = poll_timeout_s
         self._offset = 0
+        self._newest = 0                 # update id after the newest message received
         self._stop = threading.Event()
         # optional hooks, wired in main.py (all None = text only, as before)
         self.transcribe: Callable[[bytes], str | None] | None = None   # voice note (OGG/Opus) -> text
@@ -160,8 +161,10 @@ class TelegramBot:
                 backoff = min(backoff * 2, 300)
                 continue
             for upd in updates:
-                self._offset = upd["update_id"] + 1
-                self.handle_update(upd, handler)
+                self._offset = self._newest = upd["update_id"] + 1
+                # each on its own thread: "Jarvis, stop" (or a newer request) must get through during a task
+                threading.Thread(target=self.handle_update, args=(upd, handler), name="telegram-command",
+                                 daemon=True).start()
 
     def handle_update(self, upd: dict, handler: Callable[[str], str]) -> str | None:
         msg = upd.get("message") or {}
@@ -177,6 +180,9 @@ class TelegramBot:
         if is_voice:
             text = self._voice_text(msg, secret)
             if text is None:
+                return None
+            if self._newest > upd.get("update_id", 0) + 1:      # typed something while this was transcribed
+                self.send("I skipped that voice note: you've sent something newer.")
                 return None
         if secret:
             self._delete(msg)                 # the code must not stay in the chat history

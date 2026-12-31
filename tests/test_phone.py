@@ -143,20 +143,54 @@ def test_unlock_at_home_with_the_code_still_works(pin):
     assert collect(r.handle("four eight one five", s)) and done == [("front door", "unlock")]
 
 
-def test_process_text_marks_phone_commands_remote():
+def test_phone_commands_are_marked_as_coming_from_the_phone():
     from core.assistant import Assistant
-    seen = []
+    from core.config import JarvisConfig
+    from core.turn import bind, turns
+    from tests.test_sync import Bus, State
+    r, _ = _door_router()
+    a, seen = Assistant(JarvisConfig(), Bus(), State()), []
+    a.router = r
 
-    class FakeRouter:
-        remote = False
-        def is_kill(self, t):
-            return False
+    def process(text, speak, turn):
+        with bind(turn):
+            seen.append(r._from_phone())
+        return "ok"
+    a._process_text = process
+    a.process_text("hi", channel="phone")
+    a.process_text("hi", channel="hud")
+    assert seen == [True, False]
 
-    a = Assistant.__new__(Assistant)
+
+def test_stop_gets_through_while_a_phone_task_runs():
     import threading
-    a._turn_lock = threading.Lock()
-    a.router = FakeRouter()
-    a._process_text = lambda text, speak: seen.append(a.router.remote) or "ok"
-    a.process_text("hi", remote=True)
-    a.process_text("hi")
-    assert seen == [True, False] and a.router.remote is False
+    bot, release, seen = PhoneBot(), threading.Event(), []
+
+    def handler(text):
+        if text == "long task":
+            release.wait(5)
+        seen.append(text)
+        return "ok"
+    batches = [[], [dict(_text("long task"), update_id=1), dict(_text("Jarvis, stop"), update_id=2)]]
+
+    def call(method, **kw):
+        if batches:
+            return batches.pop(0)
+        bot._stop.wait(0.3)
+        release.set()
+        bot.stop()
+        return []
+    bot._call = call
+    bot._poll(handler)
+    for t in threading.enumerate():
+        if t.name == "telegram-command":
+            t.join(5)
+    assert seen == ["Jarvis, stop", "long task"]
+
+
+def test_a_voice_note_older_than_the_last_message_is_skipped():
+    bot, seen = PhoneBot(), []
+    bot.transcribe = lambda audio: "open notepad"
+    bot._newest = 9
+    assert bot.handle_update(_voice(), seen.append) is None
+    assert seen == [] and "newer" in bot.sent[-1]

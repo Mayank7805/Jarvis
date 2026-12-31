@@ -24,6 +24,7 @@ from typing import Iterator
 import requests
 
 from core.text import SentenceSplitter
+from core.turn import TurnCancelled, current_turn
 from llm.gemini_client import GeminiClient, GeminiUnavailable, ToolCallRejected, build_system_prompt, parse_json_loose
 
 log = logging.getLogger(__name__)
@@ -166,7 +167,21 @@ class GroqClient:
     def _sse(r: requests.Response) -> Iterator[dict]:
         # text/event-stream has no charset, so requests would decode it as Latin-1 ("â¯" for U+202F, "â¹" for ₹)
         r.encoding = "utf-8"
-        for line in r.iter_lines(decode_unicode=True):
+        turn = current_turn()
+        if turn is not None:
+            turn.on_cancel(r.close)          # stop the model writing an answer nobody will hear
+        lines = r.iter_lines(decode_unicode=True)
+        while True:
+            try:
+                line = next(lines, None)
+            except Exception:
+                if turn is not None and turn.cancelled.is_set():
+                    raise TurnCancelled(turn.reason) from None
+                raise
+            if turn is not None:
+                turn.check()
+            if line is None:
+                return
             if not line or not line.startswith("data:"):
                 continue
             data = line[5:].strip()
@@ -185,8 +200,11 @@ class GroqClient:
         messages = to_openai_messages(contents, system)
         oa_tools = to_openai_tools(tools)
         errors = []
+        turn = current_turn()
         for model in self._candidates(prefer):
             yielded = False
+            if turn is not None:
+                turn.check()
             try:
                 body = {"messages": messages, "max_tokens": 700, "temperature": 0.3}   # replies are spoken: short
                 if oa_tools:

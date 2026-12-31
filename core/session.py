@@ -40,20 +40,26 @@ class Session:
         self._last_turn = time.monotonic()
         self.lock = threading.RLock()
 
-    def add_turn(self, user: str, assistant: str) -> None:
+    def add_turn(self, user: str, assistant: str, turn_id: int | None = None) -> None:
+        """Remember an exchange. With a turn id it goes in the order the user spoke, so a cancelled turn that
+        winds down after the next one was answered doesn't look like the latest thing said."""
         with self.lock:
             self._maybe_expire()
-            if user:
-                self.history.append({"role": "user", "content": user})
-            if assistant:
-                self.history.append({"role": "assistant", "content": assistant})
+            new = [{"role": r, "content": c} for r, c in (("user", user), ("assistant", assistant)) if c]
+            at = len(self.history)
+            if turn_id is not None:
+                for m in new:
+                    m["turn"] = turn_id
+                while at and self.history[at - 1].get("turn", 0) > turn_id:
+                    at -= 1
+            self.history[at:at] = new
             self.history = self.history[-self.max_turns * 2:]
             self._last_turn = time.monotonic()
 
     def get_history(self) -> list[dict[str, str]]:
         with self.lock:
             self._maybe_expire()
-            return list(self.history)
+            return [{"role": m["role"], "content": m["content"]} for m in self.history]
 
     def _maybe_expire(self) -> None:
         if self.history and time.monotonic() - self._last_turn > self.idle_reset_s:

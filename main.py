@@ -68,7 +68,7 @@ def _start_telegram(cfg, assistant) -> None:
     if cfg.telegram.keep_awake:
         _keep_awake()
     if cfg.telegram.allow_commands:
-        bot.start(lambda text: assistant.process_text(text, speak=False, remote=True))
+        bot.start(lambda text: assistant.process_text(text, speak=False, channel="phone"))
 
 
 # Tools whose result is visible on the PC's screen: after them the phone gets a screenshot
@@ -150,7 +150,7 @@ def _text_console(assistant) -> None:
         except EOFError:
             return
         if text:
-            print("jarvis>", assistant.process_text(text, speak="--speak" in sys.argv))
+            print("jarvis>", assistant.process_text(text, speak="--speak" in sys.argv, channel="console"))
 
 
 def _preimport(*modules: str) -> None:

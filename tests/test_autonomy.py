@@ -249,8 +249,9 @@ def test_kill_phrase_routes_to_kill_even_when_idle():
     assert r.last_route == "kill" and ("Nothing" in out or "nothing" in out)
 
 
-def test_kill_switch_does_not_wait_for_the_turn_lock():
-    """A running task holds the turn lock; process_text must still halt it at once."""
+def test_kill_switch_does_not_wait_for_the_running_turn():
+    """process_text must halt a running task at once."""
+    from core.turn import turns
     from core.assistant import Assistant
     from core.config import JarvisConfig
 
@@ -269,15 +270,12 @@ def test_kill_switch_does_not_wait_for_the_turn_lock():
     r, g, calls, _ = make([])
     a.router = r
     r.agent.running.set()
-    a._turn_lock.acquire()
-    try:
-        done = []
-        t = threading.Thread(target=lambda: done.append(a.process_text("Jarvis, stop")))
-        t.start()
-        t.join(2)
-        assert done and ("Stopped" in done[0] or "Halted" in done[0]) and r.agent.cancel_event.is_set()
-    finally:
-        a._turn_lock.release()
+    turn, done = turns.begin("voice"), []
+    t = threading.Thread(target=lambda: done.append(a.process_text("Jarvis, stop")))
+    t.start()
+    t.join(2)
+    assert done and ("Stopped" in done[0] or "Halted" in done[0]) and r.agent.cancel_event.is_set()
+    assert turn.cancelled.is_set() and turn.rollback
 
 
 def test_undo_that_after_a_finished_task(bus):

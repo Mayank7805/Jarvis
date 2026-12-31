@@ -33,6 +33,7 @@ from core.agent.loop import AgentLoop, AgentResult, autonomy_args as autonomy_ar
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
 from core.persona import current_address, line
 from core.session import PendingConfirmation, Session
+from core.turn import TurnCancelled, current_turn, turns
 from core.text import (detect_language, language_instruction, language_reminder, limit_sentences, parse_ordinal,
                        split_sentences)
 from llm.gemini_client import GeminiUnavailable
@@ -132,7 +133,32 @@ class Connectivity:
 from core.learning import feedback_kind, strategy_of  # noqa: E402
 
 
+class _TurnField:
+    """A Router attribute about the turn in progress (route, tools used). A turn that has been replaced keeps
+    writing to its own copy, so it can't change what the newer turn reports."""
+
+    def __init__(self, default) -> None:
+        self.default = default
+
+    def __set_name__(self, owner, name) -> None:
+        self.name = name
+
+    def _home(self, obj) -> dict:
+        t = current_turn()
+        return t.__dict__ if turns.is_stale(t) else obj.__dict__
+
+    def __get__(self, obj, owner=None):
+        return self if obj is None else self._home(obj).get("_f_" + self.name, self.default)
+
+    def __set__(self, obj, value) -> None:
+        self._home(obj)["_f_" + self.name] = value
+
+
 class Router:
+    last_route = _TurnField("")
+    _turn_tools = _TurnField(())
+    _turn_outcome = _TurnField(None)
+
     def __init__(self, registry, gemini, ollama=None, memory=None, skills=None, event_bus=None,
                  user_name: str = "Mayank", agent_cfg=None) -> None:
         self.registry = registry
@@ -154,10 +180,7 @@ class Router:
         self.dry_run_default = bool(getattr(agent_cfg, "dry_run", False))
         from core.learning import Learner
         self.learner = Learner.from_memory(memory)      # rewards: what worked, what the user disliked
-        self._turn_tools: list[str] = []
-        self._turn_outcome: str | None = None
         self.skill_threshold = float(getattr(agent_cfg, "confidence_threshold", 0.6) if agent_cfg is not None else 0.6)
-        self.last_route = ""
         # Last-chance pause before sends, deletes, orders and shutdowns (see _last_chance)
         self.hold_seconds = 0.0          # set from control.pause_before_send_s (Assistant._init_control)
         self.holding = threading.Event()
@@ -237,6 +260,7 @@ class Router:
         text = (text or "").strip()
         if not text:
             return
+        turn = current_turn()
         lang = detect_language(text)
         session.lang = lang
         reply_parts: list[str] = []
@@ -249,12 +273,17 @@ class Router:
                 if sentence:
                     reply_parts.append(sentence)
                     yield sentence
+        except TurnCancelled:
+            log.info("%r ended early", turn)
         finally:
             reply = " ".join(reply_parts)
-            if secret:      # the security code: keep it out of history, memory and learning
-                session.add_turn("[security code]", reply)
+            if turn is not None and turn.cancelled.is_set() and not secret:
+                # what was said stays in the conversation; nothing is learned from half a turn
+                session.add_turn(text, reply, turn.id)
+            elif secret:      # the security code: keep it out of history, memory and learning
+                session.add_turn("[security code]", reply, turn.id if turn else None)
             else:
-                session.add_turn(text, reply)
+                session.add_turn(text, reply, turn.id if turn else None)
                 self._after_turn(text, reply)
                 self.learner.record(text, self.last_route or "", self._turn_tools, self._turn_outcome, reply)
 
@@ -270,6 +299,13 @@ class Router:
             except Exception as e:
                 log.debug("memory save failed: %s", e)
         threading.Thread(target=work, name="memory-save", daemon=True).start()
+
+    @staticmethod
+    def _checkpoint() -> None:
+        """Leave now if this turn has been stopped or replaced."""
+        t = current_turn()
+        if t is not None:
+            t.check()
 
     def _route(self, text: str, session: Session, lang: str) -> Iterator[str]:
         low = text.lower().strip(" .!?")
@@ -315,6 +351,7 @@ class Router:
                     return
             # anything else: drop the pending action and treat as a new request
 
+        self._checkpoint()
         # 2. session control
         if _RESET.match(low):
             session.reset()
@@ -364,6 +401,7 @@ class Router:
             yield from self._run_plan(steps, text, session, lang)
             return
 
+        self._checkpoint()
         # 5. keyword skills
         if self.skills is not None:
             hit = self.skills.route_to_skill(text, min_confidence=self.skill_threshold)
@@ -447,7 +485,7 @@ class Router:
         st = getattr(pending, "agent_state", None)
         what = autonomy.hold_phrase(self.registry, name, args, getattr(st, "goal", "") or "")
         secs = float(self.hold_seconds or 0)
-        if not what or secs <= 0 or self.remote:
+        if not what or secs <= 0 or self._from_phone():
             return True
         self._hold_cancel.clear()
         self.holding.set()
@@ -460,7 +498,8 @@ class Router:
             yield self.localize(f"{what} in {secs:g} seconds. Say stop to cancel.", lang)
             start = quiet = time.monotonic()
             while True:
-                if self._hold_cancel.is_set() or (not was_stopped and stopped()):
+                turn = current_turn()
+                if self._hold_cancel.is_set() or (turn is not None and turn.cancelled.is_set()) or (not was_stopped and stopped()):
                     cancelled = True
                     break
                 now = time.monotonic()
@@ -498,6 +537,11 @@ class Router:
         status = "partial" if result.status == "done" and any(not st.get("ok") for st in steps) else result.status
         self._turn_outcome = status if status in ("done", "partial", "cancelled", "limit", "failed") else None
         self._emit("agent_result", {"status": result.status})
+        turn = current_turn()
+        if result.status == "needs_confirmation" and turn is not None and turn.cancelled.is_set():
+            if result.audit is not None:         # stopped or replaced while asking: there is nothing to confirm
+                self.agent.audit.finish(result.audit, "cancelled", why=turn.reason)
+            return
         if result.status == "needs_confirmation":
             session.pending = PendingConfirmation(prompt=result.prompt, steps=[], results=[], lang=lang,
                                                   agent_state=result.state)
@@ -611,11 +655,15 @@ class Router:
         from core import security
         return security.protected(*self._pending_action(pending))
 
-    remote = False      # True while handling a command from the phone (set by Assistant.process_text)
+    remote = False      # tests: pretend every command comes from the phone
+
+    def _from_phone(self) -> bool:
+        t = current_turn()
+        return self.remote or (t is not None and t.channel == "phone")
 
     def _remote_refusal(self, pending) -> str | None:
         """Doors, locks and gates are never opened from the phone unless the user allowed it in settings."""
-        if not self.remote or pending is None or self._needs_code(pending) != "home security":
+        if not self._from_phone() or pending is None or self._needs_code(pending) != "home security":
             return None
         from core.config import get_config
         if get_config().telegram.allow_remote_unlock:
@@ -639,7 +687,8 @@ class Router:
             session.pending = pending
             return None, f"I need your security code for this, {addr}, not a yes. Say the code, or say no."
         result = security.verify(low)
-        voice = getattr(self, "voice_check", None)           # set by the voice loop: (match, score)
+        turn = current_turn()                               # set by the voice loop: (match, score)
+        voice = getattr(turn, "voice_check", None) or getattr(self, "voice_check", None)
         self.voice_check = None                                # used once
         if result == "ok" and voice is not None and voice[0] is False:
             log.warning("Right security code, but not the owner's voice (score %.2f): refused", voice[1])
@@ -848,12 +897,15 @@ class Router:
                 n = 0
                 for s in self.ollama.stream_chat(text, history=history, memory_context=memory_context,
                                                  extra_system=offline_extra):
+                    self._checkpoint()
                     n += 1
                     if n > max_sentences:
                         break
                     yield s
                 if n:
                     return
+            except TurnCancelled:
+                raise
             except Exception as e:
                 log.warning("Ollama failed too: %s", e)
 

@@ -135,7 +135,7 @@ def client(monkeypatch):
         router = FakeRouter()
         detector = None
 
-        def process_text(self, text, speak=False):
+        def process_text(self, text, speak=False, channel="api"):
             return f"echo: {text}"
 
     FakeAssistant.ready.set()

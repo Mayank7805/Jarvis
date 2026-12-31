@@ -151,7 +151,7 @@ def post_command(cmd: CommandRequest) -> dict:
     if _assistant is None or _assistant.router is None:
         raise HTTPException(503, "Jarvis is still starting")
     t0 = time.perf_counter()
-    reply = _assistant.process_text(cmd.text, speak=cmd.speak)
+    reply = _assistant.process_text(cmd.text, speak=cmd.speak, channel="api")
     return {"text": cmd.text, "reply": reply, "route": _assistant.router.last_route,
             "ms": round((time.perf_counter() - t0) * 1000)}
 
@@ -213,12 +213,12 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 await ws.send_text(json.dumps({"event": "pong", "data": {}}))
             elif kind == "command" and _assistant is not None and msg.get("text"):
                 loop = asyncio.get_running_loop()
-                loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")))
+                loop.run_in_executor(None, _assistant.process_text, str(msg["text"])[:2000], bool(msg.get("speak")), "hud")
             elif kind == "activate" and _assistant is not None and _assistant.detector is not None:
                 _assistant.detector.external_trigger.set()
             elif kind == "stop" and _assistant is not None:
                 # HUD STOP = kill switch: stop speech, halt the task (rolls back at its next step) and drop a
-                # task paused for a yes. The mic is deliberately deaf while speaking, so this is the barge-in.
+                # task paused for a yes.
                 if callable(getattr(_assistant, "kill", None)):
                     loop = asyncio.get_running_loop()
                     loop.run_in_executor(None, _assistant.kill)
