@@ -213,7 +213,7 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   |---|---|---|
   | 0 READ | search, read files, observe | acts freely |
   | 1 ACT | open apps, notes, volume | acts, then tells you |
-  | 2 SENSITIVE | send email/messages, system commands, running a new skill for real, anything touching secrets | asks for a "yes" |
+  | 2 SENSITIVE | send email/messages, system commands, running any skill Jarvis wrote for real (new or kept, every time), anything touching secrets | asks for a "yes" |
   | 3 DESTRUCTIVE | delete, shutdown, real-money orders, risky clicks | asks for a "yes" every time, never pre-approved; orders need the security code |
 
   Budgets per task (`agent:` in the config): steps, time, model calls (the cost cap), files touched and
@@ -229,7 +229,7 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   | "Why did you do that?" | Honest answer from the audit log (`data/logs/autonomy.jsonl`), which records the reason given at every step |
   | "Dry run: clean up my desktop" | Plans and simulates: only read-only steps run, the rest are shown as "simulated" with their tier |
   | "No, not like that, …" | Stored as a high-priority lesson that replaces the old approach, then acted on |
-  | "Keep that skill" / "Discard that skill" | A skill Jarvis wrote for a missing capability (`skills/_generated/`, sandbox-tested) is kept as a tool; otherwise it's deleted when the session ends |
+  | "Keep that skill" / "Discard that skill" | A skill Jarvis wrote for a missing capability (`skills/_generated/`, sandbox-tested) is kept as a tool, which still asks before each run; otherwise it's deleted when the session ends |
 
   After each task a short lesson (goal, what worked, what failed) goes to long-term memory and is shown to the
   model the next time a similar request comes up.

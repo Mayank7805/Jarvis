@@ -225,14 +225,22 @@ def _set_brightness_undoable(**args) -> ToolResult:
 # ── generated skills (core/agent/skill_forge.py) ─────────────────────────
 
 def register_generated(r: ToolRegistry, forge, name: str) -> None:
-    """Expose a kept generated skill as an ordinary tool, skill_<name>. The user approved it with
-    "keep that skill", so it runs without asking; the runner still refuses deletes, overwrites,
-    process starts and secrets."""
+    """Expose a kept generated skill as a tool, skill_<name>. Keeping it saves the code, it is not a yes to every run:
+    a real run can use the internet and write files, so each one asks."""
     meta = forge.index().get(name) or {}
     params = dict(meta.get("parameters") or {"type": "object"})
     params.setdefault("type", "object")
-    r.register(Tool(f"skill_{name}", f"[Skill Jarvis wrote, approved by the user] {meta.get('description', name)}",
-                    params, lambda **a: forge.run(name, a, sandbox=False)))
+    r.register(Tool(f"skill_{name}", f"[Skill Jarvis wrote and the user kept; asks before each run] {meta.get('description', name)}",
+                    params, lambda **a: forge.run(name, a, sandbox=False),
+                    safety=Safety.CONFIRM, confirm_text=lambda a: _skill_question(name, a)))
+
+
+def _skill_question(name: str, args: dict | None, kept: bool = True) -> str:
+    """What will run and with which values, all of them: the yes is for exactly this run."""
+    values = ", ".join(f"{k}: {v}" for k, v in (args or {}).items())
+    which = "my saved skill" if kept else "the new skill"
+    return (f"Shall I run {which} {name.replace('_', ' ')}{' with ' + values if values else ''}? "
+            "It can use the internet and create files.")
 
 
 def _register_file_ops(r: ToolRegistry) -> None:
@@ -279,15 +287,13 @@ def _register_forge(r: ToolRegistry) -> None:
                 **{"parameters?": {"type": "object", "description": "JSON schema of run()'s keyword arguments"}}),
              forge.create))
     add(Tool("run_skill", "Run a generated skill. sandbox=true (default) is a safe trial with no network and no "
-             "writes outside a temp folder; sandbox=false runs it for real (needs passed tests and, for a skill "
-             "on probation, the user's yes).",
+             "writes outside a temp folder; sandbox=false runs it for real (needs passed tests and the "
+             "user's yes, every time).",
              _s(name=STR, **{"args?": {"type": "object"}, "sandbox?": {"type": "boolean"}}),
              lambda name, args=None, sandbox=True: forge.run(name, args or {}, sandbox),
-             safety_fn=lambda a: Safety.SAFE if a.get("sandbox", True) or
-             (forge.index().get(a.get("name"), {}).get("status") == "kept") else Safety.CONFIRM,
-             confirm_text=lambda a: f"Shall I run the new skill {str(a.get('name', '')).replace('_', ' ')} for real"
-                                    f"{' with ' + str(a.get('args'))[:100] if a.get('args') else ''}? "
-                                    "It passed its sandbox tests."))
+             safety_fn=lambda a: Safety.SAFE if a.get("sandbox", True) else Safety.CONFIRM,
+             confirm_text=lambda a: _skill_question(str(a.get("name", "")), a.get("args"),
+                                                    forge.index().get(a.get("name"), {}).get("status") == "kept")))
     add(Tool("list_skills", "List the skills Jarvis has written (kept and on probation).", _s(), forge.listing))
     for name in forge.kept():
         try:

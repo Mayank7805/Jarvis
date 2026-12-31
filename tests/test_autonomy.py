@@ -432,7 +432,7 @@ def run(mode="net"):
     assert not (tmp_path / "escape.txt").exists()
 
 
-def test_real_run_needs_passed_tests_and_the_tool_asks_for_yes(forge):
+def test_real_run_needs_passed_tests_and_the_tool_asks_for_yes(forge, monkeypatch):
     bad_tests = "def test_fails():\n    assert run() == 'nope'"
     forge.create("broken_skill", "broken", "def run():\n    return 'x'", bad_tests, "test")
     assert not forge.run("broken_skill", sandbox=False).ok          # failed tests: never for real
@@ -449,7 +449,19 @@ def test_real_run_needs_passed_tests_and_the_tool_asks_for_yes(forge):
         assert autonomy.needs_yes(reg, "run_skill", {"name": "word_counter", "sandbox": False})   # probation: yes
         assert not autonomy.needs_yes(reg, "run_skill", {"name": "word_counter"})                  # sandbox: free
         assert forge.keep().ok and "skill_word_counter" in reg.names()                            # keep → a tool
-        assert not autonomy.needs_yes(reg, "run_skill", {"name": "word_counter", "sandbox": False})
+        # keeping it is not a yes to every run: both ways of running it for real ask, each time, showing all values
+        runs = []
+        monkeypatch.setattr(forge, "run", lambda n, a=None, sandbox=True: runs.append((n, a, sandbox)) or ToolResult(True, "3"))
+        long = "word " * 60
+        for name, args in [("run_skill", {"name": "word_counter", "args": {"text": long}, "sandbox": False}),
+                           ("skill_word_counter", {"text": long})]:
+            assert autonomy.needs_yes(reg, name, args) and autonomy.tier_of(reg, name, args) == 2
+            assert reg.call(name, args).data["needs_confirmation"] and runs == []
+            q = reg.get(name).describe_confirmation(args)
+            assert "word counter" in q and q.count("word ") >= 60 and "internet" in q
+            assert reg.call(name, args, confirmed=True).ok and len(runs) == 1
+            assert reg.call(name, args).data["needs_confirmation"] and len(runs) == 1       # the next run asks again
+            runs.clear()
     finally:
         skill_forge.get_forge = orig
 

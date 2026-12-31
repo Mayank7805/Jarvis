@@ -94,7 +94,7 @@ def tier_of(registry: ToolRegistry, name: str, args: dict, goal: str = "") -> in
     if name == "run_command":
         return 0 if safety == Safety.SAFE else 2
     if name == "run_skill":
-        return 0 if args.get("sandbox", True) else (2 if safety == Safety.CONFIRM else 1)
+        return 0 if args.get("sandbox", True) else 2
     if name == "clipboard":
         return 0 if args.get("action") == "read" else 1
     if name == "find_files":
