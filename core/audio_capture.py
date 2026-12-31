@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 # Called with the mic level (0-1, relative to the speech threshold) about 20 times a second while
 # recording, so the HUD's core can follow your voice. Set by core/assistant.py; never blocks.
 level_listener = None
+last_pause_s = 0.0          # silence waited for at the end of the latest recording: part of what the user waits
 _LEVEL_EVERY_S = 0.05
 
 
@@ -127,6 +128,8 @@ def record_speech(
                       has been heard (None = same as silence_duration)
     hold_ratio        after onset, levels above silence_threshold x this still count as speech
     """
+    global last_pause_s
+    last_pause_s = 0.0
     audio_state.wait_until_mic_free(30)
     frames: list[np.ndarray] = []
     pre_roll: list[np.ndarray] = []  # keep a little audio before speech onset
@@ -182,6 +185,7 @@ def record_speech(
             if silent_time >= needed or elapsed >= max_record_seconds:
                 break
 
+    last_pause_s = silent_time
     audio = np.concatenate(frames) if frames else None
     if audio is None or len(audio) < sample_rate * 0.3:
         return None

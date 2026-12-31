@@ -88,6 +88,15 @@ Do the first check before any real message. Opening a chat marks its messages as
       It says "sent" only when the message is in the chat, otherwise that it couldn't confirm it.
 - [ ] "Is that the shortest route?" → either a fresh lookup, or it says it didn't look one up. No made-up distances.
 
+## 6d. Speech-to-text on your own voice
+
+Close Jarvis first, or it will carry the commands out.
+
+- [ ] `python -m scripts.stt_compare record` → 20 commands (7 English, 6 Hindi, 7 Hinglish), about 4 minutes.
+      Use your usual seat and voice. Stop with q any time; running it again carries on. `--only 7` redoes one.
+- [ ] `python -m scripts.stt_compare compare` → a table of what each engine understood and how long it took, also in
+      `data/stt_test/results.md`. The recordings go to Groq only, or also to Gemini with `--gemini`.
+
 ## 7. World dashboard
 
 - [ ] "What's happening in the world" opens the full-screen dashboard: headline cards with images,

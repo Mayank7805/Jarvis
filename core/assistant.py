@@ -392,6 +392,7 @@ class Assistant:
         """Two-way conversation: after the wake word, keep talking back and forth without it until the user
         goes quiet or says goodbye. The user can talk over a reply to interrupt it (core/barge_in.py); what
         they said then becomes the next turn directly."""
+        from core import audio_capture
         from core.audio_capture import record_speech
         a = self.cfg.audio
         conv = self.cfg.conversation
@@ -407,11 +408,13 @@ class Assistant:
                 state_machine.mic(LISTENING)
                 if heard is not None:
                     audio, heard = heard, None
+                    pause = 0.0                      # an interruption doesn't report its pause
                 else:
                     audio = record_speech(sample_rate=a.sample_rate, channels=a.channels, block_size=a.block_size,
                                           silence_threshold=self.silence_threshold, silence_duration=a.silence_duration,
                                           opening_pause=a.opening_pause, max_record_seconds=a.max_record_seconds,
                                           no_speech_timeout=a.no_speech_timeout)
+                    pause = audio_capture.last_pause_s
                 answers = self._open_question()        # what the user may just have answered
                 timer.mark("record")
                 if audio is None:
@@ -462,8 +465,9 @@ class Assistant:
 
                 def first_audio():
                     timer.mark("tts_first_audio")
-                    log.info("Latency end-of-speech -> first audio: %.2fs",
-                             sum(v for k, v in timer.stages.items() if k != "record"))
+                    latency = sum(v for k, v in timer.stages.items() if k != "record")
+                    log.info("Latency end-of-speech -> first audio: %.2fs (%.2fs counting the pause that ended the "
+                             "recording)", latency, latency + pause)
 
                 try:
                     reply, cut = self._speak_interruptible(gen, turn, on_first_audio=first_audio)
