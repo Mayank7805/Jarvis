@@ -148,7 +148,7 @@ def test_use_tools_call_widens_the_next_turn():
     from tests.test_agent_loop import make
     r, g, calls = make([
         [("call", "use_tools", {"groups": ["browser"]})],
-        [("text", "Done.")],
+        [("text", "Four.")],
     ])
     from core.session import Session
     from llm.router import collect

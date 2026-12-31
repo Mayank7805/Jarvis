@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Iterator
 
-from core.agent import autonomy
+from core.agent import autonomy, claims, send_guard
 from core.agent.autonomy import Budget
 from core.agent.executor import Executor, Outcome, classify_confirmation
 from core.agent.loop import AgentLoop, AgentResult, autonomy_args as autonomy_args_safe
@@ -79,6 +79,16 @@ _RECENT_TASK_S = 15 * 60   # a correction / "why" refers to an autonomous task t
 
 _DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell me more|long answer|vistar se|detail mein)\b", re.I)
 
+
+# A yes with one of these in it is not a plain yes
+_CHANGES = re.compile(r"\b(but|instead|change|rather|actually|except|wait|make it|not|don'?t|lekin|magar|badal\w*|nahi|nahin|"
+                      r"no|cancel|stop|abort|ruko)\b", re.I)
+_NUMBER = re.compile(r"\d|\b(one|two|three|four|five|six|seven|eight|nine|ten|ek|do(?= baje)|teen|char|paanch|chhe|saat|aath|nau|shunya)\b", re.I)
+# Words that add nothing to "yes, send it"
+_SEND_WORDS = {"the", "message", "it", "that", "this", "now", "to", "him", "her", "them", "right", "you", "can",
+               "away", "bhej", "bhejo", "bhejdo", "de", "dijiye", "usko", "use", "text", "sir", "jarvis", "thanks", "that's", "correct"}
+_FIXES_MESSAGE = re.compile(r"^(no|nope|nah|yes|yeah|yep|sure|ok|okay|nahi|nahin|haan|ji|wait|actually|sorry|send|to|say|write|make it)\b|"
+                            r"\b(change|instead|correct|wrong|make it|tell (him|her|them)|spell\w*|message|likho|bhej\w*|badlo|badal)\b", re.I)
 
 # Tools whose arguments need understanding, not regex slicing ("write a poem" ≠ type "a poem")
 # ...and market actions, where a keyword ("bitcoin") says little about intent: "what's the trend on the
@@ -321,11 +331,14 @@ class Router:
         # 1. pending confirmation
         turn = current_turn()
         late_code = getattr(turn, "secret", False) and self._has_code(low)    # a code nobody is waiting for: no model sees it
+        waiting = getattr(turn, "correcting", None)       # a send question this turn corrects (closed by open_turn)
         pending = session.take_pending()
         if pending is not None:
             if not self._answers(low, turn, pending):
                 self._drop_pending(pending)
-                if is_answer(low) or late_code:
+                if self._corrects(low, turn, pending):
+                    waiting = pending
+                elif is_answer(low) or late_code:
                     yield from self._nothing_to_confirm(lang)
                     return
             else:
@@ -361,6 +374,18 @@ class Router:
         elif ((session.answer_closed and is_answer(low)) or getattr(turn, "confirm_only", False)
               or late_code):
             yield from self._nothing_to_confirm(lang)      # a yes to something already answered, stopped or replaced
+            return
+
+        # 1b. "no, to Rahul" / "yes but say 3 pm": the message is asked again with the correction, never sent as it was
+        if waiting is not None:
+            if self.agent is None or not self._gemini_ok():
+                yield "Nothing was sent. Please tell me again who it's for and what to say."
+                return
+            name, args = self._pending_action(waiting)
+            hint = (f"The user was just asked: \"{waiting.prompt}\" and did not say a plain yes, so NOTHING was sent. If their "
+                    f"words correct the name or the text, call {name} again with the correction (it asks them again). "
+                    "If they only want to stop, say it was not sent. Otherwise do what they ask now.")
+            yield from self._agent_with_fallback(text, session, lang, hint=hint)
             return
 
         self._checkpoint()
@@ -447,6 +472,33 @@ class Router:
 
     # ── confirmations ─────────────────────────
 
+    def _is_send(self, pending) -> bool:
+        name, _args = self._pending_action(pending)
+        return name in send_guard.SEND_TOOLS or "Send it?" in (pending.prompt or "")
+
+    def _plain_answer(self, low: str, pending) -> bool:
+        """Only a yes or a no, or is something added ("yes, but say 3 pm", "no, to Rahul")? For a message every
+        extra word counts as a correction; for the rest only words that change something."""
+        if classify_confirmation(low) == "yes" and _CHANGES.search(low):
+            return False                             # "yes... no, wait"
+        if not self._is_send(pending):
+            return True
+        if _NUMBER.search(low):
+            return False                             # "yes, three" corrects a time
+        if is_answer(low):
+            return True
+        tool, args = self._pending_action(pending)
+        name = set(re.findall(r"\w+", str(args.get("contact") or args.get("to") or "").lower()))
+        extra = [w for w in re.findall(r"[\w']+", low) if w not in name and w not in _SEND_WORDS and not is_answer(w)
+                 and w not in (("whatsapp",) if tool == "whatsapp_send" else ("email", "mail"))]
+        return not extra
+
+    def _corrects(self, low: str, turn, pending) -> bool:
+        """Said where and while the send question was open, but more than a yes or no."""
+        return (self._is_send(pending) and not pending.expired and bool(_FIXES_MESSAGE.search(low))
+                and (turn is None or not pending.turn_id or (turn.answers == pending.turn_id and place(turn.channel) == place(pending.channel)))
+                and not self._plain_answer(low, pending))
+
     def _answers(self, low: str, turn, pending: PendingConfirmation) -> bool:
         """Is this an answer to `pending`? It must come from the place that was asked, while that very question
         was open, and be a yes / no (or the security code). Anything else is a new request, which cancels it."""
@@ -455,7 +507,8 @@ class Router:
         if turn is not None and pending.turn_id:
             if turn.answers != pending.turn_id or place(turn.channel) != place(pending.channel):
                 return False
-        if classify_confirmation(low) is not None and (is_answer(low) or not self._needs_code(pending)):
+        if classify_confirmation(low) is not None and (is_answer(low) if self._needs_code(pending)
+                                                       else self._plain_answer(low, pending)):
             return True
         if self._needs_code(pending):
             from core import security
@@ -472,6 +525,8 @@ class Router:
                     getattr(turn, "secret", False) and self._has_code(low)):
                 return                       # handled (or refused) by _route
             session.take_pending()
+        if turn is not None and self._corrects(low, turn, pending):
+            turn.correcting = pending
         self._drop_pending(pending)
 
     def _drop_pending(self, pending: PendingConfirmation) -> None:
@@ -504,10 +559,12 @@ class Router:
 
     # ── agent ─────────────────────────────────
 
-    def _start_agent(self, text: str, session: Session, lang: str, dry_run: bool | None = None):
+    def _start_agent(self, text: str, session: Session, lang: str, dry_run: bool | None = None, hint: str = ""):
         detail = bool(_DETAIL.search(text))
         extra = (language_instruction(lang) + (" The user asked for detail: up to 6 sentences is fine." if detail else "")
                  + "\n" + self._context_hint(session, with_history=False))
+        if hint:
+            extra += "\n" + hint
         learned = self.learner.guidance(text)
         if learned:
             extra += "\n" + learned
@@ -520,13 +577,13 @@ class Router:
                               max_sentences=6 if detail else 2,
                               dry_run=self.dry_run_default if dry_run is None else dry_run)
 
-    def _agent_with_fallback(self, text: str, session: Session, lang: str, dry_run: bool | None = None
-                             ) -> Iterator[str]:
+    def _agent_with_fallback(self, text: str, session: Session, lang: str, dry_run: bool | None = None,
+                             hint: str = "") -> Iterator[str]:
         """Run the agent; if the language models fail before it says anything, fall back to offline chat;
         if they fail midway, say so instead of crashing."""
         spoke: list[str] = []
         try:
-            for s in self._drive_agent(self._start_agent(text, session, lang, dry_run=dry_run), session, lang):
+            for s in self._drive_agent(self._start_agent(text, session, lang, dry_run=dry_run, hint=hint), session, lang):
                 spoke.append(s)
                 yield s
             return
@@ -860,7 +917,10 @@ class Router:
             speech = refusal
         elif outcome.status == "needs_confirmation" and self._needs_code(session.pending):
             speech += " Please say your security code."
-        if lang != "en" and not any(r.data and isinstance(r.data, dict) and r.data.get("path") for r in outcome.results):
+        # a question about a message, or how a send ended, is never reworded by a model
+        exact = (outcome.status == "needs_confirmation" and session.pending is not None and self._is_send(session.pending)
+                 ) or any(isinstance(r.data, dict) and r.data.get("send_stopped") for r in outcome.results)
+        if lang != "en" and not exact and not any(r.data and isinstance(r.data, dict) and r.data.get("path") for r in outcome.results):
             speech = self.localize(speech, lang)
         for s in split_sentences(speech) or [speech]:
             yield s
@@ -950,6 +1010,16 @@ class Router:
     # ── conversation ──────────────────────────
 
     def _chat(self, text: str, session: Session, lang: str, use_gemini: bool = True) -> Iterator[str]:
+        """Plain conversation. No tool runs here, so nothing may be claimed as done."""
+        for s in self._chat_raw(text, session, lang, use_gemini):
+            kind = claims.problem(s, [], text)
+            if kind:
+                log.warning("Not said, no tool did it: %s", s[:200])
+                yield claims.honest([kind], [])
+                return
+            yield s
+
+    def _chat_raw(self, text: str, session: Session, lang: str, use_gemini: bool = True) -> Iterator[str]:
         history = session.get_history()
         memory_context = self._memory_context(text)
         detail = bool(_DETAIL.search(text))

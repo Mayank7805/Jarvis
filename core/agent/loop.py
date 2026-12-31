@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from core.agent import autonomy
+from core.agent import autonomy, claims, send_guard
 from core.agent.autonomy import AuditTrail, Budget
 from core.agent.registry import ToolRegistry, ToolResult
 from core.turn import STOP, TAKEOVER, Turn, TurnCancelled, bind, current_turn
@@ -51,7 +51,8 @@ Acting:
 - Solve it with your tools instead of telling the user how. If something is off (e.g. location), turn it on
   with its tool, then finish. Never say "I can't" while a tool could do it.
 - Two or more actions: first one short plan sentence, then the tools. Read every result; if one failed try
-  another way once, then say what went wrong. Never claim what a tool didn't confirm; never invent tools.
+  another way once, then say what went wrong. Say sent / checked / changed / shown only for what a tool did in
+  this turn; route figures only from directions, called now. Never invent tools.
 - Confirmations are handled for you: just call the tool. Don't ask what to do next when it's obvious.
 - Give the answer once, after the results: a short spoken report, no markdown, no step narration.
 Showing:
@@ -67,8 +68,8 @@ PC_RULES = """Operating apps and sites:
 - Desktop apps: open_app or window_action(focus), read_window for numbered controls, then click_element /
   set_text by number; read again after changes; click_on_screen if a control isn't listed. To type into a new
   editor: open_app, new_document, type_text(window=...).
-- WhatsApp messages: whatsapp_send(contact, message) does the whole send; don't drive WhatsApp by hand. If it
-  says it didn't send, tell the user why; never press Send yourself.
+- WhatsApp messages: whatsapp_send(contact, message) does the whole send, asks once and checks the chat; WhatsApp
+  can't be driven by hand. A corrected name or text: call it again with the correction.
 - Sites: browser_open, browser_read, then browser_click / browser_type by number. Never browser_open a search
   engine (captcha): use web_lookup. Report what the app or page actually shows, read back.
 - Never buy, pay, send, post, delete or submit anything the user didn't clearly ask for."""
@@ -184,6 +185,8 @@ class AgentState:
     wants_action: bool = False      # the request asks for something to be done, not explained
     nudged_instructions: bool = False
     nudged_text_call: bool = False
+    wins: list = field(default_factory=list)          # claims.Win: tools that succeeded in this turn
+    nudged_claim: bool = False      # already told once that it claimed something no tool did
     turn_token: Turn | None = None  # the user's turn this run works for: its cancel flag stops the run
 
 
@@ -288,14 +291,16 @@ class AgentLoop:
             if approved:
                 res = self._call(st, first, confirmed=True)
             else:
-                res = ToolResult(False, "The user said no, so this was not done. Do not retry it.")
                 args = dict(first.args or {})
+                res = ToolResult(False, "The user said no, so this was not done. Do not retry it.")
+                if send_guard.is_send(first.name, args):        # a no to sending ends it: no other route
+                    res = ToolResult(False, "Okay, I haven't sent it.", {"send_stopped": True})
                 self.event_cb("agent_step_done", {"tool": first.name, "ok": False, "message": "declined"})
                 self.audit.step(st.audit, tool=first.name, args=autonomy_args(args),
                                 tier=autonomy.tier_of(self.registry, first.name, args, st.goal), reason=st.reason,
                                 ok=False, result="declined by the user", declined=True)
             st.responses.append(self._response_part(first, res))
-            paused = yield from self._run_calls(st, rest)
+            paused = (yield from self._send_stopped(st, res)) or (yield from self._run_calls(st, rest))
         finally:
             running.clear()
             acting.clear()
@@ -374,6 +379,7 @@ class AgentLoop:
                 return AgentResult("limit", used_tools)
 
             calls, spoken, said, held, n = [], [], [], [], 0
+            doubts, after = [], []            # claims no tool backs, and what was said after one
             wrote_call = False
             st.model_calls += 1
             try:
@@ -395,6 +401,11 @@ class AgentLoop:
                             if (st.dry_run and st.steps > 0) or (
                                     st.wants_action and st.steps == 0 and _INSTRUCTS_USER.search(clean)):
                                 held.append(clean)
+                                continue
+                            wrong = "" if st.dry_run else claims.problem(clean, st.wins, st.goal)
+                            if wrong or doubts:
+                                doubts.append(wrong or "claim")
+                                after.append(clean)
                                 continue
                             spoken.append(clean)
                             st.spoken.append(clean)
@@ -426,7 +437,17 @@ class AgentLoop:
                 self._nudge(st, said, "You wrote a tool call as text instead of calling the tool, so nothing happened. "
                                       "Make a real tool call now; don't repeat what you already said.")
                 continue
-            if not calls and held and st.wants_action and st.steps == 0 and not st.nudged_instructions:
+            if doubts and not calls:
+                log.warning("Not said, no tool did it: %s", " ".join(after)[:300])
+                said = [x for x in said if x not in after]
+                if not st.nudged_claim:
+                    st.nudged_claim = True
+                    st.contents.append(types_user(claims.NUDGE))
+                    continue
+                line = claims.honest(doubts, st.wins)
+                said.append(line)
+                yield line
+            if not calls and not doubts and held and st.wants_action and st.steps == 0 and not st.nudged_instructions:
                 st.nudged_instructions = True
                 self._nudge(st, said, "Don't tell the user how to do it, ask permission for harmless steps, or ask a "
                                       "question before you've looked: do it yourself with your tools, now. Look first "
@@ -437,7 +458,7 @@ class AgentLoop:
                                       "the user for a yes by themselves. Only if no tool can do it, say so in one "
                                       "sentence and do everything around it.")
                 continue
-            if not calls and not st.nudged and _ANNOUNCES_ACTION.search(" ".join(spoken)):
+            if not calls and not doubts and not st.nudged and _ANNOUNCES_ACTION.search(" ".join(spoken)):
                 # Lighter models sometimes say "Opening the calculator" and stop without calling a tool.
                 from google.genai import types
                 st.nudged = True
@@ -455,7 +476,8 @@ class AgentLoop:
                         yield summary
                 else:
                     for h in held:
-                        yield h
+                        if not claims.problem(h, st.wins, st.goal):
+                            yield h
                 self.audit.finish(st.audit, "done", report=" ".join(said)[:400], steps_used=st.steps,
                                   model_calls=st.model_calls, files=sorted(st.files)[:50])
                 self._remember_finished(st)
@@ -505,7 +527,8 @@ class AgentLoop:
                 res = self._simulate(st, fc, args, tier)
                 st.responses.append(self._response_part(fc, res))
                 continue
-            if autonomy.needs_yes(self.registry, fc.name, args, st.goal):
+            blocked = tool is not None and tool.guarded and (send_guard.check(fc.name, args) or _OK).refuse
+            if not blocked and autonomy.needs_yes(self.registry, fc.name, args, st.goal):
                 secret = autonomy.sensitive_reason(args, fc.name)
                 if tool.safety_for(args).value == "confirm":
                     prompt = tool.describe_confirmation(args)
@@ -525,9 +548,24 @@ class AgentLoop:
                 return AgentResult("needs_confirmation", True, prompt=prompt, state=st, audit=st.audit)
             res = self._call(st, fc)
             st.responses.append(self._response_part(fc, res))
+            ended = yield from self._send_stopped(st, res)
+            if ended is not None:
+                return ended
         st.contents.append(types.Content(role="user", parts=st.responses))
         st.responses = []
         return None
+
+    def _send_stopped(self, st: AgentState, res: ToolResult) -> Iterator[str]:
+        """A send was refused, declined or couldn't be confirmed: say so and end the task here. The model gets no
+        further turn, so it can neither try another way nor call it sent."""
+        if not (isinstance(res.data, dict) and res.data.get("send_stopped")):
+            return None
+        self.audit.finish(st.audit, "failed", report=res.message, steps_used=st.steps, model_calls=st.model_calls,
+                          why="send stopped")
+        self._remember_finished(st)
+        self.event_cb("agent_done", {"status": "failed", "steps": st.steps})
+        yield res.message
+        return AgentResult("failed", True)
 
     def _call(self, st: AgentState, fc, confirmed: bool = False) -> ToolResult:
         args = dict(fc.args or {})
@@ -549,12 +587,14 @@ class AgentLoop:
         if isinstance(res.data, dict):
             st.files.update(str(f) for f in res.data.get("files_written") or [])
         st.failures = 0 if res.ok else st.failures + 1
+        if res.ok:
+            st.wins.append(claims.Win(fc.name, res.message or "", res.verified))
         self.audit.step(st.audit, tool=fc.name, args=autonomy_args(args), tier=tier, reason=st.reason, ok=res.ok,
                         result=(res.message or "")[:300], confirmed=confirmed)
         self.event_cb("agent_step_done", {"index": st.steps - 1, "tool": fc.name, "ok": res.ok,
                                           "message": (res.message or "")[:160]})
         log.info("agent step %d %s(%s) -> %s %s", st.steps, fc.name, _safe_args(args), res.ok, (res.message or "")[:120])
-        if not res.ok and 0 < st.failures <= self.budget.max_retries:
+        if not res.ok and not (isinstance(res.data, dict) and res.data.get("send_stopped")) and 0 < st.failures <= self.budget.max_retries:
             res = ToolResult(False, f"{res.message} (Failed attempt {st.failures} of {self.budget.max_retries + 1} "
                                     "in a row: work out why, then try a different approach.)", res.data)
         return res
@@ -653,6 +693,14 @@ class AgentLoop:
         payload: dict[str, Any] = {"ok": res.ok, "result": msg}
         return types.Part(function_response=types.FunctionResponse(id=getattr(fc, "id", None), name=fc.name,
                                                                    response=payload))
+
+
+_OK = send_guard.Verdict()
+
+
+def types_user(text: str):
+    from google.genai import types
+    return types.Content(role="user", parts=[types.Part.from_text(text=text)])
 
 
 def autonomy_args(args: dict) -> dict:
