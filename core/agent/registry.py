@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
 
 import jsonschema  # already installed (chromadb dependency); pinned in requirements.txt
+
+from core.turn import current_turn
 
 log = logging.getLogger(__name__)
 tool_log = logging.getLogger("jarvis.tools")
@@ -61,6 +64,8 @@ class Tool:
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        # Tools that act take turns: a step still finishing for a cancelled request never overlaps the next one's
+        self._acting = threading.RLock()
 
     def register(self, tool: Tool) -> Tool:
         jsonschema.Draft7Validator.check_schema(tool.parameters)
@@ -124,9 +129,32 @@ class ToolRegistry:
         if safety == Safety.CONFIRM and not confirmed:
             return "needs_confirmation", ToolResult(False, tool.describe_confirmation(args),
                                                     data={"needs_confirmation": True})
-        out = tool.func(**args)
-        result = out if isinstance(out, ToolResult) else ToolResult(True, str(out))
+        turn = current_turn()
+        locked = self._wait_to_act(name, turn)
+        try:
+            # The last thing before the tool runs: has this turn been stopped or replaced?
+            if turn is not None and not turn.begin_step(name):
+                return "cancelled", ToolResult(False, "Cancelled before it started.", data={"cancelled": True})
+            result = None
+            try:
+                out = tool.func(**args)
+                result = out if isinstance(out, ToolResult) else ToolResult(True, str(out))
+            finally:
+                if turn is not None:
+                    turn.end_step(name, result or ToolResult(False, f"{name.replace('_', ' ')} failed."))
+        finally:
+            if locked:
+                self._acting.release()
         return ("ok" if result.ok else "failed"), result
+
+    def _wait_to_act(self, name: str, turn) -> bool:
+        from core.agent.autonomy import READ_ONLY     # autonomy imports this module
+        if name in READ_ONLY:
+            return False
+        while not self._acting.acquire(timeout=0.05):
+            if turn is not None and turn.cancelled.is_set():
+                return False                          # begin_step() refuses it
+        return True
 
 
 def _redact(args: dict) -> dict:

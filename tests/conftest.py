@@ -16,6 +16,8 @@ def default_config():
     """Every test starts from validated defaults (no dependency on the user's yaml)."""
     set_config(JarvisConfig())
     from core.services import services
+    from core.turn import turns
+    turns.reset()
     services.state.clear()
     services.state.update({"coding_mode": False, "ui_mode": "normal"})
     yield

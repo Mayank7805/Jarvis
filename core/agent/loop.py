@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterator
 from core.agent import autonomy
 from core.agent.autonomy import AuditTrail, Budget
 from core.agent.registry import ToolRegistry, ToolResult
+from core.turn import STOP, TAKEOVER, Turn, TurnCancelled, bind, current_turn
 from llm.gemini_client import ToolCallRejected
 
 log = logging.getLogger(__name__)
@@ -183,6 +184,7 @@ class AgentState:
     wants_action: bool = False      # the request asks for something to be done, not explained
     nudged_instructions: bool = False
     nudged_text_call: bool = False
+    turn_token: Turn | None = None  # the user's turn this run works for: its cancel flag stops the run
 
 
 class AgentLoop:
@@ -195,9 +197,9 @@ class AgentLoop:
         self.budget = budget or Budget(max_steps=max_steps, max_seconds=max_seconds)
         self.thinking_budget = thinking_budget
         self.audit = audit or AuditTrail()
-        self.cancel_event = threading.Event()
-        # False when the user took the mouse over: stop where we are, keep what was done (no rollback)
-        self.rollback_on_cancel = True
+        # The newest run. Each run keeps its own turn (cancel flag) and its own running / acting flags, so an
+        # older run that is still winding down can neither be revived by a newer one nor disturb it.
+        self._turn = Turn("direct")
         self.running = threading.Event()
         # set once a tool has run in the current task: from then on the user talking over Jarvis
         # must not cut the task off between steps (core/barge_in.py); a plain chat reply stays interruptible
@@ -220,11 +222,22 @@ class AgentLoop:
     def cancel(self, rollback: bool = True) -> None:
         """Stop at the next step. rollback=False (the user grabbed the mouse): keep what was done.
         A later cancel that asks for a rollback (kill switch) still gets one."""
-        if not self.cancel_event.is_set():
-            self.rollback_on_cancel = rollback
-        elif rollback:
-            self.rollback_on_cancel = True
-        self.cancel_event.set()
+        self._turn.cancel(STOP if rollback else TAKEOVER, rollback)
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        return self._turn.cancelled
+
+    @property
+    def rollback_on_cancel(self) -> bool:
+        """What the newest run does when it is cancelled (True unless a takeover said to leave things alone)."""
+        return self._turn.rollback or not self._turn.cancelled.is_set()
+
+    def _adopt(self, st: AgentState) -> None:
+        """This run belongs to the turn bound to this thread (or to one of its own when called directly)."""
+        st.turn_token = current_turn() or Turn("direct")
+        if st.turn_token.id >= self._turn.id:
+            self._turn, self.running, self.acting = st.turn_token, threading.Event(), threading.Event()
 
     def undo_last(self) -> tuple[list[str], list[str]]:
         """Roll back what the last finished task recorded as reversible. Returns (undone, failed)."""
@@ -241,8 +254,6 @@ class AgentLoop:
 
     def run(self, text: str, lang: str = "en", history: list[dict] | None = None, system: str = "",
             max_sentences: int = 2, dry_run: bool = False) -> Iterator[str]:
-        self.cancel_event.clear()
-        self.rollback_on_cancel = True
         from core.agent.toolsets import select_groups
         from core.text import language_reminder
         contents = self.gemini._contents(text + language_reminder(lang), _trim_history(history))
@@ -257,6 +268,7 @@ class AgentLoop:
         st = AgentState(contents=contents, system=f"{system}\n\n{rules}".strip(), lang=lang,
                         max_sentences=max_sentences, groups=groups, dry_run=dry_run, task=task,
                         goal=text, wants_action=bool(_WANTS_ACTION.search(text)) and not _QUESTION_ONLY.match(text))
+        self._adopt(st)
         st.audit = self.audit.start(text, dry_run)
         self.event_cb("agent_start", {"goal": text[:200], "dry_run": dry_run, "task": st.audit["id"],
                                       "budget": {"steps": self.budget.max_steps,
@@ -264,14 +276,14 @@ class AgentLoop:
         return (yield from self._guarded(st))
 
     def resume(self, st: AgentState, approved: bool) -> Iterator[str]:
-        self.cancel_event.clear()
-        self.rollback_on_cancel = True
+        self._adopt(st)
         st.started = time.monotonic()  # the wait for "yes" doesn't count against the time limit
         if not st.pending:
             return (yield from self._guarded(st))
         first, rest = st.pending[0], st.pending[1:]
         st.pending = []
-        self.running.set()
+        running, acting = self.running, self.acting
+        running.set()
         try:
             if approved:
                 res = self._call(st, first, confirmed=True)
@@ -285,8 +297,8 @@ class AgentLoop:
             st.responses.append(self._response_part(first, res))
             paused = yield from self._run_calls(st, rest)
         finally:
-            self.running.clear()
-            self.acting.clear()
+            running.clear()
+            acting.clear()
         if paused is not None:
             return paused
         st.turn += 1
@@ -294,12 +306,13 @@ class AgentLoop:
 
     def _guarded(self, st: AgentState) -> Iterator[str]:
         """Run the loop with the task marked as running (the kill switch looks at this)."""
-        self.running.set()
+        running, acting = self.running, self.acting
+        running.set()
         try:
             result: AgentResult = yield from self._loop(st)
         finally:
-            self.running.clear()
-            self.acting.clear()
+            running.clear()
+            acting.clear()
         result.audit = st.audit
         return result
 
@@ -334,12 +347,15 @@ class AgentLoop:
     def _loop(self, st: AgentState) -> Iterator[str]:
         used_tools = st.steps > 0
         while True:
-            if self.cancel_event.is_set():
-                if not self.rollback_on_cancel:      # the user took over: hand the PC back as it is
-                    self.audit.finish(st.audit, "cancelled", taken_over=True, steps_used=st.steps)
+            if st.turn_token.cancelled.is_set():
+                if not st.turn_token.rollback:       # taken over, or a newer request: leave things as they are
+                    took_over = st.turn_token.reason == TAKEOVER
+                    self.audit.finish(st.audit, "cancelled", taken_over=took_over, why=st.turn_token.reason,
+                                      steps_used=st.steps)
                     self._remember_finished(st)      # "undo that" can still take the steps back
-                    self.event_cb("agent_done", {"status": "cancelled", "taken_over": True})
-                    yield "Okay, it's all yours. I've stopped."
+                    self.event_cb("agent_done", {"status": "cancelled", "taken_over": took_over})
+                    if took_over:
+                        yield "Okay, it's all yours. I've stopped."
                     return AgentResult("cancelled", used_tools)
                 undone, failed = autonomy.rollback(st.journal)
                 self.audit.finish(st.audit, "cancelled", rolled_back=undone, rollback_failed=failed)
@@ -365,7 +381,7 @@ class AgentLoop:
                                                          tools=self._tool_decls(st.groups, st.task),
                                                          thinking_budget=self.thinking_budget, prefer=st.model):
                     if kind == "text":
-                        if self.cancel_event.is_set():
+                        if st.turn_token.cancelled.is_set():
                             continue
                         clean = _TEXT_CALL.sub("", val).strip()
                         wrote_call = wrote_call or clean != val.strip()
@@ -393,6 +409,8 @@ class AgentLoop:
                             st.contents[:] = flatten_tool_history(st.contents)
                         st.contents.append(val)
                         st.model = used or st.model
+            except TurnCancelled:
+                continue                     # handled at the top of the loop
             except ToolCallRejected as e:
                 # The provider refused a malformed tool call. Tell the model and let it try again
                 # (it counts as a failed attempt, so the retry budget still applies).
@@ -456,7 +474,7 @@ class AgentLoop:
         after appending the turn's function responses to the conversation."""
         from google.genai import types
         for i, fc in enumerate(calls):
-            if self.cancel_event.is_set():
+            if st.turn_token.cancelled.is_set():
                 res = ToolResult(False, "Cancelled by the user.")
                 st.responses.append(self._response_part(fc, res))
                 continue
@@ -520,7 +538,8 @@ class AgentLoop:
         st.steps += 1
         autonomy.capture(st.journal)
         try:
-            res = self.registry.call(fc.name, args, confirmed=confirmed)
+            with bind(st.turn_token):        # the registry checks this turn's cancel flag right before the tool runs
+                res = self.registry.call(fc.name, args, confirmed=confirmed)
         finally:
             autonomy.capture(None)
         if isinstance(res.data, dict) and res.data.get("needs_confirmation"):

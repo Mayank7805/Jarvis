@@ -25,6 +25,7 @@ from core.services import services
 from core.session import Session
 from core.text import detect_language, hinglish_for_display
 from core.timing import TurnTimer
+from core.turn import Turn, bind
 
 log = logging.getLogger(__name__)
 
@@ -32,10 +33,11 @@ _ACK = object()      # marker: "say a short acknowledgement now"
 _ACK_TEXT = re.compile(r"^One moment, [^.]{1,30}\.\s*")
 
 
-def _acknowledged(sentences: Iterator[str], after_s: float) -> Iterator:
+def _acknowledged(sentences: Iterator[str], after_s: float, turn: Turn | None = None) -> Iterator:
     """Pass the reply's sentences through, inserting _ACK once if the first one takes longer than after_s
     (a multi-step task, or a rate-limited model switching): JARVIS answers "One moment, sir." at once instead
-    of leaving silence. The reply is produced on a worker thread so the wait can be timed."""
+    of leaving silence. The reply is produced on a worker thread, bound to its turn, so the wait can be timed
+    and given up the moment the turn is cancelled (the worker then ends on its own, without acting)."""
     import queue
     q: queue.Queue = queue.Queue()
     done = object()
@@ -43,27 +45,33 @@ def _acknowledged(sentences: Iterator[str], after_s: float) -> Iterator:
 
     def work() -> None:
         try:
-            for s in sentences:
-                q.put(("s", s))
-                if stop.is_set():
-                    break
+            with bind(turn):
+                for s in sentences:
+                    q.put(("s", s))
+                    if stop.is_set():
+                        break
         except BaseException as e:  # noqa: BLE001 - re-raised on the caller's thread
             q.put(("e", e))
         finally:
             close = getattr(sentences, "close", None)
             if stop.is_set() and close:
-                close()
+                with bind(turn):
+                    close()
             q.put(("s", done))
 
     threading.Thread(target=work, name="reply", daemon=True).start()
     waiting_first = after_s > 0
+    ack_at = time.monotonic() + after_s
     try:
         while True:
+            if turn is not None and turn.silenced:
+                return
             try:
-                kind, item = q.get(timeout=after_s) if waiting_first else q.get()
+                kind, item = q.get(timeout=0.05)
             except queue.Empty:
-                waiting_first = False
-                yield _ACK
+                if waiting_first and time.monotonic() >= ack_at:
+                    waiting_first = False
+                    yield _ACK
                 continue
             waiting_first = False
             if kind == "e":

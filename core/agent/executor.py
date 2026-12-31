@@ -30,7 +30,7 @@ _FOCUS_DEPENDENT = {"type_text", "press_keys"}
 
 @dataclass
 class Outcome:
-    status: str                      # "done" | "partial" | "failed" | "needs_confirmation"
+    status: str                      # "done" | "partial" | "failed" | "needs_confirmation" | "cancelled"
     speech: str
     results: list[ToolResult] = field(default_factory=list)
     pending_steps: list[dict] = field(default_factory=list)
@@ -69,12 +69,18 @@ class Executor:
             self.event_cb("agent_step", {"index": i, "total": len(steps), "tool": tool, "args": _safe_args(args)})
             res = self.registry.call(tool, args, confirmed=(confirmed_first and i == 0))
 
+            if isinstance(res.data, dict) and res.data.get("cancelled"):      # this turn was stopped or replaced
+                return Outcome("cancelled", compose_report(messages) if messages else "Cancelled.", results,
+                               done_messages=messages)
             if isinstance(res.data, dict) and res.data.get("needs_confirmation"):
                 return Outcome("needs_confirmation", res.message, results, steps[i:], messages)
 
             if not res.ok and tool in RETRYABLE:
                 log.info("Retrying %s after: %s", tool, res.message)
                 res = self.registry.call(tool, args, confirmed=(confirmed_first and i == 0))
+                if isinstance(res.data, dict) and res.data.get("cancelled"):
+                    return Outcome("cancelled", compose_report(messages) if messages else "Cancelled.", results,
+                                   done_messages=messages)
 
             # Verification gate: don't type/press into a window we couldn't confirm.
             nxt = steps[i + 1]["tool"] if i + 1 < len(steps) else None
