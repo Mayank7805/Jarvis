@@ -62,6 +62,20 @@ and `data/logs/timings.log` (one line per turn with per-stage latency).
 - [ ] "Restart the computer", then **yes** → restart scheduled in 15 s. Then say "cancel shutdown" → aborted.
 - [ ] "Delete test.txt" (create it on the Desktop first): Jarvis asks first, then the file goes to the Recycle Bin.
 
+## 6b. Sync: one turn, one state, one voice
+
+- [ ] Ask something with a long answer, by voice. The word under the orb goes listening → thinking → (blank while it
+      speaks) → listening. During a task it says "working" and the tool's name.
+- [ ] Type a long question in the HUD and, while Jarvis is still thinking, type "what time is it": only the time is answered.
+- [ ] "Set a timer for 10 seconds", then ask for a long story: the timer waits for the story to end (or for a silent
+      gap) and never plays over it.
+- [ ] "Delete test.txt" (a throwaway file on the Desktop). Instead of answering, ask "what time is it", then say "yes":
+      Jarvis says nothing is waiting, and the file is still there.
+- [ ] Ask again, then press **Esc** in the HUD (or say "stop"), then "yes": the file is still there.
+- [ ] Ask again and wait a minute: the Yes / No buttons disappear by themselves.
+- [ ] Ask again, and press Ctrl+R in the HUD (or Reload in the tray) while it waits: the question and its buttons come back.
+- [ ] With Telegram set up: ask on the PC, answer "yes" from the phone: refused.
+
 ## 7. World dashboard
 
 - [ ] "What's happening in the world" opens the full-screen dashboard: headline cards with images,

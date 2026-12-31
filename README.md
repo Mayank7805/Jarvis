@@ -55,6 +55,9 @@ flowchart LR
 | `main.py` | Entry point: validates config, starts the API server, loads models, runs the voice loop |
 | `supervisor.py` | Restarts the backend after a crash or hang; logs to `data/logs/supervisor.log` |
 | `core/assistant.py` | Voice loop (wake → listen → STT → route → speak) and `process_text()` for the HUD/API |
+| `core/turn.py` | Every request, from any channel, is a turn with its own ID and cancel flag. The newest wins; a cancelled turn never starts another tool |
+| `core/state.py` | The one state (idle, listening, thinking, running_tool, speaking), worked out from the turn, the mic and the speaker |
+| `core/speech.py` | The one speech queue: replies, alerts, timers and beeps never overlap |
 | `core/audio_state.py` | Single "is Jarvis speaking" flag: the mic is never open while Jarvis talks, plus an echo guard |
 | `core/agent/` | **Agent v3**: `loop.py` is the thinking loop: the model's function calling decides whether to chat or act, says its plan, calls one tool at a time, reads each result and adapts, until done, cancelled from the HUD or out of steps or time (`agent:` in the config). `registry.py` holds the JSON-schema tools with safety levels and logs every call. `planner.py` is the instant regex path for simple commands, with the old one-shot Gemini planner kept for when the agent is disabled. `executor.py` runs regex plans |
 | `llm/router.py` | Decides how each utterance is handled. Simple single commands run instantly; everything else goes to the agent loop. If every cloud provider is down, it falls back to Ollama chat, then an apology |
@@ -80,6 +83,7 @@ flowchart LR
 | `skills/telegram_bot.py` | Telegram: phone alerts, daily report, and typed or voice-note commands from your chat only; `/screen` sends a screenshot of the PC |
 | `predictor_stub/server.py` | Stand-in prediction service (indicator vote, live Binance/Yahoo data) until the real algorithm replaces it |
 | `server/app.py` | FastAPI: `/health`, `/command`, `/world-data`, `/news-summary`, `/ws` |
+| `server/event_bus.py` | Numbered, ordered events for the HUD; drops late events of replaced turns and gives a (re)connecting HUD a full snapshot |
 | `ui/` | Electron + React HUD: orb, live transcript, alerts, World Monitor (in its own window on a second display if there is one), full-screen World Dashboard |
 
 ---
@@ -246,6 +250,11 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   you said as the next turn; "ruko" / "stop" just ends the reply; a cough or a door and it carries on.
   A task that has started doing things is not cut off between steps (say "Jarvis, stop" for that).
   Settings are under `conversation:` in `config/jarvis.yaml`.
+- **New request during a task:** the newest one wins, whether spoken, typed or from the phone. A step already
+  running finishes and is reported; nothing is undone unless you say "Jarvis, stop".
+- **Confirmations:** a yes, no or security code counts only for the question that is open, and only from where it was
+  asked (the PC's mic and HUD count as one place, the phone as another). Stop, a new request or 45 s without an answer
+  closes the question; a late "yes" does nothing, and Jarvis says so.
 - **Never interrupts:** proactive alerts wait until you're not talking and Jarvis isn't speaking.
   Critical battery alerts still go through, but never over a reply.
 - **Degrades gracefully:** offline uses Ollama and Windows SAPI; a dead or over-quota model
