@@ -58,6 +58,14 @@ def _fire(label: str, seconds: float) -> None:
         "duration_seconds": seconds, "remaining_seconds": 0, "label": label, "fired": True}})
     event_bus.broadcast("proactive_alert", {"type": "timer", "severity": "info",
                                             "message": f"Timer done{': ' + label if label else ''}"})
+    from core.speech import ALERT, speech_queue
+    with speech_queue.slot(ALERT):          # the tone and the words are one alert: nothing gets in between
+        _ring()
+        if services.tts is not None:
+            services.tts.speak(f"Your timer is done{', ' + label if label else ''}.", priority=ALERT)
+
+
+def _ring() -> None:
     try:
         import numpy as np
         import sounddevice as sd
@@ -67,8 +75,6 @@ def _fire(label: str, seconds: float) -> None:
         sd.wait()
     except Exception as e:
         log.debug("alarm beep failed: %s", e)
-    if services.tts is not None:
-        services.tts.speak(f"Your timer is done{', ' + label if label else ''}.")
 
 
 def set_timer(seconds: float, label: str = "") -> ToolResult:

@@ -216,8 +216,7 @@ def main() -> int:
 
     monitor = None
     if cfg.proactive.enabled and not text_mode:
-        monitor = ProactiveMonitor(cfg.proactive, assistant.tts, event_bus, cfg.user.name, cfg.user.city,
-                                   speak_lock=assistant._turn_lock)
+        monitor = ProactiveMonitor(cfg.proactive, assistant.tts, event_bus, cfg.user.name, cfg.user.city)
         monitor.start()
     _start_tv_watch(cfg, monitor, event_bus)
 

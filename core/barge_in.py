@@ -28,6 +28,7 @@ from typing import Callable
 import numpy as np
 
 from core.audio_capture import open_input_stream, rms
+from core.audio_state import audio_state
 
 log = logging.getLogger(__name__)
 
@@ -131,6 +132,8 @@ class BargeInMonitor:
         except Exception as e:  # noqa: BLE001
             log.warning("Barge-in monitor failed: %s", e)
         finally:
+            if self.recording.is_set():
+                audio_state.user_talking = False
             if self.tts.paused and self.result is None:
                 self.tts.resume()        # never leave the reply frozen
 
@@ -152,6 +155,7 @@ class BargeInMonitor:
             self.tts.pause()
             frames = list(recent)
             if self._user_keeps_talking(stream, frames):
+                audio_state.user_talking = True      # no alert may take the speaker the reply just left
                 self.tts.stop()
                 self.recording.set()
                 if self.on_interrupt:

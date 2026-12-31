@@ -1,14 +1,13 @@
 """
 core/tts.py — Text-to-speech.
 
-Jarvis speaks with ONE voice whatever the language or brain (cloud agent or local model):
-a female conversational voice (Ava Multilingual) that says English and Roman-script Hinglish.
+English sentences use tts.voice; sentences with Hindi (Devanagari) use tts.hindi_voice.
 Primary: edge-tts neural voice (online). Fallback: a female Windows offline voice
-(Microsoft Heera, en-IN) via SAPI. Devanagari is rewritten in Roman script first,
-because neither voice can read it (edge-tts returns no audio at all).
+(Microsoft Heera, en-IN) via SAPI, which gets Devanagari rewritten in Roman script.
 
-All playback runs inside `audio_state.speaking()` so the mic ignores it, and
-under `audio_state.speech_lock` so replies, alerts and timers never overlap.
+Everything spoken is an Utterance with its own stop and pause flags, and takes the speaker through
+core/speech.py, so replies, alerts and timers never overlap and one can't un-stop another. While
+something plays, `audio_state` marks Jarvis as speaking so the listeners ignore it.
 Music is ducked while speaking via `duck_hooks`.
 """
 
@@ -25,6 +24,7 @@ import time
 from typing import Callable, Iterable
 
 from core.audio_state import audio_state
+from core.speech import REPLY, speech_queue
 from core.text import clean_for_speech, has_devanagari, romanize_hindi
 
 log = logging.getLogger(__name__)
@@ -41,6 +41,23 @@ def _duck(on: bool) -> None:
             log.debug("duck hook failed: %s", e)
 
 
+GAP_S = 0.4     # a pause between sentences longer than this frees the speaker and the mic
+
+
+class Utterance:
+    """One thing being said, from the first word waiting to the last one played."""
+
+    def __init__(self, priority: int = REPLY, turn=None) -> None:
+        self.priority = priority
+        self.turn = turn
+        self.stop = threading.Event()
+        self.paused = threading.Event()     # barge-in: hold playback while checking if the user is talking
+
+    @property
+    def stopped(self) -> bool:
+        return self.stop.is_set() or (self.turn is not None and self.turn.silenced)
+
+
 class TTS:
     def __init__(self, voice: str = "en-US-AvaMultilingualNeural", rate: str = "+0%", volume: str = "+0%",
                  offline_voice: str = "Heera", hindi_voice: str = "hi-IN-SwaraNeural") -> None:
@@ -49,8 +66,9 @@ class TTS:
         self.offline_voice = offline_voice   # part of the Windows voice's name; "" = Windows default
         self.rate = rate
         self.volume = volume
-        self._stop = threading.Event()
-        self._paused = threading.Event()    # barge-in: hold playback while checking if the user is talking
+        self._lock = threading.Lock()
+        self._live: list[Utterance] = []    # being said or waiting to be said
+        self._current = Utterance()         # the newest reply, or whatever is playing
         self._audible = threading.Event()   # set while the neural voice is actually coming out of the speaker
         self._mixer_ready = False
         self._edge_ok_until = 0.0  # after an edge failure, skip straight to SAPI for a while
@@ -68,23 +86,27 @@ class TTS:
 
     @property
     def paused(self) -> bool:
-        return self._paused.is_set()
+        return self._current.paused.is_set()
 
     @property
     def stopped(self) -> bool:
         """The current reply was stopped (talked over with "stop", Esc, the kill switch)."""
-        return self._stop.is_set()
+        return self._current.stopped
 
     def stop(self) -> None:
-        self._stop.set()
-        self._paused.clear()
+        """Silence what is playing and every reply still to come. Alerts waiting in the queue are kept."""
+        with self._lock:
+            for u in [self._current, *self._live]:
+                if u is self._current or u.priority == REPLY:
+                    u.stop.set()
+                    u.paused.clear()
 
     def pause(self) -> None:
         """Hold the reply where it is (resume() continues it, stop() ends it)."""
-        self._paused.set()
+        self._current.paused.set()
 
     def resume(self) -> None:
-        self._paused.clear()
+        self._current.paused.clear()
 
     def voice_for(self, text: str) -> tuple[str, str]:
         """(what to send, which voice): Hindi goes to the Hindi voice as written; with no Hindi voice
@@ -95,24 +117,28 @@ class TTS:
             return romanize_hindi(text), self.voice
         return text, self.voice
 
-    def speak(self, text: str, lang: str | None = None) -> None:
-        self.speak_stream([text], lang=lang)
+    def speak(self, text: str, lang: str | None = None, priority: int = REPLY, turn=None) -> None:
+        self.speak_stream([text], lang=lang, priority=priority, turn=turn)
 
     def speak_stream(self, sentences: Iterable[str], lang: str | None = None,
-                     on_first_audio: Callable[[], None] | None = None) -> str:
-        """Synthesize sentences in a producer thread while playing the previous one.
+                     on_first_audio: Callable[[], None] | None = None, priority: int = REPLY, turn=None) -> str:
+        """Synthesize sentences in a producer thread while playing the previous one. Blocks until everything
+        is said, or until it is stopped (then at once, even if the model is still working on the rest).
         Returns the full spoken text. `lang` is accepted for callers but no longer changes the voice."""
         spoken: list[str] = []
         q: queue.Queue = queue.Queue()
-        self._stop.clear()
-        self._paused.clear()
+        u = Utterance(priority, turn)
+        with self._lock:
+            self._live.append(u)
+            if priority == REPLY:
+                self._current = u
 
         def producer() -> None:
             loop = asyncio.new_event_loop()
             first_sentence = True
             try:
                 for raw in sentences:
-                    if self._stop.is_set():
+                    if u.stopped:
                         break
                     text = clean_for_speech(raw or "")
                     if not _SPEAKABLE.search(text):   # "..." or a lone dash: edge-tts returns no audio for it
@@ -124,6 +150,9 @@ class TTS:
                     emitted = []
 
                     def emit(path, t=say, emitted=emitted):
+                        if u.stopped:            # nobody will play it
+                            self._cleanup(path)
+                            return
                         # 2nd+ pieces of one sentence are "part"s, chained gaplessly by the player
                         q.put(("part" if emitted else "text", t, path))
                         emitted.append(path)
@@ -132,7 +161,7 @@ class TTS:
                         q.put(("text", romanize_hindi(say), None))  # offline -> SAPI (English voice: Roman)
                     first_sentence = False
                 close = getattr(sentences, "close", None)
-                if self._stop.is_set() and close:
+                if u.stopped and close:
                     close()   # interrupted: end the reply's generator so its turn is saved as far as it got
             except Exception as e:
                 log.error("TTS producer failed: %s", e)
@@ -140,33 +169,63 @@ class TTS:
                 loop.close()
                 q.put(None)
 
-        with audio_state.speech_lock, audio_state.speaking():
-            _duck(True)
-            t = threading.Thread(target=producer, name="tts-producer", daemon=True)
-            t.start()
-            first = True
-            try:
-                while True:
-                    item = q.get()
-                    if item is None:
-                        break
-                    _, text, path = item
-                    while self._paused.is_set() and not self._stop.is_set():
-                        time.sleep(0.01)
-                    if self._stop.is_set():
+        threading.Thread(target=producer, name="tts-producer", daemon=True).start()
+        first, on_air, quiet_since = True, False, time.monotonic()
+        try:
+            while not u.stopped:
+                try:
+                    item = q.get(timeout=0.03)
+                except queue.Empty:
+                    # Waiting for the model or a tool: give the speaker and the mic back meanwhile
+                    if on_air and time.monotonic() - quiet_since > GAP_S:
+                        self._off_air()
+                        on_air = False
+                    continue
+                if item is None:
+                    break
+                _, text, path = item
+                if not on_air:
+                    if not speech_queue.acquire(priority, lambda: u.stopped):
                         self._cleanup(path)
-                        continue
-                    if first and on_first_audio:
-                        on_first_audio()
-                    first = False
-                    if path:
-                        self._play_chain(path, q)
-                    else:
-                        self._sapi_speak(text)
-            finally:
-                _duck(False)
-                t.join(timeout=10)
+                        break
+                    self._on_air(u)
+                    on_air = True
+                while u.paused.is_set() and not u.stopped:
+                    time.sleep(0.01)
+                if u.stopped:
+                    self._cleanup(path)
+                    break
+                if first and on_first_audio:
+                    on_first_audio()
+                first = False
+                if path:
+                    self._play_chain(path, q, u)
+                else:
+                    self._sapi_speak(text, u)
+                quiet_since = time.monotonic()
+        finally:
+            if on_air:
+                self._off_air()
+            with self._lock:
+                self._live.remove(u)
+            while True:                          # audio made but never played
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    self._cleanup(item[2])
         return " ".join(spoken)
+
+    def _on_air(self, u: Utterance) -> None:
+        self._current = u
+        audio_state.begin_speaking()
+        _duck(True)
+
+    def _off_air(self) -> None:
+        _duck(False)
+        audio_state.end_speaking()
+        speech_queue.release()
 
     def to_file(self, text: str, lang: str = "en") -> str | None:  # noqa: ARG002 - same voice for every language
         """Synthesize text to one mp3 file (for a phone voice reply). None if edge-tts is unavailable."""
@@ -278,7 +337,7 @@ class TTS:
             log.error("Audio output init failed: %s", e)
         return self._mixer_ready
 
-    def _play_chain(self, path: str, q: queue.Queue) -> None:
+    def _play_chain(self, path: str, q: queue.Queue, u: Utterance) -> None:
         """Play `path`; if the next queued item is another audio part, hand it to SDL's
         music queue so the two parts play back-to-back without a Python-side gap."""
         if not self._ensure_mixer():
@@ -292,8 +351,8 @@ class TTS:
             self._audible.set()
             chained = False
             held = False
-            while not self._stop.is_set():
-                if self._paused.is_set():        # barge-in: freeze mid-word, keep the position
+            while not u.stopped:
+                if u.paused.is_set():        # barge-in: freeze mid-word, keep the position
                     if not held:
                         pygame.mixer.music.pause()
                         self._audible.clear()
@@ -315,7 +374,7 @@ class TTS:
                         files.append(nxt[2])
                         chained = True
                 time.sleep(0.01)
-            if self._stop.is_set():
+            if u.stopped:
                 pygame.mixer.music.stop()
             pygame.mixer.music.unload()
         except Exception as e:
@@ -326,35 +385,11 @@ class TTS:
             for f in files:
                 self._cleanup(f)
 
-    def _play_file(self, path: str) -> None:
-        if not self._ensure_mixer():
-            return
-        import pygame
-        for attempt in range(2):
-            try:
-                pygame.mixer.music.load(path)
-                pygame.mixer.music.play()
-                while pygame.mixer.music.get_busy() and not self._stop.is_set():
-                    time.sleep(0.02)
-                if self._stop.is_set():
-                    pygame.mixer.music.stop()
-                pygame.mixer.music.unload()
-                return
-            except Exception as e:
-                log.warning("Playback error (attempt %d): %s", attempt + 1, e)
-                self._mixer_ready = False
-                try:
-                    pygame.mixer.quit()
-                except Exception:
-                    pass
-                if not self._ensure_mixer():
-                    return
-
     # Windows keeps its newer voices (Ravi, Heera) in the OneCore list, which SAPI does not show by default.
     _SAPI_VOICE_LISTS = (r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices",
                          r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices")
 
-    def _sapi_speak(self, text: str) -> None:
+    def _sapi_speak(self, text: str, u: Utterance) -> None:
         try:
             import pythoncom
             import win32com.client
@@ -362,7 +397,11 @@ class TTS:
             try:
                 v = win32com.client.Dispatch("SAPI.SpVoice")
                 self._pick_sapi_voice(v, win32com.client)
-                v.Speak(text)
+                v.Speak(text, 1)                          # 1 = in the background, so it can be stopped
+                while not v.WaitUntilDone(50):
+                    if u.stopped:
+                        v.Speak("", 3)                    # 2 = drop what is left
+                        break
             finally:
                 pythoncom.CoUninitialize()
         except Exception as e:

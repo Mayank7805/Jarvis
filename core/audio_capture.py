@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import contextmanager
 
 import numpy as np
 import sounddevice as sd
@@ -97,6 +98,16 @@ def calibrate_silence_threshold(duration: float = 1.0, sample_rate: int = 16000,
     return thr
 
 
+@contextmanager
+def _user_talking():
+    def talking(on: bool) -> None:
+        audio_state.user_talking = on
+    try:
+        yield talking
+    finally:
+        audio_state.user_talking = False
+
+
 def record_speech(
     sample_rate: int = 16000,
     channels: int = 1,
@@ -136,12 +147,13 @@ def record_speech(
         time.sleep(2)
         return None
 
-    with stream:
+    with stream, _user_talking() as talking:
         while True:
             data, _overflow = stream.read(block_size)
             chunk = data[:, 0].copy()
             if audio_state.mic_blocked():  # Jarvis started talking (e.g. an alert) — drop it
                 frames.clear(); pre_roll.clear(); has_speech = False; loud_blocks = 0
+                talking(False)
                 continue
             level = rms(chunk)
             _report_level(level, silence_threshold, level_state)
@@ -154,6 +166,7 @@ def record_speech(
                 loud_blocks = loud_blocks + 1 if level >= silence_threshold else 0
                 if loud_blocks >= 2:
                     has_speech = True
+                    talking(True)          # from here nobody else may start speaking (core/speech.py)
                     frames.extend(pre_roll)
                 elif elapsed >= no_speech_timeout:
                     return None

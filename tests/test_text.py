@@ -61,7 +61,7 @@ def test_hindi_goes_to_the_hindi_voice_and_english_to_ava():
     tts = TTS(voice="en-US-AvaMultilingualNeural", hindi_voice="hi-IN-SwaraNeural")
     used = []
     tts._synthesize_parts = lambda loop, text, early_split, emit, voice=None: used.append((voice, text)) or 0
-    tts._sapi_speak = lambda text: None
+    tts._sapi_speak = lambda text, u: None
     tts.speak_stream(["Done, I've opened Chrome.", "जी सर, TV on कर दिया।"])
     assert used == [("en-US-AvaMultilingualNeural", "Done, I've opened Chrome."),
                     ("hi-IN-SwaraNeural", "जी सर, TV on कर दिया।")]     # Swara reads the Devanagari as written
@@ -72,7 +72,7 @@ def test_without_a_hindi_voice_hindi_is_read_in_roman():
     tts = TTS(voice="en-IN-PrabhatNeural", hindi_voice="")
     used, sapi = [], []
     tts._synthesize_parts = lambda loop, text, early_split, emit, voice=None: used.append((voice, text)) or 0
-    tts._sapi_speak = sapi.append
+    tts._sapi_speak = lambda text, u: sapi.append(text)
     tts.speak_stream(["ठीक है"])
     assert used == [("en-IN-PrabhatNeural", "theek hai")] and sapi == ["theek hai"]
 
@@ -82,7 +82,7 @@ def test_offline_voice_gets_hindi_in_roman():
     tts = TTS()
     sapi = []
     tts._synthesize_parts = lambda loop, text, early_split, emit, voice=None: 0    # edge-tts unreachable
-    tts._sapi_speak = sapi.append
+    tts._sapi_speak = lambda text, u: sapi.append(text)
     tts.speak_stream(["ठीक है, हो गया।"])
     assert sapi == ["theek hai, ho gaya."]
 
@@ -103,8 +103,8 @@ def test_tts_skips_unspeakable_text_and_keeps_online_voice():
         seen.append(text)
         return 1 if text != "Weird" else 0
     tts._synthesize_parts = synth
-    tts._sapi_speak = sapi.append
-    tts._play_chain = lambda path, q: None
+    tts._sapi_speak = lambda text, u: sapi.append(text)
+    tts._play_chain = lambda path, q, u: None
     tts.speak_stream(["...", "—", "Ji sir.", "Weird"])
     assert seen == ["Ji sir.", "Weird"] and sapi == ["Weird"]
 

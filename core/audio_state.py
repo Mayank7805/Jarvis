@@ -1,10 +1,10 @@
 """
 core/audio_state.py — Single source of truth for "is Jarvis talking?".
 
-Every component that plays speech wraps it in `with audio_state.speaking():`.
-Every component that listens checks `audio_state.mic_blocked()` and drops
-audio while Jarvis is speaking *and* for `echo_guard` seconds afterwards, so
-the assistant never hears (and triggers on) its own voice.
+Speech is marked with begin_speaking() / end_speaking() (core/tts.py, core/speech.py).
+The wake-word listener and the recorder check `mic_blocked()` and drop audio while
+Jarvis is speaking *and* for `echo_guard` seconds afterwards, so they never trigger on
+its own voice. Only the barge-in monitor (core/barge_in.py) listens during a reply.
 
 Also tracks conversation activity so proactive alerts never interrupt.
 """
@@ -24,19 +24,24 @@ class AudioState:
         self._last_speech_end = 0.0
         self.in_conversation = False
         self.last_user_activity = 0.0
-        # The one lock that serialises speech output (voice replies, alerts, timers).
-        self.speech_lock = threading.RLock()
+        self.user_talking = False       # the user is mid-sentence (being recorded): nobody may speak now
 
     @contextmanager
     def speaking(self):
-        with self._lock:
-            self._speakers += 1
+        self.begin_speaking()
         try:
             yield
         finally:
-            with self._lock:
-                self._speakers -= 1
-                self._last_speech_end = time.monotonic()
+            self.end_speaking()
+
+    def begin_speaking(self) -> None:
+        with self._lock:
+            self._speakers += 1
+
+    def end_speaking(self) -> None:
+        with self._lock:
+            self._speakers -= 1
+            self._last_speech_end = time.monotonic()
 
     @property
     def is_speaking(self) -> bool:

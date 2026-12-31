@@ -22,6 +22,7 @@ import psutil
 
 from core.audio_state import audio_state
 from core.config import ProactiveCfg
+from core.speech import ALERT, CRITICAL
 
 log = logging.getLogger(__name__)
 
@@ -39,14 +40,12 @@ class ProactiveMonitor:
     COOLDOWNS = {"battery_low": 900, "battery_critical": 300, "battery_full": 6 * 3600, "ram_high": 900,
                  "cpu_high": 900, "break": 0, "routine": 3 * 3600, "late_night": 4 * 3600}
 
-    def __init__(self, cfg: ProactiveCfg, tts, event_bus, user_name: str = "Mayank", city: str = "Delhi",
-                 speak_lock: threading.Lock | None = None) -> None:
+    def __init__(self, cfg: ProactiveCfg, tts, event_bus, user_name: str = "Mayank", city: str = "Delhi") -> None:
         self.cfg = cfg
         self.tts = tts
         self.bus = event_bus
         self.name = user_name
         self.city = city
-        self.turn_lock = speak_lock      # assistant turn lock: never speak over a turn
         self._last: dict[str, float] = {}
         self._queue: list[Alert] = []
         self._qlock = threading.Lock()
@@ -242,18 +241,11 @@ class ProactiveMonitor:
             return
         if self.tts is None:
             return
-        if self.turn_lock is not None and not self.turn_lock.acquire(timeout=0.1):
-            return
-        try:
-            with self._qlock:
-                if alert in self._queue:
-                    self._queue.remove(alert)
-            self.bus.broadcast("speaking", {"proactive": True})
-            self.tts.speak(alert.message)
-            self.bus.broadcast("idle", {})
-        finally:
-            if self.turn_lock is not None:
-                self.turn_lock.release()
+        with self._qlock:
+            if alert in self._queue:
+                self._queue.remove(alert)
+        # the speech queue keeps it from overlapping a reply or cutting into the user's sentence
+        self.tts.speak(alert.message, priority=CRITICAL if alert.severity == "critical" else ALERT)
 
 
 def _seconds_since_input() -> float | None:

@@ -6,6 +6,7 @@ import pytest
 
 from core import briefing
 from core.audio_state import audio_state
+from core.speech import CRITICAL
 from core.config import ProactiveCfg
 from core.memory import JarvisMemory
 from core.proactive_monitor import ProactiveMonitor
@@ -50,15 +51,16 @@ class FakeTTS:
     def __init__(self):
         self.spoken = []
 
-    def speak(self, text):
+    def speak(self, text, priority=0):
         self.spoken.append(text)
+        self.priority = priority
 
 
 @pytest.fixture
 def monitor(bus):
     audio_state.in_conversation = False
     audio_state.last_user_activity = 0
-    return ProactiveMonitor(ProactiveCfg(), FakeTTS(), bus, "Mayank", "Delhi", speak_lock=threading.Lock())
+    return ProactiveMonitor(ProactiveCfg(), FakeTTS(), bus, "Mayank", "Delhi")
 
 
 def test_alert_cooldown(monitor, bus):
@@ -87,15 +89,10 @@ def test_never_interrupts_conversation(monitor):
 
 def test_critical_alert_goes_through_but_not_over_a_turn(monitor):
     audio_state.in_conversation = True
-    monitor.turn_lock.acquire()
-    try:
-        monitor.queue("battery_critical", "Battery critical", "critical")
-        monitor.flush()
-        assert monitor.tts.spoken == []  # a turn is in progress
-    finally:
-        monitor.turn_lock.release()
+    monitor.queue("battery_critical", "Battery critical", "critical")
     monitor.flush()
-    assert monitor.tts.spoken == ["Battery critical"]
+    # the speech queue holds a CRITICAL back until the reply (or the user) is done: tests/test_sync.py
+    assert monitor.tts.spoken == ["Battery critical"] and monitor.tts.priority == CRITICAL
     audio_state.in_conversation = False
 
 

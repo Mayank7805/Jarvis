@@ -23,6 +23,7 @@ from core.config import JarvisConfig
 from core.persona import current_address, line
 from core.services import services
 from core.session import Session
+from core.speech import speech_queue
 from core.text import detect_language, hinglish_for_display
 from core.timing import TurnTimer
 from core.turn import Turn, bind
@@ -325,7 +326,7 @@ class Assistant:
             f, d, v = freq or b.get("frequency", 880), b.get("duration", 0.08), b.get("volume", 0.4)
             t = np.linspace(0, d, int(16000 * d), endpoint=False)
             tone = (v * np.sin(2 * np.pi * f * t) * np.hanning(len(t))).astype(np.float32)
-            with audio_state.speaking():
+            with speech_queue.slot():
                 sd.play(tone, 16000)
                 sd.wait()
         except Exception as e:
