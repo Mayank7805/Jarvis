@@ -200,6 +200,104 @@ def test_open_app_wakes_the_tv_and_checks_the_screen(fake):
     assert fake.keys == ["WAKEUP"] and fake.launched == [YT]
 
 
+def _refusing(fake):
+    """The user's TV on 31 Dec: it answers every app link with an error and stays where it is."""
+    fake.launch = fake.launched.append
+    fake.app = YT
+    tv._VIA_ASSISTANT.clear()
+
+
+def test_a_refused_app_link_goes_to_the_tvs_assistant(fake):
+    _refusing(fake)
+    fake.assistant_opens = NETFLIX
+    res = tv.tv_control("app", "netflix")
+    assert res.ok and res.message == "Netflix is open on the TV." and fake.asked == ["open Netflix"]
+    fake.app = LAUNCHER                                # next time: straight to the Assistant, no waiting for the link
+    assert tv.tv_control("app", "netflix").ok and fake.launched == [NETFLIX] and len(fake.asked) == 2
+
+
+@pytest.mark.parametrize("why", ["nothing opens", "wrong app", "voice error"])
+def test_when_the_assistant_fails_too_it_says_so(fake, why):
+    _refusing(fake)
+    if why == "wrong app":
+        fake.assistant_opens = tv.APPS["prime video"]
+    if why == "voice error":
+        def broken(text):
+            raise TimeoutError
+        fake.ask = broken
+    res = tv.tv_control("app", "netflix")
+    assert not res.ok and "refused" in res.message and "Assistant" in res.message and "may not be installed" in res.message
+    assert not tv._VIA_ASSISTANT
+
+
+def test_without_voice_a_refused_link_is_just_reported(fake):
+    _refusing(fake)
+    fake.voice_ok = False
+    res = tv.tv_control("app", "netflix")
+    assert not res.ok and "still showing YouTube" in res.message and fake.asked == []
+
+
+def test_an_app_already_open_is_left_alone(fake):
+    fake.app = NETFLIX
+    assert tv.tv_control("app", "netflix").ok and fake.launched == fake.asked == []
+
+
+def _router(turns, results):
+    from core.agent.registry import ToolResult
+    from core.session import Session
+    from tests.test_agent_loop import make
+    r, g, _ = make(turns)
+    calls = []
+    from core.agent.registry import Tool
+    r.registry.register(Tool("tv_control", "TV", {"type": "object", "properties": {}}, lambda **a: calls.append(a) or ToolResult(*results)))
+    r.gemini_planner = r.executor.planner = None
+    return r, Session(), calls
+
+
+FAILED = (False, "The TV refused my request to open Netflix. Netflix may not be installed on it.")
+
+
+@pytest.mark.parametrize("question", ["Why can't you open the Netflix on the TV?", "why didn't it work", "why not",
+                                      "how come you couldn't open netflix", "netflix kyun nahi khula"])
+def test_why_not_is_answered_not_tried_again(fake, question):
+    from llm.router import collect
+    r, s, calls = _router([], FAILED)
+    r.localize = lambda text, lang: text
+    collect(r.handle("open netflix on the tv", s))
+    n = len(calls)
+    reply = collect(r.handle(question, s))
+    assert "When I tried" in reply and "may not be installed" in reply and len(calls) == n and r.last_route == "explain"
+
+
+def test_why_not_about_something_else_goes_to_the_model(fake):
+    from llm.router import collect
+    r, s, calls = _router([[("text", "It needs an internet connection.")]], FAILED)
+    assert "internet" in collect(r.handle("why can't you open prime video on the tv", s)) and calls == []
+    r, s, calls = _router([[("text", "Because of its angle to the sun.")]], FAILED)
+    collect(r.handle("open netflix on the tv", s))
+    assert "sun" in collect(r.handle("why isn't the moon visible today", s))
+
+
+@pytest.mark.parametrize("said", ["open netflix on the tv", "open netflix on the tv again"])
+def test_commands_still_run(fake, said):
+    from llm.router import collect
+    r, s, calls = _router([], (True, "Netflix is open on the TV."))
+    collect(r.handle(said, s))
+    assert calls == [{"action": "app", "value": "netflix"}]
+
+
+def test_a_suggestion_is_not_a_why_question():
+    from llm.router import _WHY_NOT
+    assert not _WHY_NOT.search("why don't you open netflix on the tv") and not _WHY_NOT.search("why is the sky blue")
+
+
+def test_a_replan_that_is_the_same_call_is_not_run_again():
+    from core.agent.executor import _same_call
+    a = {"tool": "tv_control", "args": {"action": "app", "value": "netflix"}}
+    assert _same_call({"tool": "tv_control", "args": {"action": "app", "app": "Netflix"}}, a)
+    assert not _same_call({"tool": "tv_control", "args": {"action": "app", "value": "youtube"}}, a)
+
+
 def test_app_not_installed_says_so(fake):
     res = tv.tv_control("app", "hotstar")
     assert not res.ok and "isn't installed" in res.message

@@ -115,7 +115,7 @@ class Executor:
                 except Exception as e:
                     log.warning("Re-plan failed: %s", e)
                     new_steps = []
-                if new_steps and new_steps != steps[i:]:
+                if new_steps and new_steps != steps[i:] and not _same_call(new_steps[0], step):
                     log.info("Re-planned remaining steps: %s", new_steps)
                     steps = steps[:i] + new_steps
                     continue
@@ -130,6 +130,13 @@ class Executor:
             report = compose_report(messages)
             speech = f"{report} {speech}".strip() if speech else report
         return Outcome("done", speech or "Done.", results, done_messages=messages)
+
+
+def _same_call(a: dict, b: dict) -> bool:
+    """The same tool with the same values, perhaps under other names (app= / value=): trying it again won't help."""
+    def values(s: dict) -> list[str]:
+        return sorted(str(v).lower() for v in (s.get("args") or {}).values())
+    return a.get("tool") == b.get("tool") and values(a) == values(b)
 
 
 def _safe_args(args: dict) -> dict:

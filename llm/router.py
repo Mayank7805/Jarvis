@@ -65,6 +65,13 @@ _UNDO = re.compile(r"^(please )?(undo|roll ?back|revert|reverse)( (that|it|this|
                    r"what you (just )?did))*$|^put (it|everything) back( (how|the way) it was)?$", re.I)
 _WHY = re.compile(r"\bwhy (did|have|would) you\b|^why( (that|this))?$|\bexplain (what|why) you (did|just did)\b|"
                   r"\bwhat did you (just )?do\b|\bkyun kiya\b|\bkya kiya\b", re.I)
+# "Why can't you open Netflix?" asks for the reason; it is not the command again. ("Why don't you play some music" is one.)
+_WHY_NOT = re.compile(r"^(?:(?:but|and|so|then|ok|okay|jarvis|sorry)[, ]+)*(?:why|how come)\b.*?\b(?:can'?t|cannot|could ?n'?t|did ?n'?t|have ?n'?t|"
+                      r"has ?n'?t|was ?n'?t|is ?n'?t|are ?n'?t|won'?t|does ?n'?t|not|unable|fail\w*)\b|^why not$|"
+                      r"\b(?:kyu|kyun|kyon)\b.*\b(?:nahi|nahin|nai)\b|\b(?:nahi|nahin|nai)\b.*\b(?:kyu|kyun|kyon)\b", re.I)
+_TRY_AGAIN = re.compile(r"\b(again|retry|phir se|dobara|fir se)\b", re.I)
+_COMMON = {"why", "how", "come", "cant", "cannot", "couldnt", "didnt", "you", "the", "this", "that", "not", "open", "are", "isnt", "wont",
+           "could", "can", "did", "was", "have", "for", "and", "kyu", "kyun", "nahi", "nahin", "your", "with", "show", "play"}
 _KEEP_SKILL = re.compile(r"^(please )?(keep|save|approve) (that|the|this|your)( new)? skill( (called|named) (?P<name>[a-z0-9_ ]+))?$|"
                          r"^keep (the )?(?P<name2>[a-z0-9_]+) skill$", re.I)
 _DROP_SKILL = re.compile(r"^(please )?(discard|delete|remove|drop|bin|forget) (that|the|this|your)( new)? skill$", re.I)
@@ -168,6 +175,7 @@ class Router:
         self.ollama = ollama
         self.memory = memory
         self.skills = skills
+        self._last_failure: tuple[float, str, str] | None = None     # (when, the request, what was reported)
         self.bus = event_bus
         self.user_name = user_name
         self.net = Connectivity()
@@ -412,6 +420,15 @@ class Router:
                 yield self.localize(f"You're welcome, {addr}.", lang)
             return
 
+        # 2a'. "why can't you open Netflix?": the reason, not another try
+        why_not = bool(_WHY_NOT.search(low.replace("’", "'"))) and not _TRY_AGAIN.search(low)
+        if why_not:
+            reason = self._why_it_failed(low)
+            if reason:
+                self.last_route = "explain"
+                yield self.localize(reason, lang)
+                return
+
         # 2b. autonomy control: explanations, undo, generated skills, dry runs, corrections
         ctl = self._autonomy_command(text, low, session, lang)
         if ctl is not None:
@@ -427,7 +444,7 @@ class Router:
 
         # 4. local planner — instant path for simple commands. With the agent online, compound or
         # open-ended requests ("open notepad and write a poem") go to the agent so it can think.
-        steps = parse_local(text, lang)
+        steps = None if why_not else parse_local(text, lang)
         if steps and self.agent is not None and self._gemini_ok() and \
                 self.learner.avoid(text, strategy_of("local_plan", [st["tool"] for st in steps])):
             log.info("Skipping the shortcut %s: it earned bad rewards for requests like this", [st["tool"] for st in steps])
@@ -450,7 +467,9 @@ class Router:
 
         # 6a. agent loop: the model decides whether to talk or act
         if self.agent is not None and self._gemini_ok():
-            yield from self._agent_with_fallback(text, session, lang)
+            yield from self._agent_with_fallback(text, session, lang, hint=(
+                "This is a question about why something isn't working: explain from what you know or can look up. Don't run "
+                "the action itself again unless they ask you to.") if why_not else "")
             return
 
         # 6b. Gemini one-shot planner for actionable requests (agent disabled)
@@ -863,6 +882,17 @@ class Router:
             return "There's no new skill to discard."
         return forge.discard(target).message
 
+    def _why_it_failed(self, low: str) -> str:
+        """What the tool itself reported when this was last tried, or "" when the question is about something else."""
+        at, goal, said = self._last_failure or (0.0, "", "")
+        if not said or time.monotonic() - at > _RECENT_TASK_S:
+            return ""
+        about = {w for w in re.findall(r"[^\W_]{3,}", low.replace("'", "").replace("’", ""))} - _COMMON
+        known = set(re.findall(r"[^\W_]{3,}", f"{goal} {said}".lower()))
+        if (about - {"work", "working", "happen", "happening", "fail", "failed"}) and not about & known:
+            return ""
+        return f"When I tried, this is what happened. {said}"
+
     def _explain(self, task: dict, question: str, lang: str) -> str:
         """Honest answer to "why did you do that?", from the audit record only."""
         record = autonomy.explain(task)
@@ -904,6 +934,7 @@ class Router:
         outcome = self.executor.run(steps, goal=goal, lang=lang)
         self._turn_tools = [st["tool"] for st in steps]
         self._turn_outcome = {"done": "done", "partial": "partial", "failed": "failed"}.get(outcome.status)
+        self._last_failure = (time.monotonic(), goal, outcome.speech) if self._turn_outcome in ("failed", "partial") else None
         yield from self._speak_outcome(outcome, session, lang)
 
     def _speak_outcome(self, outcome: Outcome, session: Session, lang: str) -> Iterator[str]:

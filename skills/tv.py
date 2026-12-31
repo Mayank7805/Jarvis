@@ -763,8 +763,34 @@ def _input(value) -> ToolResult:
     return ToolResult(True, "Opened the TV's input menu.")
 
 
+# Apps this TV won't open from a link but its Assistant did open: (TV address, package). Asked first next time.
+_VIA_ASSISTANT: set[tuple[str | None, str]] = set()
+
+
+def _open_by_voice(label: str, package: str) -> ToolResult:
+    """Ask the TV's own Google Assistant to open the app, and check that it did."""
+    try:
+        changed, now = _ask(f"open {label}", package)
+    except Exception as e:  # noqa: BLE001 - the voice session was refused or timed out
+        log.warning("TV Assistant could not be asked to open %s: %s", label, e or type(e).__name__)
+        changed, now = False, _link.app
+    if changed:
+        _VIA_ASSISTANT.add((host(), package))
+        return ToolResult(True, f"{label} is open on the TV.", data={"app": package, "via": "assistant"})
+    if now == PLAY_STORE:
+        return ToolResult(False, f"{label} isn't installed on the TV, so the Play Store opened instead.")
+    return ToolResult(False, f"The TV refused my request to open {label}, and asking its Google Assistant didn't work either"
+                      + (f": it's still showing {app_label(now)}" if now else "")
+                      + f". {label} may not be installed on it.")
+
+
 def _open(target: str, label: str, expect: str) -> ToolResult:
     _wake_up()
+    known_app = target == expect and target in _apps().values()
+    if known_app and _link.app == expect:
+        return ToolResult(True, f"{label} is open on the TV.", data={"app": expect})
+    if known_app and _link.voice_ok and (host(), target) in _VIA_ASSISTANT:
+        return _open_by_voice(label, target)
     _link.launch(target)
     if _wait_for(lambda: _link.app == expect, 6):
         return ToolResult(True, f"{label} is open on the TV.", data={"app": expect})
@@ -773,6 +799,9 @@ def _open(target: str, label: str, expect: str) -> ToolResult:
         return ToolResult(False, f"{label} isn't installed on the TV, so the Play Store opened instead.")
     if now is None:
         return ToolResult(True, f"I've asked the TV to open {label}.")
+    if known_app and _link.voice_ok:
+        log.info("The TV didn't open %s from a link: asking its Assistant", label)
+        return _open_by_voice(label, target)
     return ToolResult(False, f"I asked the TV to open {label}, but it's still showing {app_label(now)}.")
 
 
