@@ -660,19 +660,50 @@ def _find_video(query: str) -> dict | None:
     return {"id": entries[0]["id"], "title": entries[0].get("title") or query} if entries else None
 
 
-def _netflix_link(title: str) -> str | None:
-    """https://www.netflix.com/title/<id> for a film or show, found with a web search."""
+def _plain_title(text: str) -> str:
+    """"Watch War 2 | Netflix Official Site" -> "war 2"."""
+    t = re.sub(r"\s*[|–—-]\s*netflix\b.*$", "", text or "", flags=re.I)
+    t = re.sub(r"^\s*watch\s+", "", t, flags=re.I)
+    return re.sub(r"[^\w]+", " ", t.lower()).strip()
+
+
+def _netflix_title(title: str) -> tuple[str, str] | None:
+    """(link, its name on Netflix) for a film or show, found with a web search. Only a page with that very name:
+    the first hit for "War 2" is a World War II documentary."""
     from skills import research
     try:
         hits = research.search(f"{title} site:netflix.com/title", order=("tavily", "ddgs", "gemini"))
     except Exception as e:  # noqa: BLE001 - no search provider / offline
         log.info("Netflix title search failed: %s", e)
         return None
-    for s in hits.get("sources") or []:
-        m = _NETFLIX_TITLE.search(s.get("url") or "")
-        if m:
-            return f"https://www.netflix.com/title/{m.group(1)}"
+    want, no_the = _plain_title(title), lambda t: re.sub(r"^the ", "", t)
+    found = [(m.group(1), _plain_title(s.get("title") or "")) for s in hits.get("sources") or []
+             if (m := _NETFLIX_TITLE.search(s.get("url") or ""))]
+    for same in (lambda t: t == want, lambda t: no_the(t) == no_the(want)):
+        for number, name in found:
+            if want and same(name):
+                # Without source=30 Netflix opens but ignores the title (home-assistant.io, Android TV Remote)
+                return f"https://www.netflix.com/title/{number}?source=30", name.title()
+    log.info("No Netflix page called %r among %s", title, [n for _, n in found][:6])
     return None
+
+
+def _play_netflix(title: str) -> ToolResult | None:
+    """Open the title's own page in Netflix and press play. None: no such page, or the TV didn't open it."""
+    hit = _netflix_title(title)
+    if hit is None:
+        return None
+    link, name = hit
+    was_open = _link.app == APPS["netflix"]
+    res = _open(link, "Netflix", APPS["netflix"])
+    if not (res.ok and res.data):
+        return None
+    _sleep(4 if was_open else 9)                 # a cold start takes a while; then Play is the selected button
+    _link.key("DPAD_CENTER")
+    _sleep(3)
+    _link.key("MEDIA_PLAY")                      # in case it had started by itself and that press paused it
+    return ToolResult(True, f"I opened {name} in Netflix and pressed play. I can't see from here whether it started.",
+                      data={"url": link})
 
 
 # ── actions ──────────────────────────────────────────────────────────────
@@ -763,6 +794,9 @@ def _input(value) -> ToolResult:
     return ToolResult(True, "Opened the TV's input menu.")
 
 
+# What opens an app where its package name doesn't (the user's TV answers "market://launch" with an error)
+_APP_LINKS = {APPS["netflix"]: "netflix://"}
+
 # Apps this TV won't open from a link but its Assistant did open: (TV address, package). Asked first next time.
 _VIA_ASSISTANT: set[tuple[str | None, str]] = set()
 
@@ -791,7 +825,7 @@ def _open(target: str, label: str, expect: str) -> ToolResult:
         return ToolResult(True, f"{label} is open on the TV.", data={"app": expect})
     if known_app and _link.voice_ok and (host(), target) in _VIA_ASSISTANT:
         return _open_by_voice(label, target)
-    _link.launch(target)
+    _link.launch(_APP_LINKS.get(target, target))
     if _wait_for(lambda: _link.app == expect, 6):
         return ToolResult(True, f"{label} is open on the TV.", data={"app": expect})
     now = _link.app
@@ -845,7 +879,7 @@ def _ask(query: str, expect: str | None = None) -> tuple[bool, str | None]:
 
 
 def _watch(title, app=None) -> ToolResult:
-    """'open Netflix and play Stranger Things': the TV's own Assistant first, then a title link."""
+    """'open Netflix and play Stranger Things': Netflix by the title's own page, the rest through the TV's own Assistant."""
     title = re.sub(r"\s+", " ", str(title or "")).strip(" .")
     key = _app_key(app or "")
     if not title:
@@ -857,6 +891,10 @@ def _watch(title, app=None) -> ToolResult:
         return _app(key)
     label, pkg = found if found else ("", None)
     _wake_up()
+    if key == "netflix":                         # its own page is quicker and surer than the TV's Assistant
+        res = _play_netflix(title)
+        if res is not None:
+            return res
     if _link.voice_ok:
         changed, now = _ask(f"play {title} on {label}" if label else f"play {title}", pkg)
         if changed and now == PLAY_STORE and pkg != PLAY_STORE:
@@ -866,17 +904,8 @@ def _watch(title, app=None) -> ToolResult:
             return ToolResult(True, f"I asked the TV's Google Assistant to play {title}, and {where} is now open.",
                               data={"app": now, "via": "assistant"})
         log.info("TV Assistant didn't open anything for %r", title)
-    if key == "netflix" or (not key and not _link.voice_ok):
-        link = _netflix_link(title) if key == "netflix" else None
-        if link:
-            res = _open(link, "Netflix", APPS["netflix"])
-            if res.ok and res.data:
-                _sleep(4)                                    # the title page loads with Play selected
-                _link.key("DPAD_CENTER")
-                return ToolResult(True, f"Opened {title} in Netflix and pressed play.", data={"url": link})
-            return res
-        if not key:
-            return _youtube(title)
+    if not key and not _link.voice_ok:
+        return _youtube(title)
     if found:
         res = _open(pkg, label, pkg)
         if not res.ok:

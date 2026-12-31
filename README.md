@@ -81,7 +81,7 @@ flowchart LR
 | `core/agent/send_guard.py` | Any Enter, Send click or typed newline that could send a chat, email or comment needs a "yes" showing recipient and text. In WhatsApp every way except `whatsapp_send` is refused |
 | `core/agent/claims.py` | "Sent", "checked", "updated" or a route figure is only spoken if a tool did it in this turn |
 | `skills/market.py` | Forex/crypto predictions from your prediction service ([contract](docs/PREDICTOR_API.md)), the watchlist and background signal alerts |
-| `skills/tv.py` | The Google TV on whatever WiFi the PC is on (Android TV Remote protocol): finds TVs by itself, pairs by voice, power, volume, apps, plays a title on Netflix / Prime / YouTube via the TV's own Google Assistant, which it also asks to open an app when the TV refuses the direct request; plain commands run without the model |
+| `skills/tv.py` | The Google TV on whatever WiFi the PC is on (Android TV Remote protocol): finds TVs by itself, pairs by voice, power, volume, apps, plays a title on Netflix (by its own page) or on Prime and others through the TV's own Google Assistant, which it also asks to open an app when the TV refuses the direct request; plain commands run without the model |
 | `skills/telegram_bot.py` | Telegram: phone alerts, daily report, and typed or voice-note commands from your chat only; `/screen` sends a screenshot of the PC |
 | `predictor_stub/server.py` | Stand-in prediction service (indicator vote, live Binance/Yahoo data) until the real algorithm replaces it |
 | `server/app.py` | FastAPI: `/health`, `/command`, `/world-data`, `/news-summary`, `/ws` |

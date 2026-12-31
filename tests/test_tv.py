@@ -61,7 +61,7 @@ class FakeLink:
 
     def launch(self, link):
         self.launched.append(link)
-        pkg = YT if "youtube.com" in link else link
+        pkg = YT if "youtube.com" in link else NETFLIX if link == "netflix://" else link
         self.app = pkg if pkg in self.installed else tv.PLAY_STORE
 
     def text(self, t):
@@ -213,7 +213,7 @@ def test_a_refused_app_link_goes_to_the_tvs_assistant(fake):
     res = tv.tv_control("app", "netflix")
     assert res.ok and res.message == "Netflix is open on the TV." and fake.asked == ["open Netflix"]
     fake.app = LAUNCHER                                # next time: straight to the Assistant, no waiting for the link
-    assert tv.tv_control("app", "netflix").ok and fake.launched == [NETFLIX] and len(fake.asked) == 2
+    assert tv.tv_control("app", "netflix").ok and fake.launched == ["netflix://"] and len(fake.asked) == 2
 
 
 @pytest.mark.parametrize("why", ["nothing opens", "wrong app", "voice error"])
@@ -433,21 +433,36 @@ def test_streaming_apps_go_to_the_tv_when_one_is_here(fake, monkeypatch):
     assert tv.parse_command("open netflix and play stranger things") is None
 
 
-def test_watch_asks_the_tvs_assistant_and_checks_the_screen(fake):
-    fake.assistant_opens = NETFLIX
-    res = tv.tv_control("watch", "Stranger Things", app="Netflix")
-    assert fake.asked == ["play Stranger Things on Netflix"]
-    assert res.ok and res.message == "I asked the TV's Google Assistant to play Stranger Things, and Netflix is now open."
+def test_watch_on_another_app_asks_the_tvs_assistant_and_checks_the_screen(fake):
+    fake.assistant_opens = tv.APPS["prime video"]
+    res = tv.tv_control("watch", "Panchayat", app="prime video")
+    assert fake.asked == ["play Panchayat on Prime Video"]
+    assert res.ok and res.message == "I asked the TV's Google Assistant to play Panchayat, and Prime Video is now open."
 
 
-def test_watch_without_voice_uses_a_netflix_title_link_and_presses_play(fake, monkeypatch):
-    fake.voice_ok = False
-    monkeypatch.setattr(tv, "_netflix_link", lambda t: "https://www.netflix.com/title/80057281")
-    fake.installed.add("https://www.netflix.com/title/80057281")
+WAR2 = ("https://www.netflix.com/title/81937035?source=30", "War 2")
+
+
+def test_a_netflix_title_opens_its_own_page_and_presses_play(fake, monkeypatch):
+    monkeypatch.setattr(tv, "_netflix_title", lambda t: WAR2)
     fake.launch = lambda link: (fake.launched.append(link), setattr(fake, "app", NETFLIX))
-    res = tv.tv_control("watch", "stranger things", app="netflix")
-    assert res.ok and res.message == "Opened stranger things in Netflix and pressed play."
-    assert fake.launched == ["https://www.netflix.com/title/80057281"] and fake.keys[-1] == "DPAD_CENTER"
+    res = tv.tv_control("watch", "war 2", app="netflix")
+    assert fake.launched == [WAR2[0]] and fake.keys == ["DPAD_CENTER", "MEDIA_PLAY"] and fake.asked == []
+    assert res.ok and res.message.startswith("I opened War 2 in Netflix and pressed play.") and "can't see" in res.message
+
+
+def test_no_such_page_on_netflix_goes_to_the_assistant(fake, monkeypatch):
+    monkeypatch.setattr(tv, "_netflix_title", lambda t: None)
+    res = tv.tv_control("watch", "some rare film", app="netflix")
+    assert fake.asked == ["play some rare film on Netflix"] and not fake.keys
+    assert not res.ok and "couldn't pick some rare film" in res.message
+
+
+def test_plain_netflix_opens_by_its_own_link(fake):
+    tv._VIA_ASSISTANT.clear()
+    fake.app = YT
+    fake.launch = lambda link: (fake.launched.append(link), setattr(fake, "app", NETFLIX if link == "netflix://" else fake.app))
+    assert tv.tv_control("app", "netflix").ok and fake.launched == ["netflix://"] and fake.asked == []
 
 
 def test_watch_that_cannot_pick_the_title_says_so(fake, monkeypatch):
@@ -462,11 +477,26 @@ def test_watch_on_youtube_plays_the_video(fake, monkeypatch):
     assert tv.tv_control("watch", "lofi", app="youtube").message == "Playing Lofi on the TV."
 
 
-def test_netflix_link_from_search_results(monkeypatch):
-    from skills import research
+@pytest.mark.parametrize("asked,number", [("War 2", "81937035"), ("war 2", "81937035"), ("king", "70098942"),
+                                          ("World War II: From the Frontlines", "81303911"), ("Frontlines", None)])
+def test_the_netflix_page_must_have_that_name(monkeypatch, asked, number):
+    from skills import research                      # real search results of 31 Dec
+    hits = [("Watch World War II: From the Frontlines | Netflix Official Site", "81303911"), ("Watch War 2 | Netflix", "81937035"),
+            ("Watch The King | Netflix", "80166191"), ("Watch King | Netflix", "70098942")]
     monkeypatch.setattr(research, "search", lambda q, order=None: {"sources": [
-        {"url": "https://about.netflix.com/news/x"}, {"url": "https://www.netflix.com/in/title/80057281?s=1"}]})
-    assert tv._netflix_link("stranger things") == "https://www.netflix.com/title/80057281"
+        {"title": "Some blog", "url": "https://example.com"},
+        *({"title": t, "url": f"https://www.netflix.com/in/title/{n}"} for t, n in hits)]})
+    got = tv._netflix_title(asked)
+    assert got is None if number is None else got[0] == f"https://www.netflix.com/title/{number}?source=30"
+
+
+def test_no_search_means_no_netflix_page(monkeypatch):
+    from skills import research
+
+    def down(*a, **k):
+        raise RuntimeError("offline")
+    monkeypatch.setattr(research, "search", down)
+    assert tv._netflix_title("War 2") is None
 
 
 def test_ask_the_tv(fake):
