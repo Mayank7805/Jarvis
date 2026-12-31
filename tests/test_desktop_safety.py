@@ -159,7 +159,7 @@ def _groq(text, conf):
     return {"text": text, "segments": [{"text": text, "avg_logprob": conf, "compression_ratio": 1.0}]}
 
 
-@pytest.mark.parametrize("text,conf", [(" Yes!", -0.69), (" Yes.", -0.82), ("Haan ji", -1.2), ("Send it.", -0.9),
+@pytest.mark.parametrize("text,conf", [(" Yes!", -0.69), (" Yes.", -0.82), ("Haan ji", -1.2), ("Ruko.", -2.5), ("No.", -3.0), ("Stop.", -1.9), ("Send it.", -0.9),
                                        ("No, cancel.", -1.0), ("4 7 1 9", -1.1)])
 def test_short_answers_kept_when_expected(text, conf):
     from core.stt import _accept_groq

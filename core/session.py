@@ -25,6 +25,7 @@ class PendingConfirmation:
     ttl: float = 45.0
     turn_id: int = 0             # the turn that asked
     secret: bool = False         # the answer is the security code: never shown, logged or stored
+    unclear: int = 0             # unclear replies so far: asked again after the first, cancelled after the second
     channel: str = ""            # ...and where it asked: only an answer from the same place counts
 
     @property

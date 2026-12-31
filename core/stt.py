@@ -28,6 +28,8 @@ import wave
 
 import numpy as np
 
+from core.answers import read_answer
+
 log = logging.getLogger(__name__)
 
 # Whisper hallucinates these on silence/noise; drop them.
@@ -109,6 +111,8 @@ def _accept_groq(result: dict, expect_answer: bool = False) -> tuple[str | None,
     conf = _confidence(segments)
     if text is None:
         return None, conf, "empty"
+    if expect_answer and read_answer(text) == "no":
+        return text, conf, ""                       # a no or a stop always counts, however badly it was heard
     if expect_answer and is_answer(text) and (conf is None or conf >= _ANSWER_MIN_LOGPROB):
         return text, conf, ""
     if _echoes_prompt(text):
@@ -305,6 +309,8 @@ class STT:
             # temperature 0 disables whisper's retry-at-higher-temperature loop, which took
             # ~4 s on Hindi/Hinglish speech; timestamps aren't needed for commands.
             temperature=0.0, without_timestamps=True)
+        segments = list(segments)
+        self.last_confidence = _confidence([{"text": s.text, "avg_logprob": getattr(s, "avg_logprob", None)} for s in segments])
         texts = [s.text.strip() for s in segments if s.no_speech_prob <= self.no_speech_threshold and s.text.strip()]
         return _clean(" ".join(texts))
 
@@ -319,7 +325,7 @@ class STT:
     def transcribe(self, audio: np.ndarray | None) -> str | None:
         if audio is None or len(audio) == 0:
             return None
-        self.last_unclear = False
+        self.last_unclear, self.last_confidence = False, None
         audio = audio.astype(np.float32, copy=False)
         if float(np.sqrt(np.mean(audio ** 2))) < _SILENCE_RMS:
             return None
@@ -334,6 +340,8 @@ class STT:
                          "n/a" if self.last_confidence is None else f"{self.last_confidence:.2f}",
                          "[security code]" if self.redact else text)
                 if text or not self._groq_dropped:
+                    # "Okay." is dropped as a typical invention on noise, but it is not nothing: ask again
+                    self.last_unclear = not text and self.expect_answer and _norm(self._groq_guess) in ("okay", "ok")
                     return text
                 # Speech Whisper could only guess at (a quiet or distant voice: "pair the TV" came out as
                 # "Pay as a TV" on 24 Dec). Gemini listens to the same clip before the command is given up.

@@ -49,7 +49,7 @@ stt:
   # "cloud": Gemini transcribes each command (English + Hinglish, Hindi written in Roman script),
   #          falling back to local Whisper below when offline / out of quota.
   # "local": local Whisper only (offline, faster, less accurate).
-  # "groq":  Groq Whisper (fast, big free quota), then Gemini, then local Whisper.  (default)
+  # "groq":  Groq Whisper (fast, free for 100 requests a day), then Gemini, then local Whisper.  (default)
   engine: "groq"
   cloud_models: ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-2.5-flash"]   # fastest measured is used first
   cloud_timeout_s: 10            # Gemini's minimum allowed deadline

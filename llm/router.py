@@ -28,11 +28,12 @@ from typing import Iterator
 
 from core.agent import autonomy, claims, send_guard
 from core.agent.autonomy import Budget
-from core.agent.executor import Executor, Outcome, classify_confirmation
+from core.agent.executor import Executor, Outcome
 from core.agent.loop import AgentLoop, AgentResult, autonomy_args as autonomy_args_safe
 from core.agent.planner import GeminiPlanner, looks_actionable, parse_local
 from core.persona import current_address, line
 from core.session import PendingConfirmation, Session, place
+from core.answers import LOW, UNKNOWN, read_answer
 from core.stt import is_answer
 from core.turn import TurnCancelled, current_turn, turns
 from core.text import (detect_language, language_instruction, language_reminder, limit_sentences, parse_ordinal,
@@ -79,16 +80,6 @@ _RECENT_TASK_S = 15 * 60   # a correction / "why" refers to an autonomous task t
 
 _DETAIL = re.compile(r"\b(in detail|detailed|explain|elaborate|step by step|tell me more|long answer|vistar se|detail mein)\b", re.I)
 
-
-# A yes with one of these in it is not a plain yes
-_CHANGES = re.compile(r"\b(but|instead|change|rather|actually|except|wait|make it|not|don'?t|lekin|magar|badal\w*|nahi|nahin|"
-                      r"no|cancel|stop|abort|ruko)\b", re.I)
-_NUMBER = re.compile(r"\d|\b(one|two|three|four|five|six|seven|eight|nine|ten|ek|do(?= baje)|teen|char|paanch|chhe|saat|aath|nau|shunya)\b", re.I)
-# Words that add nothing to "yes, send it"
-_SEND_WORDS = {"the", "message", "it", "that", "this", "now", "to", "him", "her", "them", "right", "you", "can",
-               "away", "bhej", "bhejo", "bhejdo", "de", "dijiye", "usko", "use", "text", "sir", "jarvis", "thanks", "that's", "correct"}
-_FIXES_MESSAGE = re.compile(r"^(no|nope|nah|yes|yeah|yep|sure|ok|okay|nahi|nahin|haan|ji|wait|actually|sorry|send|to|say|write|make it)\b|"
-                            r"\b(change|instead|correct|wrong|make it|tell (him|her|them)|spell\w*|message|likho|bhej\w*|badlo|badal)\b", re.I)
 
 # Tools whose arguments need understanding, not regex slicing ("write a poem" ≠ type "a poem")
 # ...and market actions, where a keyword ("bitcoin") says little about intent: "what's the trend on the
@@ -334,16 +325,25 @@ class Router:
         waiting = getattr(turn, "correcting", None)       # a send question this turn corrects (closed by open_turn)
         pending = session.take_pending()
         if pending is not None:
-            if not self._answers(low, turn, pending):
+            answer = self._read(text, turn, pending)
+            if answer == "yes" and not self._needs_code(pending):
+                # Heard badly: not a yes. An engine that can't say how sure it is (Gemini): only the second time.
+                sure = getattr(turn, "certainty", "")
+                if sure == LOW or (sure == UNKNOWN and not pending.unclear):
+                    answer = "unclear"
+            if answer == "unclear":
+                self.last_route = "confirm"
+                yield self._ask_once_more(session, pending)
+                return
+            if answer in ("", "correction"):
                 self._drop_pending(pending)
-                if self._corrects(low, turn, pending):
+                if answer == "correction":
                     waiting = pending
-                elif is_answer(low) or late_code:
+                elif is_answer(low) or read_answer(text) == "yes" or late_code:
                     yield from self._nothing_to_confirm(lang)
                     return
             else:
                 self._emit("confirm_closed", {"turn": pending.turn_id, "answered": True})
-                answer = classify_confirmation(low)
                 guarded = self._needs_code(pending)
                 if guarded and answer != "no":
                     answer, said = self._check_code(guarded, low, pending, session)
@@ -371,7 +371,7 @@ class Router:
                     self.last_route = "confirm"
                     yield self.localize(line("cancelled", current_address()), lang)
                     return
-        elif ((session.answer_closed and is_answer(low)) or getattr(turn, "confirm_only", False)
+        elif ((session.answer_closed and (is_answer(low) or read_answer(text) == "yes")) or getattr(turn, "confirm_only", False)
               or late_code):
             yield from self._nothing_to_confirm(lang)      # a yes to something already answered, stopped or replaced
             return
@@ -476,44 +476,22 @@ class Router:
         name, _args = self._pending_action(pending)
         return name in send_guard.SEND_TOOLS or "Send it?" in (pending.prompt or "")
 
-    def _plain_answer(self, low: str, pending) -> bool:
-        """Only a yes or a no, or is something added ("yes, but say 3 pm", "no, to Rahul")? For a message every
-        extra word counts as a correction; for the rest only words that change something."""
-        if classify_confirmation(low) == "yes" and _CHANGES.search(low):
-            return False                             # "yes... no, wait"
-        if not self._is_send(pending):
-            return True
-        if _NUMBER.search(low):
-            return False                             # "yes, three" corrects a time
-        if is_answer(low):
-            return True
-        tool, args = self._pending_action(pending)
-        name = set(re.findall(r"\w+", str(args.get("contact") or args.get("to") or "").lower()))
-        extra = [w for w in re.findall(r"[\w']+", low) if w not in name and w not in _SEND_WORDS and not is_answer(w)
-                 and w not in (("whatsapp",) if tool == "whatsapp_send" else ("email", "mail"))]
-        return not extra
-
-    def _corrects(self, low: str, turn, pending) -> bool:
-        """Said where and while the send question was open, but more than a yes or no."""
-        return (self._is_send(pending) and not pending.expired and bool(_FIXES_MESSAGE.search(low))
-                and (turn is None or not pending.turn_id or (turn.answers == pending.turn_id and place(turn.channel) == place(pending.channel)))
-                and not self._plain_answer(low, pending))
-
-    def _answers(self, low: str, turn, pending: PendingConfirmation) -> bool:
-        """Is this an answer to `pending`? It must come from the place that was asked, while that very question
-        was open, and be a yes / no (or the security code). Anything else is a new request, which cancels it."""
+    def _read(self, text: str, turn, pending: PendingConfirmation) -> str:
+        """What this reply is to `pending`: yes | no | unclear | correction (core/answers.py), "code" when a security code
+        is needed and may be in it, or "" for a new request, which cancels the question. It must come from the place
+        that was asked, while that very question was open."""
         if pending.expired:
-            return False
+            return ""
         if turn is not None and pending.turn_id:
             if turn.answers != pending.turn_id or place(turn.channel) != place(pending.channel):
-                return False
-        if classify_confirmation(low) is not None and (is_answer(low) if self._needs_code(pending)
-                                                       else self._plain_answer(low, pending)):
-            return True
-        if self._needs_code(pending):
+                return ""
+        tool, args = self._pending_action(pending)
+        kind = read_answer(text, tool, self._is_send(pending), str(args.get("contact") or args.get("to") or ""))
+        if self._needs_code(pending) and kind != "no":
             from core import security
-            return is_answer(low) or len(security.spoken_digits(low)) >= 4
-        return False
+            low = text.lower().strip(" .!?")
+            return "code" if is_answer(low) or len(security.spoken_digits(low)) >= 4 else ""
+        return kind
 
     def open_turn(self, text: str, session: Session, turn) -> None:
         """Called as a turn starts: a new command closes the open question at once, before any other thread
@@ -521,11 +499,12 @@ class Router:
         with session.lock:
             pending = session.pending
             low = (text or "").lower().strip(" .!?")
-            if pending is None or self._answers(low, turn, pending) or is_answer(low) or (
+            kind = self._read(text, turn, pending) if pending is not None else ""
+            if pending is None or kind in ("yes", "no", "unclear", "code") or is_answer(low) or (
                     getattr(turn, "secret", False) and self._has_code(low)):
                 return                       # handled (or refused) by _route
             session.take_pending()
-        if turn is not None and self._corrects(low, turn, pending):
+        if turn is not None and kind == "correction":
             turn.correcting = pending
         self._drop_pending(pending)
 
@@ -544,13 +523,38 @@ class Router:
         if not session.ask(pending, current_turn()):
             return False
 
+        self._close_in_time(session, pending)
+        return True
+
+    def _close_in_time(self, session: Session, pending: PendingConfirmation) -> None:
         def expire() -> None:
             if pending.expired and session.take_pending(only=pending) is not None:
                 self._drop_pending(pending)
         t = threading.Timer(pending.ttl + 0.5, expire)
         t.daemon = True
         t.start()
-        return True
+
+    def _ask_once_more(self, session: Session, pending: PendingConfirmation) -> str:
+        """An unclear reply to `pending` (already taken off the session): nothing runs. The same question once more,
+        and after a second unclear reply it is cancelled. Fixed words: no model rewrites a confirmation."""
+        turn = current_turn()
+        if turn is not None and turn.cancelled.is_set():
+            self._drop_pending(pending)
+            return ""
+        if pending.unclear:
+            self._drop_pending(pending)
+            return "I still didn't get a clear yes, so I've cancelled it."
+        with session.lock:
+            pending.unclear += 1
+            pending.created = time.monotonic()
+            session.pending, session.answer_closed = pending, False      # the same question: the HUD still shows it
+        self._close_in_time(session, pending)
+        return f"I need a clear yes or no. {pending.prompt}"
+
+    def unclear_answer(self, session: Session) -> str:
+        """The mic heard something while a question was open, but no words could be made out."""
+        pending = session.take_pending()
+        return self._ask_once_more(session, pending) if pending is not None else ""
 
     def _nothing_to_confirm(self, lang: str) -> Iterator[str]:
         self.last_route = "confirm"

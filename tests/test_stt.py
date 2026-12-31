@@ -170,3 +170,19 @@ def test_second_opinion_must_sound_like_whisper_guess():
     assert not stt_mod._agrees("Jarvis, paisa kitna hai?", "I hope your supply could be once again.")
     s = _groq_stt(_groq_result("I hope your supply could be once again.", -0.92), "Delete all my files.")
     assert s.transcribe(_speech()) is None and s.last_unclear
+
+
+def test_a_yes_gemini_had_to_rescue_stays_unsure():
+    # the user's own "Haan, bhej do": Groq heard "Haan. Veij do." and wasn't sure; Gemini got it right
+    from core.answers import certainty
+    s = _groq_stt(_groq_result("Haan. Veij do.", -0.7), "Haan, bhej do.")
+    s.expect_answer = True
+    assert s.transcribe(_speech()) == "Haan, bhej do." and certainty(s.last_confidence) == "low"
+
+
+def test_okay_to_a_question_is_unclear_not_silence():
+    s = _groq_stt(_groq_result("Okay.", -0.3), "should not be used")
+    s.expect_answer = True
+    assert s.transcribe(_speech()) is None and s.last_unclear
+    s.expect_answer = False
+    assert s.transcribe(_speech()) is None and not s.last_unclear

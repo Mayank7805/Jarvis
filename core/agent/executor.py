@@ -14,7 +14,6 @@ Returns a one-sentence spoken report.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass, field
 
 from core.agent.registry import ToolRegistry, ToolResult
@@ -137,16 +136,8 @@ def _safe_args(args: dict) -> dict:
     return {k: (v[:80] + "..." if isinstance(v, str) and len(v) > 80 else v) for k, v in args.items()}
 
 
-_YES = re.compile(r"^(yes|yeah|yep|yup|sure|ok|okay|confirm|confirmed|do it|go ahead|proceed|haan|han|haa|ha|ji|ji haan|"
-                  r"haan ji|kar do|kardo|karo|bilkul|theek hai|thik hai|send it|yes please|affirmative)\b", re.I)
-_NO = re.compile(r"^(no|nope|nah|cancel|stop|don'?t|do not|abort|never mind|nevermind|nahi|nahin|mat karo|rehne do|"
-                 r"ruko|na)\b", re.I)
-
-
 def classify_confirmation(text: str) -> str | None:
-    t = re.sub(r"^(jarvis[, ]+)", "", text.strip().lower()).strip(" .!")
-    if _NO.match(t):
-        return "no"
-    if _YES.match(t):
-        return "yes"
-    return None
+    """"yes" / "no" when the whole reply is one (core/answers.py), else None."""
+    from core.answers import read_answer
+    kind = read_answer(text)
+    return kind if kind in ("yes", "no") else None

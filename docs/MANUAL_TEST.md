@@ -61,6 +61,9 @@ and `data/logs/timings.log` (one line per turn with per-stage latency).
 - [ ] "Shutdown the computer": Jarvis asks "Do you really want me to shutdown…?" Say **no** → "Okay, cancelled."
 - [ ] "Restart the computer", then **yes** → restart scheduled in 15 s. Then say "cancel shutdown" → aborted.
 - [ ] "Delete test.txt" (create it on the Desktop first): Jarvis asks first, then the file goes to the Recycle Bin.
+- [ ] "Delete test.txt" again and laugh, or say "okay so what happened next": it says it needs a clear yes or no and
+      repeats the question. Do it once more: cancelled, and the file is still there.
+- [ ] Ask it to delete the file again and answer "ruko", quietly: cancelled.
 
 ## 6b. Sync: one turn, one state, one voice
 

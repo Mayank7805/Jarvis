@@ -104,7 +104,8 @@ cd ui && npm install && cd ..
 ```
 
 1. **Keys (`.env`)**: `GROQ_API_KEY` (free at [console.groq.com](https://console.groq.com)) is the main brain and
-   speech-to-text: about 1,000 requests a day per model. `GEMINI_API_KEY` is the backup brain and is needed for
+   speech-to-text. Its free limits differ: about 1,000 requests a day per language model, but only **100 a day** for
+   speech-to-text (`whisper-large-v3`). After that Jarvis uses Gemini, then local Whisper, which is much less accurate. `GEMINI_API_KEY` is the backup brain and is needed for
    vision ("read my screen", charts) and Google-grounded search; its free tier is small (about 20 requests a day on Flash). `OPENWEATHER_API_KEY` and
    `NEWS_API_KEY` power the dashboard. `TAVILY_API_KEY` (optional, free tier about 1,000 searches a month) is the
    first choice for web research. Gmail needs `GMAIL_ADDRESS` plus a 16-character
@@ -256,7 +257,10 @@ More commands: "check my emails", "draft an email to rahul about tomorrow's meet
   running finishes and is reported; nothing is undone unless you say "Jarvis, stop".
 - **Confirmations:** a yes, no or security code counts only for the question that is open, and only from where it was
   asked (the PC's mic and HUD count as one place, the phone as another). Stop, a new request or 45 s without an answer
-  closes the question; a late "yes" does nothing, and Jarvis says so.
+  closes the question; a late "yes" does nothing, and Jarvis says so. Only a short, clear yes counts, compared as a
+  whole reply (`core/answers.py`): "yes", "haan", "haan bhej do", "yes send it", "ok send". Laughter, "ok" alone, mixed
+  or longer replies and a badly heard yes run nothing: Jarvis asks once more, then cancels. "No", "stop" and "ruko"
+  always cancel. For a message, "yes, but say 3 pm" is read back and asked again.
 - **Never interrupts:** proactive alerts wait until you're not talking and Jarvis isn't speaking.
   Critical battery alerts still go through, but never over a reply.
 - **Degrades gracefully:** offline uses Ollama and Windows SAPI; a dead or over-quota model

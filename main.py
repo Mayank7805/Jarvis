@@ -58,6 +58,7 @@ def _start_telegram(cfg, assistant) -> None:
     if not cfg.telegram.enabled:
         return
     from core.services import services
+    from core.answers import heard
     from skills.telegram_bot import TelegramBot
     bot = TelegramBot.from_env()
     if bot is None:
@@ -68,7 +69,7 @@ def _start_telegram(cfg, assistant) -> None:
     if cfg.telegram.keep_awake:
         _keep_awake()
     if cfg.telegram.allow_commands:
-        bot.start(lambda text: assistant.process_text(text, speak=False, channel="phone"))
+        bot.start(lambda text: assistant.process_text(text, speak=False, channel="phone", certainty=heard.get()))
 
 
 # Tools whose result is visible on the PC's screen: after them the phone gets a screenshot
@@ -86,9 +87,12 @@ def _wire_phone(cfg, assistant, bot) -> None:
         groq = services.get_groq()
         if groq is None:
             return None
-        text = groq.transcribe(audio, filename="voice.ogg", model=cfg.stt.groq_model,
-                               language=cfg.stt.groq_language, timeout=30)
-        return (text or "").strip() or None
+        from core.answers import certainty, heard
+        from core.stt import _confidence
+        r = groq.transcribe(audio, filename="voice.ogg", model=cfg.stt.groq_model,
+                            language=cfg.stt.groq_language, timeout=30, verbose=True)
+        heard.set(certainty(_confidence(r.get("segments") or [])))      # a "yes" heard badly confirms nothing
+        return (r.get("text") or "").strip() or None
 
     def speak_to_file(text: str):
         if not cfg.telegram.voice_replies or assistant.tts is None or not text:

@@ -46,6 +46,7 @@ class Turn:
         self.answers = answers             # id of the confirmation that was open when the user answered
         self.started = time.monotonic()
         self.cancelled = threading.Event()
+        self.certainty = "sure"            # how well the words were heard: sure (typed) | low | unknown (core/answers.py)
         self.reason = ""
         self.rollback = False
         self.answered = False              # the whole reply has been said; only bookkeeping is left

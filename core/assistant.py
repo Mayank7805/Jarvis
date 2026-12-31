@@ -293,16 +293,19 @@ class Assistant:
         pending = self.session.pending
         return pending.turn_id if pending is not None else None
 
-    def process_text(self, text: str, speak: bool = False, channel: str = "api", confirm: int | None = None) -> str:
+    def process_text(self, text: str, speak: bool = False, channel: str = "api", confirm: int | None = None,
+                     certainty: str = "sure") -> str:
         """Handle a command from the HUD, the API, the console or the phone. Optionally speak the reply.
         The newest request wins: whatever Jarvis was doing for an earlier one is cancelled.
         channel="phone": doors and locks are refused, see Router._remote_refusal.
-        confirm: this is only the answer to that turn's question (the HUD's Yes / No buttons)."""
+        confirm: this is only the answer to that turn's question (the HUD's Yes / No buttons).
+        certainty: how well a voice note was heard (core/answers.py)."""
         if self.router is not None and self.router.is_kill(text):
             self.bus.broadcast("transcribed", {"text": text})
             return self.kill()
         turn = self._begin(channel, text, self._open_question() if confirm is None else confirm)
         turn.confirm_only = confirm is not None
+        turn.certainty = certainty
         try:
             return self._process_text(text, speak, turn)
         finally:
@@ -393,6 +396,7 @@ class Assistant:
         goes quiet or says goodbye. The user can talk over a reply to interrupt it (core/barge_in.py); what
         they said then becomes the next turn directly."""
         from core import audio_capture
+        from core.answers import certainty
         from core.audio_capture import record_speech
         a = self.cfg.audio
         conv = self.cfg.conversation
@@ -432,6 +436,14 @@ class Assistant:
                     from core import voice_id
                     voice_check = voice_id.get().verify(audio) if voice_id.get().enrolled() else None
                 timer.mark("stt")
+                if not text and self.stt.last_unclear and answers is not None and not self.stt.redact:
+                    said = self.router.unclear_answer(self.session)      # asked again once, then cancelled
+                    if said:
+                        self.state.add_message("assistant", said)
+                        self.bus.broadcast("responding", {"text": said, "route": "confirm"})
+                        self.tts.speak(said)
+                        quiet_s = 0.0
+                        continue
                 if not text:
                     unclear += 1
                     if getattr(self.stt, "last_unclear", False) and unclear < 3:
@@ -460,6 +472,7 @@ class Assistant:
                     continue
                 turn = self._begin("voice", text, answers)
                 turn.voice_check = voice_check
+                turn.certainty = certainty(getattr(self.stt, "last_confidence", None))
                 state_machine.mic(LISTENING)          # shown again as soon as the turn is over
                 gen = self.respond(text, timer, turn=turn)
 
